@@ -67,31 +67,73 @@ class HybridRetriever:
         *,
         top_k: int | None = None,
         filters: RetrievalFilters | None = None,
+        expand_parents: bool = False,
     ) -> tuple[list[RetrievedChunk], bool]:
         """Ejecuta la búsqueda híbrida.
+
+        Args:
+            expand_parents: sustituye cada fragmento por su artículo completo
+                (parent-document expansion). Lo usa ``/ask``, donde lo que
+                importa es la calidad de la respuesta; ``/search`` lo deja en
+                False porque devuelve lo que hay indexado, con sus scores.
 
         Returns:
             Tupla (chunks ordenados, ¿se aplicó el reranker?).
         """
-        from qdrant_client import models
-
         self._ensure_ready()
         top_k = top_k or self._settings.top_k
-        prefetch_limit = self._settings.prefetch_limit
         qdrant_filter = build_qdrant_filter(filters)
 
+        if self._settings.multi_query_enabled and self._settings.multi_query_variants > 0:
+            candidates = self._search_multi_query(query, qdrant_filter, top_k)
+        else:
+            candidates = self._search_single(query, qdrant_filter, top_k)
+
+        logger.debug("%d candidatos tras la fusión RRF", len(candidates))
+        chunks, reranked = self._reranker.rerank(query, candidates, top_k)
+
+        if expand_parents and self._settings.parent_expansion_enabled:
+            from normarag.retrieval.expansion import expand_to_parents
+
+            chunks = expand_to_parents(chunks, self._client, self._settings)
+        return chunks, reranked
+
+    def _search_single(self, query: str, qdrant_filter: Any, top_k: int) -> list[RetrievedChunk]:
+        """Una consulta: prefetch por rama y fusión RRF en Qdrant.
+
+        Las ramas se pueden desactivar por configuración. No es un capricho: es
+        lo que hace reproducibles las filas "denso solo" y "disperso solo" de la
+        tabla de ablations, que antes había que montar a mano.
+
+        Nota: la fusión RRF de Qdrant no admite pesos por rama. Ponderar de
+        verdad exigiría fusionar en cliente y perder la fusión en servidor, así
+        que aquí las ramas se activan o se desactivan, sin medias tintas.
+        """
+        from qdrant_client import models
+
+        prefetch_limit = self._settings.prefetch_limit
         dense, sparse = self._embedder.embed_query(query)
-        prefetch = [
-            models.Prefetch(
-                query=dense, using="dense", limit=prefetch_limit, filter=qdrant_filter
-            ),
-            models.Prefetch(
-                query=models.SparseVector(indices=sparse.indices, values=sparse.values),
-                using="sparse",
-                limit=prefetch_limit,
-                filter=qdrant_filter,
-            ),
-        ]
+        prefetch = []
+        if self._settings.dense_enabled:
+            prefetch.append(
+                models.Prefetch(
+                    query=dense, using="dense", limit=prefetch_limit, filter=qdrant_filter
+                )
+            )
+        if self._settings.sparse_enabled:
+            prefetch.append(
+                models.Prefetch(
+                    query=models.SparseVector(indices=sparse.indices, values=sparse.values),
+                    using="sparse",
+                    limit=prefetch_limit,
+                    filter=qdrant_filter,
+                )
+            )
+        if not prefetch:
+            raise ValueError(
+                "Ninguna rama de búsqueda activa: habilita NORMARAG_DENSE_ENABLED "
+                "o NORMARAG_SPARSE_ENABLED"
+            )
         response = self._client.query_points(
             collection_name=self._settings.qdrant_collection,
             prefetch=prefetch,
@@ -102,9 +144,46 @@ class HybridRetriever:
             limit=max(top_k, self._settings.fusion_limit),
             with_payload=True,
         )
-        candidates = [
+        return [
             RetrievedChunk(id=str(p.id), score=float(p.score), payload=dict(p.payload or {}))
             for p in response.points
         ]
-        logger.debug("Consulta '%s': %d candidatos tras RRF", query[:60], len(candidates))
-        return self._reranker.rerank(query, candidates, top_k)
+
+    def _search_multi_query(
+        self, query: str, qdrant_filter: Any, top_k: int
+    ) -> list[RetrievedChunk]:
+        """Busca con varias formulaciones y fusiona los rankings por RRF.
+
+        Cada formulación se resuelve con la misma búsqueda híbrida de siempre, y
+        los rankings resultantes se fusionan por rango: los scores de consultas
+        distintas no son comparables entre sí.
+        """
+        from normarag.retrieval.expansion_query import fuse_variant_rankings, generate_variants
+
+        variantes = generate_variants(query, self._settings)
+        if len(variantes) <= 1:
+            return self._search_single(query, qdrant_filter, top_k)
+
+        por_id: dict[str, RetrievedChunk] = {}
+        rankings: list[list[str]] = []
+        for variante in variantes:
+            try:
+                resultados = self._search_single(variante, qdrant_filter, top_k)
+            except Exception:
+                # Una formulación que falla no invalida las demás.
+                logger.warning("Fallo al buscar la formulación alternativa", exc_info=True)
+                continue
+            rankings.append([c.id for c in resultados])
+            for chunk in resultados:
+                por_id.setdefault(chunk.id, chunk)
+
+        if not rankings:
+            return self._search_single(query, qdrant_filter, top_k)
+
+        fusionados = fuse_variant_rankings(rankings)
+        logger.debug(
+            "Multi-query: %d formulaciones -> %d candidatos únicos",
+            len(rankings),
+            len(fusionados),
+        )
+        return [por_id[i] for i in fusionados if i in por_id]

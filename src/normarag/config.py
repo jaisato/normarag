@@ -75,6 +75,11 @@ class Settings(BaseSettings):
     embed_batch_size: int = 32
 
     # --- Recuperación -------------------------------------------------------
+    #: Ramas de la búsqueda híbrida. Desactivar una es lo que hace reproducibles
+    #: las filas "denso solo" y "disperso solo" de la tabla de ablations
+    #: (``scripts/eval_retrieval.py --ablations``).
+    dense_enabled: bool = True
+    sparse_enabled: bool = True
     #: Candidatos por rama (denso/sparse) antes de la fusión RRF en Qdrant.
     prefetch_limit: int = 100
     #: Candidatos que devuelve la fusión y que ve el reranker. Debe ser menor que
@@ -84,8 +89,46 @@ class Settings(BaseSettings):
     fusion_limit: int = 50
     #: Resultados finales (tras reranking) entregados al generador.
     top_k: int = 8
+
+    # --- Multi-query expansion -----------------------------------------------
+    #: Reformula la consulta con el LLM y fusiona los rankings por RRF. Ataca el
+    #: desajuste de vocabulario entre la pregunta llana del usuario y el lenguaje
+    #: normativo. Cuesta una llamada extra al LLM por consulta, así que viene
+    #: desactivado: actívalo midiendo con la tabla de ablations.
+    multi_query_enabled: bool = False
+    #: Reformulaciones a generar (la original se busca siempre además de estas).
+    multi_query_variants: int = 3
+
+    # --- Parent-document expansion -------------------------------------------
+    #: Entrega al LLM el artículo completo en vez del fragmento recuperado. Los
+    #: fragmentos pequeños recuperan mejor; los artículos completos responden
+    #: mejor. Se aplica en /ask, no en /search (que devuelve lo indexado).
+    parent_expansion_enabled: bool = True
+    #: Un artículo más largo que esto no se expande: se deja el fragmento.
+    parent_expansion_max_chars: int = 6000
+    #: Tope de fragmentos que trae la consulta de hermanos.
+    parent_expansion_scroll_limit: int = 200
     rerank_enabled: bool = True
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    #: Candidatos que llegan al cross-encoder. Es el parámetro que fija el techo
+    #: de latencia: su coste es lineal en el número de candidatos.
+    rerank_candidates: int = 50
+    #: Pares por sublote. Puntuar todos de golpe es un pico de memoria evitable.
+    rerank_batch_size: int = 16
+    #: Ventana del modelo. El pasaje se recorta antes para que no lo trunque el
+    #: tokenizador por su cuenta y se lleve por delante la cola del artículo.
+    rerank_max_length: int = 512
+    #: Peticiones que pueden puntuar a la vez. El cross-encoder es CPU-bound:
+    #: dejar entrar los 40 hilos del threadpool degrada a todas por igual.
+    rerank_max_concurrency: int = 2
+    #: Normalización de los scores a [0, 1] para que el umbral de evidencia
+    #: signifique lo mismo con cualquier librería y modelo. "auto" aplica la
+    #: sigmoide solo si detecta logits fuera de rango.
+    rerank_score_normalization: Literal["auto", "sigmoid", "none"] = "auto"
+    #: Peso de la señal de la fusión RRF en el score final (0 = solo el
+    #: cross-encoder). El reranker ve cada pasaje aislado; el rango de la fusión
+    #: resume el acuerdo entre la rama densa y la léxica.
+    rerank_rrf_blend: float = 0.0
     #: Umbral del mejor score para considerar la respuesta fundamentada, cuando
     #: el reranker ha actuado (scores del cross-encoder, ~[0, 1]). 0.0 lo
     #: deshabilita; ~0.25 es razonable.

@@ -22,7 +22,12 @@ class RetrieverLike(Protocol):
     """Contrato mínimo del retriever usado por la API."""
 
     def search(
-        self, query: str, *, top_k: int | None = None, filters: RetrievalFilters | None = None
+        self,
+        query: str,
+        *,
+        top_k: int | None = None,
+        filters: RetrievalFilters | None = None,
+        expand_parents: bool = False,
     ) -> tuple[list[RetrievedChunk], bool]: ...
 
 

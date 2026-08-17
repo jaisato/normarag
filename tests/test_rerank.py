@@ -7,9 +7,11 @@ cargar*) devolvía 500 en todas las búsquedas.
 
 from __future__ import annotations
 
+import pytest
+
 from normarag.config import Settings
 from normarag.retrieval.hybrid import RetrievedChunk
-from normarag.retrieval.rerank import CrossEncoderReranker
+from normarag.retrieval.rerank import CrossEncoderReranker, normalize_scores
 
 
 def _chunks(n: int = 3) -> list[RetrievedChunk]:
@@ -91,6 +93,109 @@ def test_fallo_de_inferencia_degrada_en_vez_de_propagar() -> None:
     chunks, reranked = reranker.rerank("consulta", _chunks(), top_k=2)
     assert reranked is False, "debe indicar que no se aplicó reranking"
     assert [c.id for c in chunks] == ["p0", "p1"]
+
+
+def test_normalize_scores_auto_detecta_logits() -> None:
+    """El umbral de evidencia asume [0,1]; unos logits lo dejarían sin sentido."""
+    # Ya en [0,1]: se dejan intactos (no se distorsiona una probabilidad).
+    assert normalize_scores([0.1, 0.9], "auto") == [0.1, 0.9]
+    # Fuera de rango => son logits => sigmoide.
+    normalizados = normalize_scores([-4.0, 0.0, 4.0], "auto")
+    assert all(0.0 <= s <= 1.0 for s in normalizados)
+    assert normalizados[1] == pytest.approx(0.5)
+    assert normalizados[0] < normalizados[1] < normalizados[2]
+
+
+def test_normalize_scores_modos_explicitos() -> None:
+    assert normalize_scores([2.0], "none") == [2.0]
+    assert normalize_scores([0.0], "sigmoid") == [pytest.approx(0.5)]
+    assert normalize_scores([], "auto") == []
+
+
+def test_normalize_scores_no_desborda_con_logits_extremos() -> None:
+    """math.exp(1000) desbordaría: la sigmoide tiene que ser estable."""
+    assert normalize_scores([-1000.0, 1000.0], "sigmoid") == [
+        pytest.approx(0.0),
+        pytest.approx(1.0),
+    ]
+
+
+def test_scores_del_modelo_se_normalizan() -> None:
+    """Un modelo que devuelve logits no debe romper el umbral de evidencia."""
+    reranker = CrossEncoderReranker(_settings())
+    reranker._predict = lambda pairs: [-3.0, 3.0, 0.0][: len(pairs)]
+    chunks, _ = reranker.rerank("consulta", _chunks(3), top_k=3)
+    assert all(0.0 <= c.score <= 1.0 for c in chunks)
+
+
+def test_puntuacion_por_sublotes() -> None:
+    """Puntuar 50 pares de golpe es un pico de memoria evitable."""
+    reranker = CrossEncoderReranker(_settings(rerank_batch_size=2))
+    lotes: list[int] = []
+
+    def _spy(pairs):
+        lotes.append(len(pairs))
+        return [0.5] * len(pairs)
+
+    reranker._predict = _spy
+    reranker.rerank("consulta", _chunks(5), top_k=3)
+    assert lotes == [2, 2, 1]
+
+
+def test_el_pasaje_se_recorta_al_presupuesto_del_modelo() -> None:
+    """Regresión: el tokenizador truncaba por su cuenta y se comía el artículo.
+
+    Con un pasaje largo, el encabezado (artículo y rúbrica) podía quedar fuera de
+    la ventana, que es justo la señal que distingue fragmentos de la misma norma.
+    """
+    reranker = CrossEncoderReranker(_settings(rerank_max_length=100))
+    capturados: list[tuple[str, str]] = []
+
+    def _spy(pairs):
+        capturados.extend(pairs)
+        return [1.0] * len(pairs)
+
+    reranker._predict = _spy
+    largo = RetrievedChunk(
+        id="p0",
+        score=0.5,
+        payload={"texto": "x" * 100_000, "articulo": "Artículo 21", "rubrica": "Plazos"},
+    )
+    reranker.rerank("plazo", [largo], top_k=1)
+    pasaje = capturados[0][1]
+    assert len(pasaje) <= 100 * 3, "el pasaje debe caber en la ventana del modelo"
+    assert pasaje.startswith("Artículo 21 — Plazos"), "el encabezado se conserva siempre"
+
+
+def test_candidatos_acotados() -> None:
+    """rerank_candidates fija el techo de latencia del cross-encoder."""
+    reranker = CrossEncoderReranker(_settings(rerank_candidates=3))
+    vistos: list[int] = []
+
+    def _spy(pairs):
+        vistos.append(len(pairs))
+        return [0.5] * len(pairs)
+
+    reranker._predict = _spy
+    reranker.rerank("consulta", _chunks(20), top_k=2)
+    assert sum(vistos) == 3
+
+
+def test_mezcla_con_rrf_conserva_la_senal_de_la_fusion() -> None:
+    """Con blend=1 manda el orden de la fusión, no el del cross-encoder."""
+    reranker = CrossEncoderReranker(_settings(rerank_rrf_blend=1.0))
+    # El cross-encoder invertiría el orden; la mezcla total lo impide.
+    reranker._predict = lambda pairs: [0.0, 0.5, 1.0]
+    chunks, reranked = reranker.rerank("consulta", _chunks(3), top_k=3)
+    assert reranked is True
+    assert [c.id for c in chunks] == ["p0", "p1", "p2"]
+
+
+def test_sin_mezcla_manda_el_cross_encoder() -> None:
+    reranker = CrossEncoderReranker(_settings(rerank_rrf_blend=0.0))
+    reranker._predict = lambda pairs: [0.0, 0.5, 1.0]
+    chunks, _ = reranker.rerank("consulta", _chunks(3), top_k=3)
+    assert [c.id for c in chunks] == ["p2", "p1", "p0"]
 
 
 def test_carga_fallida_del_modelo_no_propaga(monkeypatch) -> None:

@@ -1,6 +1,12 @@
-# Evaluación de recuperación con umbrales (quality gate).
-# Corre en el runner self-hosted con GPU (stack local levantado) bajo demanda
-# y cada noche. Falla el workflow si hit@5 / MRR / nDCG@10 caen del umbral.
+# Evaluación con umbrales (quality gates).
+#
+# Dos niveles, con dos velocidades:
+#   - recuperación: hit@5 / MRR / nDCG@10, determinista y sin juez LLM;
+#   - generación: abstención y citas verificadas (determinista) y, opcionalmente,
+#     RAGAS con juez configurable.
+#
+# Corre en el runner self-hosted con GPU (stack local levantado) bajo demanda y
+# cada noche.
 name: eval
 
 # Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
@@ -19,6 +25,10 @@ on:
       min_ndcg:
         description: "Umbral nDCG@10"
         default: "0.50"
+      ragas:
+        description: "Ejecutar además RAGAS (lento, requiere juez)"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 3 * * *"  # nightly 03:00 UTC
 
@@ -33,6 +43,14 @@ jobs:
 
       - name: Levantar servicios (qdrant/postgres/redis/minio)
         run: docker compose up -d qdrant postgres redis minio
+
+      # Antes de medir, comprobar que el golden set es válido. Un identificador
+      # de artículo mal escrito no falla: simplemente nunca se recupera, y la
+      # métrica baja como si el retriever fuera peor de lo que es.
+      - name: Validar el golden set contra el índice
+        env:
+          NORMARAG_QDRANT_URL: http://localhost:6333
+        run: python scripts/eval_retrieval.py --validate-golden --golden evals/golden.jsonl
 
       - name: Evaluación de recuperación (gate)
         # Las entradas del workflow pasan por el entorno, nunca interpoladas en
@@ -51,5 +69,44 @@ jobs:
             --min-mrr "$MIN_MRR" \
             --min-ndcg "$MIN_NDCG"
 
-      # TODO(jairo): job nightly adicional con RAGAS completo (grupo eval) y
-      # publicación de resultados como artefacto + score en Langfuse.
+      # La tabla de ablations deja de ser un ejercicio manual: se regenera en
+      # cada nightly y queda como artefacto para pegar en el README.
+      - name: Tabla de ablations
+        continue-on-error: true
+        env:
+          NORMARAG_QDRANT_URL: http://localhost:6333
+        run: python scripts/eval_retrieval.py --ablations | tee ablations.md
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ablations
+          path: ablations.md
+          if-no-files-found: ignore
+
+  generation-gate:
+    needs: retrieval-gate
+    runs-on: [self-hosted, gpu]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar dependencias (con el grupo de evaluación)
+        run: pip install -e ".[dev,embed-cpu,eval]"
+
+      # Mide lo que el usuario ve: que el sistema se abstenga cuando no hay
+      # evidencia y que cite fuentes que existen de verdad.
+      - name: Gate de generación (abstención y citas verificadas)
+        env:
+          NORMARAG_QDRANT_URL: http://localhost:6333
+        run: |
+          python scripts/eval_generation.py \
+            --golden evals/golden.jsonl \
+            --out generacion.jsonl \
+            ${{ github.event.inputs.ragas == 'true' && '--ragas' || '' }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muestras-generacion
+          path: generacion.jsonl
+          if-no-files-found: ignore

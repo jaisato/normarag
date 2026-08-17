@@ -48,6 +48,7 @@ from normarag.api.schemas import (
 )
 from normarag.config import Settings, get_settings
 from normarag.generation.citations import extract_and_verify
+from normarag.generation.grounding import answer_is_abstention, is_grounded
 from normarag.generation.prompts import NO_EVIDENCE_ANSWER
 from normarag.observability import observe_span, setup_metrics, trace_event
 from normarag.retrieval.hybrid import RetrievedChunk
@@ -71,31 +72,6 @@ def _to_chunk_result(chunk: RetrievedChunk) -> ChunkResult:
     )
 
 
-def _is_grounded(chunks: list[RetrievedChunk], settings: Settings, *, reranked: bool) -> bool:
-    """Hay evidencia si llegaron chunks y el mejor score supera el umbral.
-
-    El umbral depende de **qué escala** produjo el score, que no es la misma en
-    las dos ramas:
-
-    * Con reranker, el score es del cross-encoder, aproximadamente en [0, 1].
-    * Sin reranker (fallback elegante), el score es de la fusión RRF: del orden
-      de 1/(60+rango) ≈ 0,016-0,033.
-
-    Con un único umbral, el valor razonable para una rama deja la otra
-    inservible: ``0.25`` sobre scores RRF hace que *toda* consulta responda
-    "no consta". Y el fallback no es un caso raro — el reranker vive en el grupo
-    opcional ``embed-gpu``, que la instalación de desarrollo no incluye.
-    """
-    if not chunks:
-        return False
-    threshold = (
-        settings.min_score_threshold if reranked else settings.min_score_threshold_rrf
-    )
-    if threshold > 0 and chunks[0].score < threshold:
-        return False
-    return True
-
-
 def _answer_is_grounded(answer: str, citations: list[CitationModel]) -> bool:
     """Decide si una respuesta ya generada está realmente fundamentada.
 
@@ -108,7 +84,7 @@ def _answer_is_grounded(answer: str, citations: list[CitationModel]) -> bool:
     * ninguna cita verificada contra los fragmentos recuperados => no
       fundamentada (el modelo se inventó sus fuentes).
     """
-    if answer.strip().startswith(NO_EVIDENCE_ANSWER):
+    if answer_is_abstention(answer):
         return False
     return any(c.verificada for c in citations)
 
@@ -201,9 +177,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         filters = body.filters.to_retrieval_filters() if body.filters else None
         with observe_span("retrieval"):
             chunks, reranked = retriever.search(
-                body.question, top_k=body.top_k, filters=filters
+                body.question, top_k=body.top_k, filters=filters, expand_parents=True
             )
-        if not _is_grounded(chunks, settings, reranked=reranked):
+        if not is_grounded(chunks, settings, reranked=reranked):
             trace_event("ask_no_evidence", {"n_results": len(chunks)})
             return AskResponse(
                 answer=NO_EVIDENCE_ANSWER,
@@ -260,11 +236,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # bucle de eventos y con él todo el proceso: ninguna otra petición
         # progresaba mientras tanto.
         chunks, reranked = await run_in_threadpool(
-            partial(retriever.search, body.question, top_k=body.top_k, filters=filters)
+            partial(
+                retriever.search,
+                body.question,
+                top_k=body.top_k,
+                filters=filters,
+                expand_parents=True,
+            )
         )
 
         async def event_stream() -> AsyncIterator[str]:
-            if not _is_grounded(chunks, settings, reranked=reranked):
+            if not is_grounded(chunks, settings, reranked=reranked):
                 yield _sse({"delta": NO_EVIDENCE_ANSWER})
                 yield _sse({"event": "done", "grounded": False, "citations": []})
                 return
@@ -294,7 +276,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for c in extract_and_verify("".join(collected), chunks)
             ]
             answer = "".join(collected)
-            grounded = not answer.strip().startswith(NO_EVIDENCE_ANSWER) and any(
+            grounded = not answer_is_abstention(answer) and any(
                 c["verificada"] for c in citations
             )
             yield _sse({"event": "done", "grounded": grounded, "citations": citations})

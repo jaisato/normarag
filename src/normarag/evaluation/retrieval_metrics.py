@@ -13,6 +13,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: Preguntas cuya respuesta correcta es abstenerse: no hay artículo relevante.
+#: Se excluyen de las métricas de recuperación (hit@k sobre un conjunto de
+#: relevantes vacío no está definido) y se miden aparte, en el gate de
+#: generación. Sin ellas, un sistema que responde siempre algo puntúa igual que
+#: uno que sabe cuándo callar.
+TIPO_NEGATIVA = "negativa"
+
 
 @dataclass(slots=True)
 class GoldenExample:
@@ -22,6 +29,14 @@ class GoldenExample:
     question: str
     relevant_ids: tuple[str, ...]
     reference_answer: str = ""
+    #: "factual" | "lexica" | "multi" | "negativa". Permite desglosar las
+    #: métricas: una media global esconde que la rama léxica no funciona.
+    tipo: str = "factual"
+
+    @property
+    def es_negativa(self) -> bool:
+        """La respuesta correcta es abstenerse."""
+        return self.tipo == TIPO_NEGATIVA or not self.relevant_ids
 
 
 @dataclass(slots=True)
@@ -34,6 +49,10 @@ class RetrievalReport:
     ndcg_at_10: float
     k: int
     per_query: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: Mismas métricas restringidas a cada ``tipo``, para ver dónde falla.
+    por_tipo: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: Preguntas negativas, excluidas de las medias de arriba.
+    n_negativas: int = 0
 
 
 def load_golden(path: Path | str) -> list[GoldenExample]:
@@ -50,6 +69,7 @@ def load_golden(path: Path | str) -> list[GoldenExample]:
                 question=str(raw["question"]),
                 relevant_ids=tuple(raw["relevant_ids"]),
                 reference_answer=str(raw.get("reference_answer", "")),
+                tipo=str(raw.get("tipo", "factual")),
             )
         )
     return examples
@@ -95,23 +115,45 @@ def evaluate_run(
     *,
     k: int = 5,
 ) -> RetrievalReport:
-    """Evalúa un run {qid -> ids recuperados ordenados} contra el golden set."""
+    """Evalúa un run {qid -> ids recuperados ordenados} contra el golden set.
+
+    Las preguntas negativas (sin artículo relevante) se excluyen de las medias:
+    hit@k sobre un conjunto de relevantes vacío no está definido, y promediar
+    ceros castigaría al sistema por acertar. Se miden en el gate de generación,
+    donde lo que se comprueba es que el sistema se abstenga.
+    """
     if not golden:
         raise ValueError("Golden set vacío")
+    evaluables = [e for e in golden if not e.es_negativa]
+    if not evaluables:
+        raise ValueError("El golden set solo contiene preguntas negativas")
+
     per_query: dict[str, dict[str, float]] = {}
+    por_tipo_acc: dict[str, list[tuple[float, float, float]]] = {}
     hits: list[float] = []
     rrs: list[float] = []
     ndcgs: list[float] = []
-    for example in golden:
+    for example in evaluables:
         retrieved = list(run.get(example.qid, []))
         h = hit_at_k(example.relevant_ids, retrieved, k)
         rr = reciprocal_rank(example.relevant_ids, retrieved)
         nd = ndcg_at_k(example.relevant_ids, retrieved, 10)
         per_query[example.qid] = {"hit": h, "rr": rr, "ndcg10": nd}
+        por_tipo_acc.setdefault(example.tipo, []).append((h, rr, nd))
         hits.append(h)
         rrs.append(rr)
         ndcgs.append(nd)
-    n = len(golden)
+
+    n = len(evaluables)
+    por_tipo = {
+        tipo: {
+            "n": float(len(vals)),
+            "hit": sum(v[0] for v in vals) / len(vals),
+            "mrr": sum(v[1] for v in vals) / len(vals),
+            "ndcg10": sum(v[2] for v in vals) / len(vals),
+        }
+        for tipo, vals in sorted(por_tipo_acc.items())
+    }
     return RetrievalReport(
         n_queries=n,
         hit_at_k=sum(hits) / n,
@@ -119,6 +161,8 @@ def evaluate_run(
         ndcg_at_10=sum(ndcgs) / n,
         k=k,
         per_query=per_query,
+        por_tipo=por_tipo,
+        n_negativas=len(golden) - n,
     )
 
 

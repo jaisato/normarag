@@ -85,6 +85,19 @@ Otras decisiones de diseño relevantes:
 - **Re-indexado no aditivo**: cada punto lleva el `sha256` de la versión del
   documento; tras el upsert se barren los puntos de versiones anteriores, para
   que una norma consolidada no deje texto derogado recuperable.
+- **Parent-document expansion**: se recupera con el fragmento (la señal está
+  concentrada) y se responde con el artículo completo (el contexto está
+  entero). Los fragmentos del mismo artículo se colapsan en un bloque, así que
+  expandir además *libera* presupuesto de contexto. Activo en `/ask`, no en
+  `/search`, que debe reflejar lo que hay indexado.
+- **Reranking con escala conocida**: los scores se normalizan explícitamente a
+  [0, 1], de modo que `NORMARAG_MIN_SCORE_THRESHOLD` significa lo mismo con
+  sentence-transformers, con FlagEmbedding o con un modelo que devuelva logits.
+  El pasaje se recorta antes de puntuar, conservando siempre artículo y rúbrica.
+- **Multi-query expansion** (opcional): reformula la consulta con el LLM y
+  fusiona los rankings por RRF, atacando el desajuste entre la pregunta llana
+  del usuario y el lenguaje normativo. Apagado por defecto: cuesta una llamada
+  extra al LLM y hay que medirlo antes de encenderlo.
 - **Driver Postgres fuera de las deps core**: la lista mínima no incluye
   `psycopg`; la imagen Docker lo instala aparte y en local se usa SQLite por
   defecto (`pip install "psycopg[binary]"` si quieres Postgres sin Docker).
@@ -235,6 +248,14 @@ Dos niveles, con dos velocidades:
    con artículos de referencia). Sin juez LLM: deterministas y rápidas, son el
    **quality gate** de CI. Evaluación a nivel de artículo (`parent_id`).
 
+   El golden set tiene **59 preguntas** de 7 normas, etiquetadas por tipo:
+   `factual`, `lexica` (el usuario cita la norma literalmente: es el caso que
+   justifica la rama BM25), `multi` (la respuesta exige varios artículos) y
+   `negativa` (la respuesta correcta es abstenerse). Las negativas se excluyen
+   de hit@k —no está definido sobre un conjunto de relevantes vacío— y se miden
+   en el gate de generación. Las métricas se desglosan por tipo: una media
+   global esconde que la rama léxica no funciona.
+
    ```bash
    make eval
    # o con umbrales explícitos (exit code 1 si no se cumplen):
@@ -242,29 +263,58 @@ Dos niveles, con dos velocidades:
        --min-hit 0.60 --min-mrr 0.50 --min-ndcg 0.50
    # smoke sin servicios (verifica el cableado de métricas):
    python scripts/eval_retrieval.py --self-test
+   # comprueba que cada artículo de referencia existe en el índice:
+   python scripts/eval_retrieval.py --validate-golden
+   # regenera la tabla de ablations en markdown:
+   python scripts/eval_retrieval.py --ablations
    ```
 
-2. **RAGAS** (`faithfulness`, `answer_relevancy`, `context_precision`,
-   `context_recall`) con juez configurable vía LiteLLM
-   (`NORMARAG_JUDGE_MODEL`). Requiere `pip install -e ".[eval]"`; pensado para
-   el nightly, no para cada PR. Runner en
-   [`src/normarag/evaluation/ragas_suite.py`](src/normarag/evaluation/ragas_suite.py).
+   `--validate-golden` existe porque un identificador mal escrito no falla:
+   simplemente nunca se recupera, y la métrica baja como si el retriever fuera
+   peor de lo que es. Ejecútalo antes de fiarte de una cifra.
+
+2. **Gate de generación** ([`scripts/eval_generation.py`](scripts/eval_generation.py)):
+   mide lo que el usuario ve, no solo si se recuperó el artículo. Sin juez LLM
+   comprueba dos cosas que ya gatean: que el sistema **se abstenga** en las
+   preguntas negativas y que sus respuestas lleven **citas verificadas** contra
+   los fragmentos recuperados. Con `--ragas` añade `faithfulness`,
+   `answer_relevancy`, `context_precision` y `context_recall` con juez
+   configurable vía LiteLLM (`NORMARAG_JUDGE_MODEL`, grupo `eval`).
+
+   ```bash
+   python scripts/eval_generation.py --golden evals/golden.jsonl
+   python scripts/eval_generation.py --ragas --min-faithfulness 0.80
+   ```
 
 **Entrenamientos avanzados** (carpeta [`training/`](training)):
 `train_embeddings.py` mina pares (consulta sintética → artículo) con *hard
-negatives* BM25 y entrena con `MultipleNegativesRankingLoss`
-(sentence-transformers); `train_reranker.py` es un stub documentado
-(`TODO(jairo)`).
+negatives* BM25 y entrena con `MultipleNegativesRankingLoss`;
+`train_reranker.py` reutiliza ese minado y convierte cada triplete en dos pares
+etiquetados —(consulta, positivo, 1.0) y (consulta, negativo, 0.0)— para
+ajustar el cross-encoder. El split va **por artículo**, no por ejemplo: dos
+fragmentos del mismo artículo comparten casi todo el texto y repartirlos entre
+particiones daría una métrica de validación falsamente optimista.
+
+```bash
+# Preparar los pares sin GPU:
+python training/train_reranker.py --chunks-file data/chunks.jsonl \
+    --pairs-out data/rerank_pairs.jsonl --dry-run
+```
 
 Tabla de ablations (a rellenar con el corpus real; el diseño del sistema deja
 cada variante a un flag de configuración):
 
+Se regenera con `python scripts/eval_retrieval.py --ablations` (cada variante es
+un cambio de configuración, no un parche en el código) y el nightly la publica
+como artefacto:
+
 | Configuración | hit@5 | MRR | nDCG@10 |
 |---|---|---|---|
 | Denso solo | — | — | — |
+| Disperso solo (BM25) | — | — | — |
 | Híbrido (RRF) | — | — | — |
 | Híbrido + reranker | — | — | — |
-| Híbrido + reranker + contextual | — | — | — |
+| Híbrido + reranker + multi-query | — | — | — |
 
 ## Despliegue a producción
 

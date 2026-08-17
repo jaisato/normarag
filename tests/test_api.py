@@ -49,11 +49,13 @@ class FakeRetriever:
         # la API no lo verificaba nadie.
         self.last_top_k: int | None = None
         self.last_filters = None
+        self.last_expand_parents: bool | None = None
 
-    def search(self, query, *, top_k=None, filters=None):
+    def search(self, query, *, top_k=None, filters=None, expand_parents=False):
         self.calls.append(query)
         self.last_top_k = top_k
         self.last_filters = filters
+        self.last_expand_parents = expand_parents
         return list(self.chunks), self.reranked
 
 
@@ -308,6 +310,27 @@ def test_filtro_de_fecha_imposible_devuelve_422(api) -> None:
         json={"query": "silencio administrativo", "filters": {"fecha_hasta": "2026-13-45"}},
     )
     assert response.status_code == 422
+
+
+def test_ask_expande_a_articulo_completo_y_search_no(api) -> None:
+    """/ask entrega el artículo entero; /search devuelve lo que hay indexado.
+
+    Los fragmentos pequeños recuperan mejor y los artículos completos responden
+    mejor, pero /search existe para inspeccionar el índice: expandir ahí daría
+    una imagen falsa de lo que contiene.
+    """
+    client, retriever, _ = api
+    client.post("/search", json={"query": "plazo para resolver"})
+    assert retriever.last_expand_parents is False
+
+    client.post("/ask", json={"question": "¿Plazo para resolver?"})
+    assert retriever.last_expand_parents is True
+
+
+def test_ask_stream_tambien_expande(api) -> None:
+    client, retriever, _ = api
+    client.post("/ask/stream", json={"question": "¿Plazo para resolver?"})
+    assert retriever.last_expand_parents is True
 
 
 def test_filtros_se_pasan_al_retriever(api) -> None:
