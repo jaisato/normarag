@@ -1,0 +1,84 @@
+"""CLI de ingesta.
+
+Ejemplos::
+
+    python -m normarag.ingestion.run --date 2026-07-31 --source boe
+    python -m normarag.ingestion.run --source arxiv --query "cat:cs.CL AND all:RAG"
+    python -m normarag.ingestion.run --date 2026-07-31 --source boe --enqueue
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Define los argumentos del CLI de ingesta."""
+    parser = argparse.ArgumentParser(
+        prog="python -m normarag.ingestion.run",
+        description="Ingesta de fuentes (BOE / arXiv) hacia Qdrant + Postgres",
+    )
+    parser.add_argument("--source", choices=["boe", "arxiv"], default="boe")
+    parser.add_argument("--date", help="Fecha del sumario BOE (AAAA-MM-DD); por defecto, hoy")
+    parser.add_argument("--query", help="Consulta arXiv (sintaxis search_query)")
+    parser.add_argument(
+        "--sections",
+        nargs="*",
+        help="Códigos de sección BOE (p. ej. 1 2A); por defecto, settings.boe_sections",
+    )
+    parser.add_argument("--max-docs", type=int, help="Tope de documentos a procesar")
+    parser.add_argument(
+        "--skip-index",
+        action="store_true",
+        help="Registrar y procesar sin generar embeddings ni tocar Qdrant",
+    )
+    parser.add_argument(
+        "--enqueue",
+        action="store_true",
+        help="Encolar el trabajo en RQ (requiere Redis y un worker activo)",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Punto de entrada del CLI. Devuelve el código de salida del proceso."""
+    args = build_arg_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
+    )
+
+    if args.enqueue:
+        from normarag.ingestion.worker import enqueue_ingest
+
+        job_id = enqueue_ingest(
+            args.source,
+            date_iso=args.date,
+            query=args.query,
+            sections=args.sections,
+            max_docs=args.max_docs,
+            skip_index=args.skip_index,
+        )
+        print(json.dumps({"enqueued": True, "job_id": job_id}))
+        return 0
+
+    from normarag.ingestion.pipeline import run_ingest_sync
+
+    report = run_ingest_sync(
+        args.source,
+        date_iso=args.date,
+        query=args.query,
+        sections=args.sections,
+        max_docs=args.max_docs,
+        skip_index=args.skip_index,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if not report.get("errors") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

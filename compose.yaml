@@ -1,0 +1,210 @@
+# NormaRAG — stack local completo.
+# Perfil por defecto: qdrant + postgres + minio + redis + api + worker.
+# Perfil "ui":  interfaz Gradio.
+# Perfil "gpu": servicio Ollama propio con GPU (alternativa al Ollama del host).
+#
+# El LLM por defecto es el Ollama del HOST (http://host.docker.internal:11434),
+# accesible desde los contenedores gracias a extra_hosts host-gateway.
+#
+# SEGURIDAD — dos reglas que este fichero aplica de forma deliberada:
+#
+# 1. Los servicios de datos (qdrant, postgres, minio, redis) se publican SOLO en
+#    127.0.0.1. Antes escuchaban en 0.0.0.0, y Redis sin contraseña junto a un
+#    worker RQ es ejecución remota de código: quien alcanza el puerto encola un
+#    job que el worker ejecuta como Python. Solo la API (y la UI) se exponen.
+# 2. Las credenciales no tienen valor por defecto: ``${VAR:?mensaje}`` aborta el
+#    arranque si faltan. Una clave por defecto conocida (estaba en el
+#    repositorio) es una clave pública. Genera un .env con ``make secrets``.
+
+name: normarag
+
+x-app-env: &app-env
+  NORMARAG_QDRANT_URL: http://qdrant:6333
+  NORMARAG_QDRANT_API_KEY: ${QDRANT_API_KEY:?define QDRANT_API_KEY (ejecuta "make secrets")}
+  NORMARAG_POSTGRES_DSN: postgresql+psycopg://normarag:${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD (ejecuta "make secrets")}@postgres:5432/normarag
+  NORMARAG_REDIS_URL: redis://:${REDIS_PASSWORD:?define REDIS_PASSWORD (ejecuta "make secrets")}@redis:6379/0
+  NORMARAG_MINIO_ENDPOINT: http://minio:9000
+  NORMARAG_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-normarag}
+  NORMARAG_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?define MINIO_ROOT_PASSWORD (ejecuta "make secrets")}
+  NORMARAG_LLM_API_BASE: ${NORMARAG_LLM_API_BASE:-http://host.docker.internal:11434}
+  NORMARAG_LLM_MODEL: ${NORMARAG_LLM_MODEL:-ollama/qwen3:8b}
+  NORMARAG_ADMIN_API_KEY: ${NORMARAG_ADMIN_API_KEY:?define NORMARAG_ADMIN_API_KEY (ejecuta "make secrets")}
+  NORMARAG_DATA_DIR: /app/data
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?define QDRANT_API_KEY}
+    ports:
+      # Solo loopback: sin API key, cualquiera en la red podía leer, borrar y
+      # envenenar la colección.
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    deploy:
+      resources:
+        limits:
+          memory: 4g
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: normarag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD}
+      POSTGRES_DB: normarag
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U normarag -d normarag"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-normarag}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?define MINIO_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # requirepass es lo que cierra la vía de ejecución remota de código vía RQ.
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?define REDIS_PASSWORD}"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?define REDIS_PASSWORD}
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      args:
+        # Solo el backend de embeddings que la API usa realmente. Antes se
+        # instalaban embed-cpu y embed-gpu a la vez: onnxruntime *y* torch en la
+        # misma imagen, varios GB para usar uno de los dos.
+        EXTRAS: ${API_EXTRAS:-embed-cpu}
+    image: ghcr.io/jairosarabia/normarag:latest
+    environment:
+      <<: *app-env
+    # Único servicio expuesto fuera de loopback (detrás de Traefik en el VPS).
+    ports:
+      - "8010:8000"
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        limits:
+          memory: 6g
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      args:
+        EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
+    image: ghcr.io/jairosarabia/normarag:latest
+    command: ["python", "-m", "normarag.ingestion.worker"]
+    environment:
+      <<: *app-env
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        limits:
+          memory: 6g
+    restart: unless-stopped
+
+  gradio:
+    profiles: ["ui"]
+    build:
+      context: .
+      args:
+        EXTRAS: ui
+    image: ghcr.io/jairosarabia/normarag-ui:latest
+    command: ["python", "ui/app.py"]
+    environment:
+      NORMARAG_API_URL: http://api:8000
+      GRADIO_SERVER_NAME: 0.0.0.0
+    ports:
+      - "7860:7860"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  ollama:
+    profiles: ["gpu"]
+    image: ollama/ollama:latest
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  qdrant-data:
+  pg-data:
+  minio-data:
+  app-data:
+  ollama-data:

@@ -1,0 +1,336 @@
+"""Orquestación de la ingesta: descarga -> registro -> procesado -> indexado.
+
+Flujo BOE (idempotente): sumario del día -> por cada documento nuevo o
+modificado: descargar XML, guardar crudo, parsear, chunking estructural,
+enriquecimiento contextual, dedup y upsert en Qdrant. El estado vive en el
+registro (Postgres/SQLite) para que relanzar no duplique trabajo.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass, field
+
+from normarag.config import Settings
+from normarag.ingestion.arxiv import ArxivClient
+from normarag.ingestion.boe import BoeClient, BoeSummaryItem, iter_summary_items
+from normarag.ingestion.registry import IngestionRegistry
+from normarag.ingestion.storage import build_raw_store
+from normarag.processing.chunker import Chunk, chunk_document
+from normarag.processing.contextual import (
+    build_context_header,
+    enrich_chunks,
+    header_reserve_for,
+)
+from normarag.processing.dedup import content_hash, deduplicate_chunks
+from normarag.processing.parser import parse_boe_document
+
+logger = logging.getLogger("normarag.ingestion.pipeline")
+
+
+@dataclass(slots=True)
+class IngestReport:
+    """Resumen de una ejecución de ingesta."""
+
+    source: str
+    processed: int = 0
+    skipped: int = 0
+    errors: int = 0
+    total_chunks: int = 0
+    #: Documentos parseados que no produjeron ningún chunk. Antes se contaban
+    #: como procesados con éxito y desaparecían del índice sin dejar rastro.
+    empty: int = 0
+    error_ids: list[str] = field(default_factory=list)
+    empty_ids: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, object]:
+        """Serializa el informe para logs y respuestas de la API."""
+        return {
+            "source": self.source,
+            "processed": self.processed,
+            "skipped": self.skipped,
+            "errors": self.errors,
+            "empty": self.empty,
+            "total_chunks": self.total_chunks,
+            "error_ids": list(self.error_ids),
+            "empty_ids": list(self.empty_ids),
+        }
+
+
+def _build_indexer(settings: Settings):
+    """Construye el indexador Qdrant (import interno para arranque ligero)."""
+    from normarag.indexing.upsert import QdrantIndexer
+
+    return QdrantIndexer(settings)
+
+
+async def _download_in_batches(
+    client: BoeClient, items: list[BoeSummaryItem], concurrency: int
+) -> AsyncIterator[tuple[BoeSummaryItem, bytes | BaseException]]:
+    """Descarga los XML en lotes concurrentes y los entrega en orden.
+
+    Un sumario del BOE tiene decenas o cientos de documentos y se descargaban de
+    uno en uno: la ingesta pasaba la mayor parte del tiempo esperando a la red.
+
+    La concurrencia está acotada (por respeto al servicio del BOE y para no
+    disparar la memoria: solo un lote vive en memoria a la vez) y el procesado
+    posterior sigue siendo secuencial, porque el indexador y el modelo de
+    embeddings no son seguros entre hilos.
+
+    Los fallos se devuelven como excepción junto a su ítem en lugar de abortar el
+    lote: cada documento se contabiliza por separado en el informe.
+    """
+    size = max(1, concurrency)
+    for start in range(0, len(items), size):
+        batch = items[start : start + size]
+        results = await asyncio.gather(
+            *(client.fetch_document_xml(item.identificador) for item in batch),
+            return_exceptions=True,
+        )
+        for item, result in zip(batch, results, strict=True):
+            yield item, result
+
+
+async def ingest_boe_date(
+    date: dt.date,
+    settings: Settings,
+    *,
+    sections: Iterable[str] | None = None,
+    max_docs: int | None = None,
+    skip_index: bool = False,
+) -> IngestReport:
+    """Ingesta el BOE de un día concreto.
+
+    Args:
+        date: fecha del sumario (AAAA-MM-DD).
+        settings: configuración de la aplicación.
+        sections: códigos de sección a incluir (por defecto, settings.boe_sections).
+        max_docs: tope de documentos (útil en pruebas manuales).
+        skip_index: si es True, registra y procesa pero no genera embeddings.
+    """
+    report = IngestReport(source="boe")
+    registry = IngestionRegistry(settings.postgres_dsn)
+    raw_store = build_raw_store(settings)
+    indexer = None if skip_index else _build_indexer(settings)
+
+    client = BoeClient(settings)
+    try:
+        summary = await client.fetch_summary(date)
+        if summary is None:
+            logger.info("Sin sumario BOE para %s; nada que ingerir", date.isoformat())
+            return report
+
+        items = list(iter_summary_items(summary, sections or settings.boe_sections))
+        if max_docs is not None:
+            items = items[:max_docs]
+        logger.info("Sumario BOE %s: %d documentos candidatos", date.isoformat(), len(items))
+
+        async for item, xml_bytes in _download_in_batches(
+            client, items, settings.boe_download_concurrency
+        ):
+            try:
+                if isinstance(xml_bytes, BaseException):
+                    raise xml_bytes
+                sha = content_hash(xml_bytes.decode("utf-8", errors="replace"))
+                if not registry.should_process(item.identificador, sha):
+                    report.skipped += 1
+                    continue
+                registry.register_pending(
+                    item.identificador,
+                    source="boe",
+                    sha256=sha,
+                    title=item.titulo,
+                    published_at=date.isoformat(),
+                )
+                raw_store.save("boe", item.identificador, xml_bytes)
+
+                doc = parse_boe_document(xml_bytes)
+                # La cabecera contextual se antepone después, así que hay que
+                # reservarle sitio ahora: si no, el texto indexado desborda la
+                # ventana del modelo de embeddings y se trunca en silencio.
+                chunks = chunk_document(
+                    doc,
+                    min_chars=settings.chunk_min_chars,
+                    max_chars=settings.chunk_max_chars,
+                    header_reserve=header_reserve_for(doc),
+                )
+                chunks = enrich_chunks(chunks, doc)
+                chunks, dropped = deduplicate_chunks(chunks)
+                if dropped:
+                    logger.debug("%s: %d chunks duplicados descartados", doc.doc_id, dropped)
+
+                if not chunks:
+                    # Sin chunks no hay nada en el índice: no puede contar como
+                    # procesado, o el documento no se reintentaría jamás.
+                    logger.warning(
+                        "%s: el parser no extrajo ningún fragmento indexable",
+                        item.identificador,
+                    )
+                    registry.mark_no_content(
+                        item.identificador, "parseado sin fragmentos indexables"
+                    )
+                    report.empty += 1
+                    report.empty_ids.append(item.identificador)
+                    continue
+
+                if indexer is not None:
+                    indexer.index_chunks(
+                        chunks,
+                        fuente="boe",
+                        tipo_norma="legislacion",
+                        rango=doc.rango,
+                        titulo_norma=doc.titulo,
+                        fecha_publicacion=doc.fecha_publicacion,
+                        url_oficial=doc.url_oficial,
+                        doc_sha256=sha,
+                    )
+                    # Barre los chunks de versiones anteriores de esta misma norma.
+                    indexer.purge_stale_points(doc.doc_id, sha)
+                    registry.mark_processed(item.identificador)
+                else:
+                    registry.mark_parsed(item.identificador)
+                report.processed += 1
+                report.total_chunks += len(chunks)
+            except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
+                logger.exception("Error procesando %s", item.identificador)
+                registry.mark_error(item.identificador, str(exc))
+                report.errors += 1
+                report.error_ids.append(item.identificador)
+    finally:
+        await client.aclose()
+
+    logger.info("Ingesta BOE %s terminada: %s", date.isoformat(), report.as_dict())
+    return report
+
+
+async def ingest_arxiv_query(
+    query: str,
+    settings: Settings,
+    *,
+    max_docs: int = 25,
+    skip_index: bool = False,
+) -> IngestReport:
+    """Ingesta resultados de una búsqueda en arXiv (título + abstract)."""
+    from normarag.processing.chunker import split_text
+
+    report = IngestReport(source="arxiv")
+    registry = IngestionRegistry(settings.postgres_dsn)
+    raw_store = build_raw_store(settings)
+    indexer = None if skip_index else _build_indexer(settings)
+
+    client = ArxivClient(settings)
+    try:
+        entries = await client.search(query, max_results=max_docs)
+        for entry in entries:
+            doc_key = f"arxiv:{entry.entry_id}"
+            try:
+                body = f"{entry.title}\n{entry.summary}"
+                sha = content_hash(body)
+                if not registry.should_process(doc_key, sha):
+                    report.skipped += 1
+                    continue
+                registry.register_pending(
+                    doc_key,
+                    source="arxiv",
+                    sha256=sha,
+                    title=entry.title,
+                    published_at=entry.published,
+                )
+                raw_store.save("arxiv", entry.entry_id, body.encode("utf-8"), suffix=".txt")
+
+                header = build_context_header(
+                    rango="Artículo científico",
+                    titulo=entry.title,
+                    doc_id=doc_key,
+                    fecha_publicacion=entry.published,
+                )
+                parent_id = f"{doc_key}#abstract"
+                # Mismo criterio que en el BOE: `text` limpio para el payload y el
+                # prompt; la cabecera solo en el texto que se vectoriza, con su
+                # espacio reservado en el corte.
+                body_max = max(1, settings.chunk_max_chars - len(header) - 2)
+                chunks = [
+                    Chunk(
+                        chunk_id=f"{parent_id}#c{idx}",
+                        doc_id=doc_key,
+                        parent_id=parent_id,
+                        article_label="Abstract",
+                        article_heading=entry.title,
+                        heading_path=(),
+                        text=piece,
+                        order=idx,
+                        indexed_text=f"{header}\n\n{piece}",
+                    )
+                    for idx, piece in enumerate(
+                        split_text(body, settings.chunk_min_chars, body_max)
+                    )
+                ]
+                chunks, _ = deduplicate_chunks(chunks)
+                if not chunks:
+                    registry.mark_no_content(doc_key, "entrada arXiv sin texto indexable")
+                    report.empty += 1
+                    report.empty_ids.append(doc_key)
+                    continue
+                if indexer is not None:
+                    indexer.index_chunks(
+                        chunks,
+                        fuente="arxiv",
+                        tipo_norma="articulo_cientifico",
+                        rango="preprint",
+                        titulo_norma=entry.title,
+                        fecha_publicacion=entry.published,
+                        url_oficial=entry.url_abs,
+                        doc_sha256=sha,
+                    )
+                    indexer.purge_stale_points(doc_key, sha)
+                    registry.mark_processed(doc_key)
+                else:
+                    registry.mark_parsed(doc_key)
+                report.processed += 1
+                report.total_chunks += len(chunks)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Error procesando %s", doc_key)
+                registry.mark_error(doc_key, str(exc))
+                report.errors += 1
+                report.error_ids.append(doc_key)
+    finally:
+        await client.aclose()
+
+    logger.info("Ingesta arXiv '%s' terminada: %s", query, report.as_dict())
+    return report
+
+
+def run_ingest_sync(
+    source: str,
+    date_iso: str | None = None,
+    *,
+    query: str | None = None,
+    sections: Iterable[str] | None = None,
+    max_docs: int | None = None,
+    skip_index: bool = False,
+    settings: Settings | None = None,
+) -> dict[str, object]:
+    """Punto de entrada síncrono (CLI, jobs RQ y BackgroundTasks de FastAPI)."""
+    settings = settings or Settings()
+    if source == "boe":
+        date = dt.date.fromisoformat(date_iso) if date_iso else dt.date.today()
+        report = asyncio.run(
+            ingest_boe_date(
+                date, settings, sections=sections, max_docs=max_docs, skip_index=skip_index
+            )
+        )
+    elif source == "arxiv":
+        report = asyncio.run(
+            ingest_arxiv_query(
+                query or "cat:cs.CL AND all:retrieval augmented generation",
+                settings,
+                max_docs=max_docs or 25,
+                skip_index=skip_index,
+            )
+        )
+    else:
+        raise ValueError(f"Fuente no soportada: {source!r} (usa 'boe' o 'arxiv')")
+    return report.as_dict()

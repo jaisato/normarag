@@ -1,0 +1,65 @@
+{
+  "status": { "code": "200", "text": "ok" },
+  "data": {
+    "sumario": {
+      "metadatos": { "publicacion": "BOE", "fecha_publicacion": "20260730" },
+      "diario": {
+        "numero": "182",
+        "sumario_diario": {
+          "identificador": "BOE-S-2026-182",
+          "url_pdf": { "texto": "https://www.boe.es/boe/dias/2026/07/30/pdfs/BOE-S-2026-182.pdf" }
+        },
+        "seccion": [
+          {
+            "codigo": "1",
+            "nombre": "I. Disposiciones generales",
+            "departamento": [
+              {
+                "codigo": "7723",
+                "nombre": "JEFATURA DEL ESTADO",
+                "epigrafe": {
+                  "nombre": "Inteligencia artificial",
+                  "item": {
+                    "identificador": "BOE-A-2026-12345",
+                    "control": "123456789",
+                    "titulo": "Ley 5/2026, de 28 de julio, de fomento del ecosistema de inteligencia artificial.",
+                    "url_pdf": { "texto": "https://www.boe.es/boe/dias/2026/07/30/pdfs/BOE-A-2026-12345.pdf" },
+                    "url_html": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2026-12345",
+                    "url_xml": "https://www.boe.es/diario_boe/xml.php?id=BOE-A-2026-12345"
+                  }
+                }
+              },
+              {
+                "codigo": "1300",
+                "nombre": "MINISTERIO DE HACIENDA",
+                "item": [
+                  {
+                    "identificador": "BOE-A-2026-12346",
+                    "titulo": "Real Decreto 612/2026, de 28 de julio, sobre facturación electrónica.",
+                    "url_pdf": { "texto": "https://www.boe.es/boe/dias/2026/07/30/pdfs/BOE-A-2026-12346.pdf" },
+                    "url_html": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2026-12346",
+                    "url_xml": "https://www.boe.es/diario_boe/xml.php?id=BOE-A-2026-12346"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "codigo": "2A",
+            "nombre": "II. Autoridades y personal. - A. Nombramientos",
+            "departamento": {
+              "codigo": "1310",
+              "nombre": "MINISTERIO DE JUSTICIA",
+              "item": {
+                "identificador": "BOE-A-2026-12399",
+                "titulo": "Orden por la que se nombra personal funcionario.",
+                "url_html": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2026-12399",
+                "url_xml": "https://www.boe.es/diario_boe/xml.php?id=BOE-A-2026-12399"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,121 @@
+"""Tests de extracción, normalización y verificación de citas."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from normarag.generation.citations import (
+    extract_and_verify,
+    extract_citations,
+    normalize_article,
+    verify_citations,
+)
+from normarag.retrieval.hybrid import RetrievedChunk
+
+
+def _chunk(doc_id: str, articulo: str) -> RetrievedChunk:
+    payload: dict[str, Any] = {"doc_id": doc_id, "articulo": articulo, "texto": "..."}
+    return RetrievedChunk(id="p1", score=0.9, payload=payload)
+
+
+def test_extrae_el_formato_del_contrato() -> None:
+    citations = extract_citations("El plazo es de tres meses [BOE-A-2015-10565, art. 21].")
+    assert len(citations) == 1
+    assert citations[0].doc_id == "BOE-A-2015-10565"
+    assert citations[0].articulo == "21"
+    # Una cita recién extraída aún no está verificada.
+    assert citations[0].verificada is False
+
+
+@pytest.mark.parametrize(
+    ("texto", "esperado"),
+    [
+        ("[BOE-A-2015-10565, art. 21]", "21"),
+        ("[BOE-A-2015-10565, arts. 21 y 22]", "21 y 22"),
+        ("[BOE-A-2015-10565, artículo 21]", "21"),
+        ("[BOE-A-2015-10565, Artículo 21]", "21"),
+        ("[BOE-A-2015-10565, art 21]", "21"),
+    ],
+)
+def test_variantes_del_separador_no_corrompen_el_articulo(texto: str, esperado: str) -> None:
+    """Regresión del patrón laxo ``arts?\\.?``.
+
+    Con el patrón anterior, "[BOE-A-2015-10565, Artículo 21]" consumía solo el
+    "Art" y devolvía ``'ículo 21'`` como número de artículo. Y el formato con
+    "Artículo" era precisamente el que el contexto ponía delante del modelo en
+    cada bloque, así que la corrupción no era un caso de laboratorio.
+    """
+    citations = extract_citations(texto)
+    assert len(citations) == 1
+    assert citations[0].articulo == esperado
+
+
+def test_cita_sin_articulo() -> None:
+    citations = extract_citations("Lo regula la Ley [BOE-A-2015-10565].")
+    assert citations[0].articulo is None
+
+
+def test_dedup_preserva_el_orden() -> None:
+    texto = (
+        "[BOE-A-2015-10566, art. 17] y [BOE-A-2015-10565, art. 21] "
+        "y otra vez [BOE-A-2015-10566, art. 17]."
+    )
+    assert [c.doc_id for c in extract_citations(texto)] == [
+        "BOE-A-2015-10566",
+        "BOE-A-2015-10565",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("entrada", "esperado"),
+    [
+        ("Artículo 21", "21"),
+        ("art. 21", "21"),
+        ("21", "21"),
+        ("Artículo 14 bis", "14 bis"),
+        ("artículos 21", "21"),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_normalize_article(entrada: str | None, esperado: str) -> None:
+    """El payload guarda 'Artículo 21' y la cita extrae '21': hay que igualarlos."""
+    assert normalize_article(entrada) == esperado
+
+
+def test_verifica_cita_que_corresponde_a_evidencia() -> None:
+    chunks = [_chunk("BOE-A-2015-10565", "Artículo 21")]
+    citations = extract_and_verify("Tres meses [BOE-A-2015-10565, art. 21].", chunks)
+    assert citations[0].verificada is True
+
+
+def test_no_verifica_documento_inventado() -> None:
+    chunks = [_chunk("BOE-A-2015-10565", "Artículo 21")]
+    citations = extract_and_verify("Un año [BOE-A-2015-99999, art. 300].", chunks)
+    assert citations[0].verificada is False
+
+
+def test_no_verifica_articulo_inventado_del_documento_correcto() -> None:
+    """El documento se recuperó, pero no ese artículo."""
+    chunks = [_chunk("BOE-A-2015-10565", "Artículo 21")]
+    citations = extract_and_verify("Dice [BOE-A-2015-10565, art. 300].", chunks)
+    assert citations[0].verificada is False
+
+
+def test_cita_del_documento_sin_articulo_se_acepta() -> None:
+    """Citar la norma sin precisar artículo es menos preciso, no una invención."""
+    chunks = [_chunk("BOE-A-2015-10565", "Artículo 21")]
+    citations = extract_and_verify("Lo regula [BOE-A-2015-10565].", chunks)
+    assert citations[0].verificada is True
+
+
+def test_verificacion_sin_chunks_no_verifica_nada() -> None:
+    citations = extract_citations("Dice [BOE-A-2015-10565, art. 21].")
+    assert all(not c.verificada for c in verify_citations(citations, []))
+
+
+def test_url_oficial_derivada_del_doc_id() -> None:
+    citations = extract_citations("[BOE-A-2015-10565, art. 21]")
+    assert citations[0].url_oficial.endswith("id=BOE-A-2015-10565")

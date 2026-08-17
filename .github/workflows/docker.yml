@@ -1,0 +1,58 @@
+# Build multi-stage y push a GHCR en cada tag v* (buildx con caché).
+name: docker
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  IMAGE: ghcr.io/jairosarabia/normarag
+
+jobs:
+  # Puerta de calidad: un tag v* publicaba :latest y disparaba el despliegue al
+  # VPS sin que nada comprobase que el código pasa los tests. Ahora el build solo
+  # ocurre si esta comprobación va en verde.
+  quality-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests scripts training ui space
+      - run: pytest -q
+      - name: Smoke de las métricas de evaluación (sin servicios)
+        run: python scripts/eval_retrieval.py --self-test
+
+  build-push:
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            EXTRAS=embed-cpu
+          tags: |
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

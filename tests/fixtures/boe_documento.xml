@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<documento fecha_actualizacion="20260731094512">
+  <metadatos>
+    <identificador>BOE-A-2026-12345</identificador>
+    <titulo>Ley 5/2026, de 28 de julio, de fomento del ecosistema de inteligencia artificial y de garantías en el uso de sistemas algorítmicos por el sector público.</titulo>
+    <rango>Ley</rango>
+    <departamento>Jefatura del Estado</departamento>
+    <fecha_publicacion>20260730</fecha_publicacion>
+    <fecha_disposicion>20260728</fecha_disposicion>
+    <numero_oficial>5/2026</numero_oficial>
+  </metadatos>
+  <analisis>
+    <materias>
+      <materia>Inteligencia artificial</materia>
+      <materia>Administración electrónica</materia>
+    </materias>
+  </analisis>
+  <texto>
+    <p class="parrafo">FELIPE VI, REY DE ESPAÑA. A todos los que la presente vieren y entendieren. Sabed: Que las Cortes Generales han aprobado y Yo vengo en sancionar la siguiente ley:</p>
+    <p class="parrafo">La transformación digital de la economía y de las administraciones públicas exige un marco normativo que garantice un desarrollo fiable de la inteligencia artificial, alineado con el Reglamento (UE) de Inteligencia Artificial.</p>
+    <p class="titulo_num">TÍTULO I</p>
+    <p class="titulo_tit">Disposiciones generales</p>
+    <p class="articulo">Artículo 1. Objeto.</p>
+    <p class="parrafo">Esta ley tiene por objeto establecer el marco jurídico para el fomento del ecosistema nacional de inteligencia artificial y las garantías aplicables al uso de sistemas algorítmicos por parte del sector público estatal.</p>
+    <p class="articulo">Artículo 2. Ámbito de aplicación.</p>
+    <p class="parrafo">1. Lo dispuesto en esta ley será de aplicación a las entidades que integran el sector público estatal en los términos del artículo 2 de la Ley 40/2015, de 1 de octubre.</p>
+    <p class="parrafo_2">a) A los sistemas de inteligencia artificial utilizados en el ejercicio de potestades administrativas.</p>
+    <p class="parrafo_2">b) A los sistemas de apoyo a la toma de decisiones que produzcan efectos jurídicos sobre las personas.</p>
+    <p class="titulo_num">TÍTULO II</p>
+    <p class="titulo_tit">Obligaciones y garantías</p>
+    <p class="capitulo_num">CAPÍTULO I</p>
+    <p class="capitulo_tit">Registro de sistemas</p>
+    <p class="articulo">Artículo 3. Registro estatal de sistemas de inteligencia artificial.</p>
+    <p class="parrafo">1. Se crea el Registro estatal de sistemas de inteligencia artificial, adscrito al departamento competente en materia de transformación digital, en el que deberán inscribirse los sistemas comprendidos en el ámbito de aplicación de esta ley con carácter previo a su puesta en servicio.</p>
+    <p class="parrafo">2. La inscripción incluirá, como mínimo, la finalidad del sistema, la base jurídica de su utilización, la descripción de los datos empleados y los resultados de las evaluaciones de impacto realizadas.</p>
+    <p class="articulo">Disposición final primera. Entrada en vigor.</p>
+    <p class="parrafo">La presente ley entrará en vigor a los veinte días de su publicación en el «Boletín Oficial del Estado».</p>
+  </texto>
+</documento>

@@ -1,0 +1,90 @@
+"""Tests del ensamblado de contexto (formato citable y presupuesto de tokens)."""
+
+from __future__ import annotations
+
+from normarag.generation.citations import CITATION_RE, extract_citations
+from normarag.generation.context import (
+    approx_tokens,
+    assemble_context,
+    citation_label,
+    format_chunk_block,
+)
+from normarag.retrieval.hybrid import RetrievedChunk
+
+
+def _chunk(
+    doc_id: str = "BOE-A-2015-10565",
+    articulo: str = "Artículo 21",
+    texto: str = "Tres meses.",
+) -> RetrievedChunk:
+    return RetrievedChunk(
+        id="p1",
+        score=0.9,
+        payload={
+            "doc_id": doc_id,
+            "articulo": articulo,
+            "titulo_norma": "Ley 39/2015",
+            "url_oficial": f"https://www.boe.es/diario_boe/txt.php?id={doc_id}",
+            "texto": texto,
+        },
+    )
+
+
+def test_citation_label_usa_el_formato_del_contrato() -> None:
+    assert citation_label("Artículo 21") == "art. 21"
+    assert citation_label("Artículo 14 bis") == "art. 14 bis"
+    assert citation_label("") == ""
+
+
+def test_el_bloque_muestra_el_formato_que_exige_el_prompt() -> None:
+    """Regresión: el contexto enseñaba un formato que el extractor parseaba mal.
+
+    El bloque llevaba ``[BOE-A-2015-10565, Artículo 21]`` mientras el prompt
+    exigía ``[BOE-A-2015-10565, art. 21]``. El modelo copia lo que ve, y esa
+    variante producía ``articulo='ículo 21'``.
+    """
+    bloque = format_chunk_block(_chunk())
+    assert "[BOE-A-2015-10565, art. 21]" in bloque
+    # Y lo que aparece en el bloque se vuelve a parsear correctamente.
+    match = CITATION_RE.search(bloque)
+    assert match is not None
+    assert match.group(1) == "BOE-A-2015-10565"
+    assert match.group(2) == "21"
+
+
+def test_el_bloque_va_delimitado() -> None:
+    """El texto del BOE se ingiere sin supervisión: debe entrar acotado."""
+    bloque = format_chunk_block(_chunk())
+    assert bloque.startswith("<fragmento>")
+    assert bloque.endswith("</fragmento>")
+
+
+def test_contexto_respeta_el_presupuesto_contando_separadores() -> None:
+    """Regresión: el coste del separador entre bloques no se contabilizaba."""
+    chunks = [_chunk(texto="palabra " * 100) for _ in range(8)]
+    budget = 200
+    contexto = assemble_context(chunks, budget)
+    assert approx_tokens(contexto) <= budget
+
+
+def test_un_bloque_que_no_cabe_se_salta_y_sigue() -> None:
+    """Regresión: el primer bloque que no cabía descartaba toda la cola.
+
+    Un fragmento largo en segunda posición no debe dejar fuera a los fragmentos
+    cortos y relevantes que vienen detrás.
+    """
+    corto_a = _chunk(doc_id="BOE-A-2015-10565", texto="Breve A.")
+    enorme = _chunk(doc_id="BOE-A-2015-10566", texto="x" * 20000)
+    corto_b = _chunk(doc_id="BOE-A-1978-31229", texto="Breve B.")
+    contexto = assemble_context([corto_a, enorme, corto_b], 300)
+    doc_ids = {c.doc_id for c in extract_citations(contexto)}
+    assert "BOE-A-2015-10565" in doc_ids
+    assert "BOE-A-1978-31229" in doc_ids, "el bloque posterior al gigante se perdía"
+    assert "BOE-A-2015-10566" not in doc_ids
+
+
+def test_primer_bloque_entra_truncado_si_no_cabe() -> None:
+    """Con evidencia disponible, el contexto nunca debe quedar vacío."""
+    contexto = assemble_context([_chunk(texto="x" * 20000)], 50)
+    assert contexto
+    assert approx_tokens(contexto) <= 50

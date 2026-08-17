@@ -1,0 +1,146 @@
+"""Configuración central de NormaRAG con pydantic-settings.
+
+Todas las variables se leen del entorno con prefijo ``NORMARAG_`` (o de un
+fichero ``.env`` en el directorio de trabajo). Ver ``.env.example`` para la
+descripción completa de cada variable.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Ajustes de la aplicación (API, almacenamiento, Qdrant, embeddings, LLM)."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="NORMARAG_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- API ---------------------------------------------------------------
+    api_title: str = "NormaRAG API"
+    api_version: str = "0.1.0"
+    #: Clave del endpoint /admin/ingest. Vacía => endpoint deshabilitado (503).
+    admin_api_key: str = ""
+    #: Limitación de tasa de los endpoints públicos (grupo opcional "ratelimit").
+    #: Sin la dependencia instalada se avisa por log y no se limita nada.
+    rate_limit_enabled: bool = True
+    rate_limit: str = "30/minute"
+    #: Expone /docs, /redoc y /openapi.json. Conviene desactivarlo en producción.
+    docs_enabled: bool = True
+    #: Expone /metrics en formato Prometheus (grupo opcional "obs"). Sin la
+    #: dependencia instalada, los hooks siguen siendo no-op.
+    metrics_enabled: bool = True
+    #: Permite ejecutar la ingesta dentro del proceso de la API
+    #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
+    #: ocupa un hilo del threadpool: solo para desarrollo.
+    allow_inline_ingest: bool = False
+
+    # --- Almacenamiento ----------------------------------------------------
+    #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).
+    postgres_dsn: str = "sqlite:///data/normarag.db"
+    redis_url: str = "redis://localhost:6379/0"
+    minio_endpoint: str = "http://localhost:9000"
+    minio_access_key: str = "normarag"
+    minio_secret_key: str = "normarag-secret"
+    minio_bucket: str = "normarag-raw"
+    #: Directorio para datos locales (XML crudos, SQLite...).
+    data_dir: Path = Path("data")
+
+    # --- Qdrant ------------------------------------------------------------
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "normativa"
+    #: Dimensión del vector denso (1024 para multilingual-e5-large y BGE-M3).
+    dense_dim: int = 1024
+    #: Cuantización escalar int8 de vectores densos (activable por config).
+    quantization_int8: bool = False
+
+    # --- Embeddings ---------------------------------------------------------
+    #: Backend de embeddings: FastEmbed (CPU/ONNX) o BGE-M3 (FlagEmbedding, GPU).
+    embedding_backend: Literal["fastembed", "bge_m3"] = "fastembed"
+    dense_model: str = "intfloat/multilingual-e5-large"
+    sparse_model: str = "Qdrant/bm25"
+    #: Prefijos requeridos por la familia e5; con BGE-M3 deben ir vacíos.
+    dense_query_prefix: str = "query: "
+    dense_passage_prefix: str = "passage: "
+    sparse_language: str = "spanish"
+    embed_batch_size: int = 32
+
+    # --- Recuperación -------------------------------------------------------
+    #: Candidatos por rama (denso/sparse) antes de la fusión RRF en Qdrant.
+    prefetch_limit: int = 100
+    #: Candidatos que devuelve la fusión y que ve el reranker. Debe ser menor que
+    #: ``prefetch_limit``: si son iguales, la fusión no puede reordenar más de lo
+    #: que ya cabía en cada rama y el reranker nunca ve un candidato que solo una
+    #: de las dos ramas encontró tarde.
+    fusion_limit: int = 50
+    #: Resultados finales (tras reranking) entregados al generador.
+    top_k: int = 8
+    rerank_enabled: bool = True
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    #: Umbral del mejor score para considerar la respuesta fundamentada, cuando
+    #: el reranker ha actuado (scores del cross-encoder, ~[0, 1]). 0.0 lo
+    #: deshabilita; ~0.25 es razonable.
+    min_score_threshold: float = 0.0
+    #: Umbral equivalente para la rama de fallback, donde el score es de la
+    #: fusión RRF y vive en otra escala (~1/(60+rango) => 0.016-0.033). Usar
+    #: aquí el valor pensado para el reranker haría que toda consulta
+    #: respondiera "No consta en las fuentes indexadas.".
+    min_score_threshold_rrf: float = 0.0
+
+    # --- Generación (LiteLLM) ----------------------------------------------
+    llm_model: str = "ollama/qwen3:8b"
+    llm_api_base: str = "http://localhost:11434"
+    llm_api_key: str = ""
+    llm_temperature: float = 0.1
+    llm_max_tokens: int = 1024
+    #: Tope de la petición al LLM, en segundos. El valor por defecto de LiteLLM
+    #: es de miles de segundos: un backend colgado retendría hilos del threadpool
+    #: (o tareas del bucle de eventos) hasta dejar la API inservible.
+    llm_timeout: float = 120.0
+    #: Tope del hueco entre tokens en streaming (el timeout normal no lo cubre:
+    #: la petición inicial sí respondió).
+    llm_stream_timeout: float = 60.0
+    #: Reintentos ante fallo. Bajo a propósito: reintentar contra un backend ya
+    #: saturado multiplica el tiempo de retención por intento.
+    llm_num_retries: int = 1
+    #: Presupuesto aproximado de tokens para el contexto (1 token ~ 4 chars).
+    context_token_budget: int = 3000
+
+    # --- Chunking -----------------------------------------------------------
+    #: 200-500 tokens aprox. => 800-2000 caracteres.
+    #: ``chunk_max_chars`` acota el texto **indexado** (cuerpo + cabecera
+    #: contextual), no solo el cuerpo: el chunker reserva la cabecera antes de
+    #: cortar. Manténlo por debajo de la ventana del modelo de embeddings
+    #: (512 tokens en e5-large; en español ~3,5 chars/token => ~1790 caracteres).
+    chunk_min_chars: int = 800
+    chunk_max_chars: int = 1750
+
+    # --- Ingesta ------------------------------------------------------------
+    boe_base_url: str = "https://www.boe.es"
+    #: Secciones del sumario BOE a ingerir ("1" = Disposiciones generales).
+    boe_sections: tuple[str, ...] = ("1",)
+    #: Descargas simultáneas del XML de documento. Acotado por respeto al
+    #: servicio público del BOE y para que solo un lote viva en memoria.
+    boe_download_concurrency: int = 5
+    arxiv_base_url: str = "https://export.arxiv.org/api/query"
+
+    # --- Evaluación ---------------------------------------------------------
+    #: Juez LLM para RAGAS (vía LiteLLM); vacío => usar llm_model.
+    judge_model: str = ""
+    judge_api_base: str = ""
+    judge_api_key: str = ""
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Devuelve una instancia cacheada de :class:`Settings`."""
+    return Settings()

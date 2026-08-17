@@ -1,0 +1,40 @@
+# Sincroniza la carpeta space/ con el Hugging Face Space Jaisato/normarag-demo.
+# Secret necesario: HF_TOKEN (token de escritura de Hugging Face).
+name: deploy-hf
+
+# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
+permissions:
+  contents: read
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  sync-space:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Subir carpeta space/ al Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          pip install "huggingface_hub>=0.23"
+          python - << 'EOF'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(
+              folder_path="space",
+              repo_id="Jaisato/normarag-demo",
+              repo_type="space",
+              commit_message="Sync space/ desde GitHub Actions",
+          )
+          EOF

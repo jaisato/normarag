@@ -1,0 +1,138 @@
+"""Extracción y **verificación** de citas con el formato [BOE-A-AAAA-NNNNN, art. N].
+
+El proyecto promete citación verificable, y eso son dos cosas distintas:
+
+1. *Extraer* del texto generado las citas con el formato del contrato.
+2. *Verificar* que cada una corresponde a un fragmento realmente recuperado.
+
+Sin el paso 2, una alucinación del modelo (``[BOE-A-2015-99999, art. 300]``)
+sale de la API con una URL de boe.es construida a partir del identificador
+inventado, indistinguible de una cita real.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Protocol
+
+#: Prefijo "artículo" en cualquiera de sus formas: la abreviatura ``art``/``arts``
+#: (con punto o sin él) o la palabra completa ``artículo``/``artículos``.
+#:
+#: El ``\b`` tras la abreviatura es lo que arregla el bug: sin él, el patrón laxo
+#: anterior (``arts?\.?``) consumía solo el "Art" de "Artículo 21" y dejaba
+#: ``'ículo 21'`` como número de artículo. Con la frontera de palabra, "Artículo"
+#: no puede casar por la rama de la abreviatura y cae en la rama completa.
+#: El formato con "Artículo" no era hipotético: era el que el propio contexto
+#: ponía delante del modelo en cada bloque.
+_ARTICLE_PREFIX = r"(?:arts?\b\.?|art[íi]culos?\b)"
+
+#: [BOE-A-2015-10565] o [BOE-A-2015-10565, art. 21] (también "arts." y bis/ter).
+CITATION_RE = re.compile(
+    r"\[(BOE-A-\d{4}-\d+)"
+    rf"(?:\s*,\s*{_ARTICLE_PREFIX}\s*([^\]]+?))?"
+    r"\s*\]",
+    re.IGNORECASE,
+)
+
+#: Número/ordinal dentro de una etiqueta de artículo ("Artículo 14 bis" -> "14 bis").
+_ARTICLE_NUMBER_RE = re.compile(rf"^\s*{_ARTICLE_PREFIX}\s*", re.IGNORECASE)
+
+
+class _ChunkLike(Protocol):
+    """Lo mínimo que necesita la verificación de un chunk recuperado."""
+
+    payload: dict[str, Any]
+
+
+@dataclass(slots=True, frozen=True)
+class Citation:
+    """Cita normalizada extraída de una respuesta generada."""
+
+    doc_id: str
+    articulo: str | None = None
+    #: ``True`` solo si la cita corresponde a un fragmento realmente recuperado.
+    #: Por defecto ``False``: una cita sin verificar no es una cita verificable.
+    verificada: bool = False
+
+    @property
+    def url_oficial(self) -> str:
+        """URL oficial del documento en boe.es."""
+        return f"https://www.boe.es/diario_boe/txt.php?id={self.doc_id}"
+
+
+def normalize_article(label: str | None) -> str:
+    """Normaliza una referencia a artículo para poder comparar dos formatos.
+
+    El payload guarda la etiqueta completa (``"Artículo 21"``) y la cita extrae
+    solo el número (``"21"``); sin normalizar, ninguna comparación cuadra.
+
+    ``"Artículo 21"``, ``"art. 21"`` y ``"21"`` dan todos ``"21"``.
+    """
+    if not label:
+        return ""
+    text = _ARTICLE_NUMBER_RE.sub("", label.strip(), count=1)
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def extract_citations(text: str) -> list[Citation]:
+    """Extrae las citas únicas de un texto, preservando el orden de aparición.
+
+    Las citas salen con ``verificada=False``: contrastarlas es trabajo de
+    :func:`verify_citations`.
+    """
+    seen: set[tuple[str, str | None]] = set()
+    citations: list[Citation] = []
+    for match in CITATION_RE.finditer(text):
+        doc_id = match.group(1).upper()
+        articulo = match.group(2).strip() if match.group(2) else None
+        key = (doc_id, articulo)
+        if key in seen:
+            continue
+        seen.add(key)
+        citations.append(Citation(doc_id=doc_id, articulo=articulo))
+    return citations
+
+
+def _evidence_index(chunks: Iterable[_ChunkLike]) -> dict[str, set[str]]:
+    """Índice {doc_id -> artículos normalizados} de lo realmente recuperado."""
+    index: dict[str, set[str]] = {}
+    for chunk in chunks:
+        payload = chunk.payload or {}
+        doc_id = str(payload.get("doc_id", "")).upper()
+        if not doc_id:
+            continue
+        index.setdefault(doc_id, set()).add(normalize_article(str(payload.get("articulo", ""))))
+    return index
+
+
+def verify_citations(
+    citations: Sequence[Citation], chunks: Iterable[_ChunkLike]
+) -> list[Citation]:
+    """Marca cada cita según corresponda o no a un fragmento recuperado.
+
+    Una cita se considera verificada si su ``doc_id`` está entre los recuperados
+    y, cuando indica artículo, ese artículo también. Citar el documento sin
+    artículo se acepta si el documento aparece: es una cita menos precisa, no
+    una invención.
+    """
+    index = _evidence_index(chunks)
+    verified: list[Citation] = []
+    for citation in citations:
+        articles = index.get(citation.doc_id)
+        if articles is None:
+            ok = False
+        elif citation.articulo is None:
+            ok = True
+        else:
+            ok = normalize_article(citation.articulo) in articles
+        verified.append(replace(citation, verificada=ok))
+    return verified
+
+
+def extract_and_verify(text: str, chunks: Iterable[_ChunkLike]) -> list[Citation]:
+    """Atajo de uso habitual: extraer del texto generado y verificar de una vez."""
+    return verify_citations(extract_citations(text), chunks)

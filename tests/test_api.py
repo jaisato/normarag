@@ -1,0 +1,401 @@
+"""Tests de la API FastAPI con retriever/generador/ingestor mockeados.
+
+Se usa ``dependency_overrides`` (patrón oficial de FastAPI): la suite no
+necesita Qdrant, ni LLM, ni Redis.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+
+import pytest
+from fastapi.testclient import TestClient
+
+from normarag.api.app import create_app
+from normarag.api.deps import get_generator, get_ingest_runner, get_retriever
+from normarag.config import Settings, get_settings
+from normarag.generation.prompts import NO_EVIDENCE_ANSWER
+from normarag.retrieval.hybrid import RetrievedChunk
+
+ANSWER = "El plazo máximo para resolver es de tres meses [BOE-A-2015-10565, art. 21]."
+
+
+def _chunk() -> RetrievedChunk:
+    return RetrievedChunk(
+        id="11111111-1111-5111-8111-111111111111",
+        score=0.91,
+        payload={
+            "texto": "Norma: Ley 39/2015... El plazo máximo será de tres meses.",
+            "doc_id": "BOE-A-2015-10565",
+            "parent_id": "BOE-A-2015-10565#art-21",
+            "articulo": "Artículo 21",
+            "titulo_norma": "Ley 39/2015, de 1 de octubre",
+            "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-10565",
+            "fecha_publicacion_iso": "2015-10-02",
+            "fuente": "boe",
+        },
+    )
+
+
+class FakeRetriever:
+    def __init__(
+        self, chunks: list[RetrievedChunk] | None = None, *, reranked: bool = True
+    ) -> None:
+        self.chunks = chunks if chunks is not None else [_chunk()]
+        self.calls: list[str] = []
+        self.reranked = reranked
+        # El doble antes descartaba top_k y filters, así que su paso a través de
+        # la API no lo verificaba nadie.
+        self.last_top_k: int | None = None
+        self.last_filters = None
+
+    def search(self, query, *, top_k=None, filters=None):
+        self.calls.append(query)
+        self.last_top_k = top_k
+        self.last_filters = filters
+        return list(self.chunks), self.reranked
+
+
+class FakeGenerator:
+    def answer(self, question, chunks) -> str:
+        return ANSWER
+
+    async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+        for token in ["El plazo ", "es de tres meses ", "[BOE-A-2015-10565, art. 21]."]:
+            yield token
+
+
+class FakeIngestRunner:
+    def __init__(self) -> None:
+        self.ran: list[tuple] = []
+        self.enqueued: list[tuple] = []
+
+    def run(self, source, date_iso, query, max_docs) -> None:
+        self.ran.append((source, date_iso, query, max_docs))
+
+    def enqueue(self, source, date_iso, query, max_docs) -> str:
+        self.enqueued.append((source, date_iso, query, max_docs))
+        return "job-42"
+
+
+@pytest.fixture()
+def settings() -> Settings:
+    return Settings(_env_file=None, admin_api_key="clave-test", min_score_threshold=0.0)
+
+
+@pytest.fixture()
+def api(settings: Settings):
+    """App con dobles inyectados. Devuelve (client, retriever, runner)."""
+    app = create_app()
+    retriever = FakeRetriever()
+    runner = FakeIngestRunner()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: retriever
+    app.dependency_overrides[get_generator] = lambda: FakeGenerator()
+    app.dependency_overrides[get_ingest_runner] = lambda: runner
+    with TestClient(app) as client:
+        yield client, retriever, runner
+
+
+def test_health(api) -> None:
+    client, _, _ = api
+    response = client.get("/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "normarag"
+
+
+def test_search_devuelve_chunks_y_scores(api) -> None:
+    client, retriever, _ = api
+    response = client.post("/search", json={"query": "plazo para resolver", "top_k": 5})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["reranked"] is True
+    assert len(body["chunks"]) == 1
+    chunk = body["chunks"][0]
+    assert chunk["doc_id"] == "BOE-A-2015-10565"
+    assert chunk["score"] == pytest.approx(0.91)
+    assert retriever.calls == ["plazo para resolver"]
+
+
+def test_search_valida_query_corta(api) -> None:
+    client, _, _ = api
+    response = client.post("/search", json={"query": "ab"})
+    assert response.status_code == 422
+
+
+def test_ask_fundamentada_con_citas(api) -> None:
+    client, _, _ = api
+    response = client.post("/ask", json={"question": "¿Cuál es el plazo máximo para resolver?"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["grounded"] is True
+    assert body["answer"] == ANSWER
+    assert body["citations"] == [
+        {
+            "doc_id": "BOE-A-2015-10565",
+            "articulo": "21",
+            "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-10565",
+            # El chunk recuperado es "Artículo 21" del mismo doc_id: la cita se
+            # corresponde con evidencia real.
+            "verificada": True,
+        }
+    ]
+
+
+def test_ask_marca_las_citas_alucinadas(settings: Settings) -> None:
+    """Una cita que no corresponde a ningún fragmento recuperado no es verificable.
+
+    Sin este contraste, la API publicaba la alucinación con una URL de boe.es
+    construida a partir del identificador inventado, indistinguible de una cita
+    real — justo lo contrario de lo que promete el producto.
+    """
+
+    class InventaCitas:
+        def answer(self, question, chunks) -> str:
+            return "El plazo es de un año [BOE-A-2015-99999, art. 300]."
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield "irrelevante"
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: InventaCitas()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿Cuál es el plazo?"}).json()
+
+    assert body["citations"] == [
+        {
+            "doc_id": "BOE-A-2015-99999",
+            "articulo": "300",
+            "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-99999",
+            "verificada": False,
+        }
+    ]
+    # Sin ninguna cita verificada, la respuesta no puede declararse fundamentada.
+    assert body["grounded"] is False
+
+
+def test_ask_articulo_correcto_pero_documento_no_recuperado(settings: Settings) -> None:
+    """Acertar el número de artículo no basta si el documento no se recuperó."""
+
+    class OtroDocumento:
+        def answer(self, question, chunks) -> str:
+            return "Según [BOE-A-1978-31229, art. 21] procede."
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield ""
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: OtroDocumento()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿Y esto?"}).json()
+
+    assert body["citations"][0]["verificada"] is False
+    assert body["grounded"] is False
+
+
+def test_ask_sin_evidencia(settings: Settings) -> None:
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever(chunks=[])
+    app.dependency_overrides[get_generator] = lambda: FakeGenerator()
+    with TestClient(app) as client:
+        response = client.post("/ask", json={"question": "¿Qué dice la ley marciana?"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["grounded"] is False
+    assert body["answer"] == NO_EVIDENCE_ANSWER
+    assert body["citations"] == []
+
+
+def test_ask_umbral_de_score(settings: Settings) -> None:
+    strict = Settings(_env_file=None, admin_api_key="k", min_score_threshold=0.95)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: strict
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()  # score 0.91 < 0.95
+    app.dependency_overrides[get_generator] = lambda: FakeGenerator()
+    with TestClient(app) as client:
+        response = client.post("/ask", json={"question": "¿Plazo para resolver?"})
+    assert response.json()["answer"] == NO_EVIDENCE_ANSWER
+
+
+def test_ask_stream_sse(api) -> None:
+    client, _, _ = api
+    response = client.post("/ask/stream", json={"question": "¿Plazo para resolver?"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert 'data: {"delta": "El plazo ' in response.text
+    assert '"event": "done"' in response.text
+    assert "BOE-A-2015-10565" in response.text
+
+
+def test_ask_stream_emite_evento_error_si_falla_la_generacion(settings: Settings) -> None:
+    """Regresión: un fallo a mitad de stream cerraba la conexión en silencio.
+
+    La respuesta ya salió con 200 y las cabeceras enviadas, así que no se puede
+    cambiar el código de estado. Sin un evento terminal, el cliente no puede
+    distinguir "la respuesta terminó" de "el LLM reventó a media frase" — y en un
+    asistente jurídico una respuesta truncada es peor que un error.
+    """
+
+    class GeneradorQueRevienta:
+        def answer(self, question, chunks) -> str:
+            return ANSWER
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield "El plazo es de "
+            raise RuntimeError("el backend LLM se cayó")
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: GeneradorQueRevienta()
+    with TestClient(app) as client:
+        response = client.post("/ask/stream", json={"question": "¿Plazo para resolver?"})
+
+    assert response.status_code == 200
+    assert "El plazo es de " in response.text
+    assert '"event": "error"' in response.text
+    assert '"event": "done"' not in response.text
+
+
+def test_ask_stream_evento_done_lleva_citas_verificadas(api) -> None:
+    """El evento terminal debe traer las citas realmente verificadas.
+
+    La aserción anterior comprobaba que el doc_id aparecía en el cuerpo, pero ya
+    aparecía dentro de los deltas: pasaba aunque el evento `done` viniera vacío.
+    """
+    client, _, _ = api
+    response = client.post("/ask/stream", json={"question": "¿Plazo para resolver?"})
+    done = json.loads(
+        [
+            line[len("data: ") :]
+            for line in response.text.splitlines()
+            if line.startswith("data: ") and '"event": "done"' in line
+        ][0]
+    )
+    assert done["grounded"] is True
+    assert done["citations"] == [
+        {
+            "doc_id": "BOE-A-2015-10565",
+            "articulo": "21",
+            "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-10565",
+            "verificada": True,
+        }
+    ]
+
+
+def test_filtro_de_fecha_malformado_devuelve_422(api) -> None:
+    """Regresión: la fecha se validaba dentro del manejador y daba 500."""
+    client, _, _ = api
+    response = client.post(
+        "/search", json={"query": "silencio administrativo", "filters": {"fecha_desde": "ayer"}}
+    )
+    assert response.status_code == 422
+
+
+def test_filtro_de_fecha_imposible_devuelve_422(api) -> None:
+    """2026-13-45 pasaba el chequeo de dígitos y se aceptaba en silencio."""
+    client, _, _ = api
+    response = client.post(
+        "/search",
+        json={"query": "silencio administrativo", "filters": {"fecha_hasta": "2026-13-45"}},
+    )
+    assert response.status_code == 422
+
+
+def test_filtros_se_pasan_al_retriever(api) -> None:
+    """El paso de filtros y top_k a la capa de recuperación no estaba cubierto."""
+    client, retriever, _ = api
+    client.post(
+        "/search",
+        json={
+            "query": "silencio administrativo",
+            "top_k": 3,
+            "filters": {"fuente": "boe", "fecha_desde": "2015-01-01"},
+        },
+    )
+    assert retriever.last_top_k == 3
+    assert retriever.last_filters is not None
+    assert retriever.last_filters.fuente == "boe"
+    assert retriever.last_filters.fecha_desde == "2015-01-01"
+
+
+def test_admin_ingest_sin_clave(api) -> None:
+    client, _, _ = api
+    response = client.post("/admin/ingest", json={"source": "boe"})
+    assert response.status_code == 401
+
+
+def test_admin_ingest_clave_incorrecta(api) -> None:
+    client, _, _ = api
+    response = client.post(
+        "/admin/ingest", json={"source": "boe"}, headers={"X-API-Key": "mala"}
+    )
+    assert response.status_code == 401
+
+
+def test_admin_ingest_deshabilitado_sin_config() -> None:
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, admin_api_key="")
+    with TestClient(app) as client:
+        response = client.post(
+            "/admin/ingest", json={"source": "boe"}, headers={"X-API-Key": "x"}
+        )
+    assert response.status_code == 503
+
+
+def test_admin_ingest_en_proceso_rechazado_por_defecto(api) -> None:
+    """La ingesta en proceso es un pipeline de minutos dentro del threadpool.
+
+    Ocupar un hilo de la API durante toda una ingesta degrada el servicio entero,
+    así que la vía por defecto tiene que ser la cola.
+    """
+    client, _, runner = api
+    response = client.post(
+        "/admin/ingest",
+        json={"source": "boe", "date": "2026-07-30"},
+        headers={"X-API-Key": "clave-test"},
+    )
+    assert response.status_code == 409
+    assert "enqueue=true" in response.json()["detail"]
+    assert runner.ran == []
+
+
+def test_admin_ingest_en_proceso_si_se_habilita() -> None:
+    """Con la bandera explícita sigue disponible para desarrollo."""
+    settings = Settings(
+        _env_file=None, admin_api_key="clave-test", allow_inline_ingest=True
+    )
+    runner = FakeIngestRunner()
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_ingest_runner] = lambda: runner
+    with TestClient(app) as client:
+        response = client.post(
+            "/admin/ingest",
+            json={"source": "boe", "date": "2026-07-30"},
+            headers={"X-API-Key": "clave-test"},
+        )
+    assert response.status_code == 202
+    assert response.json() == {"status": "accepted", "job_id": None}
+    # TestClient ejecuta las BackgroundTasks antes de devolver la respuesta.
+    assert runner.ran == [("boe", "2026-07-30", None, None)]
+
+
+def test_admin_ingest_encolado(api) -> None:
+    client, _, runner = api
+    response = client.post(
+        "/admin/ingest",
+        json={"source": "arxiv", "query": "cat:cs.CL", "enqueue": True, "max_docs": 10},
+        headers={"X-API-Key": "clave-test"},
+    )
+    assert response.status_code == 202
+    assert response.json() == {"status": "enqueued", "job_id": "job-42"}
+    assert runner.enqueued == [("arxiv", None, "cat:cs.CL", 10)]

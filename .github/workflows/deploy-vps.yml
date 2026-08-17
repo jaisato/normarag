@@ -1,0 +1,78 @@
+# Despliegue al VPS tras publicar imagen: compose pull + up + smoke test.
+# Secrets necesarios: VPS_HOST, VPS_USER, VPS_SSH_KEY (y opcional VPS_PORT).
+#
+# Se usa ssh nativo en lugar de una acción de terceros: la clave privada del VPS
+# es el secreto más sensible del repositorio y no tiene por qué pasar por código
+# de terceros anclado a una etiqueta mutable (una etiqueta se puede reescribir).
+name: deploy-vps
+
+# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
+permissions:
+  contents: read
+
+on:
+  workflow_run:
+    workflows: [docker]
+    types: [completed]
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Preparar clave SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Desplegar y verificar (con rollback automático)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/id_deploy -p "$VPS_PORT" "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/normarag
+
+          # Guarda la imagen en curso para poder volver a ella.
+          PREVIOUS=$(docker compose images -q api | head -1 || true)
+          echo "Imagen actual: ${PREVIOUS:-ninguna}"
+
+          docker compose pull
+          docker compose up -d
+
+          # Smoke test real: /ready comprueba Qdrant y el registro, no solo que
+          # el proceso conteste. Con reintentos, porque el arranque en frío carga
+          # los modelos y tarda. Un `sleep` fijo seguido de un único curl daba
+          # verde contra un servicio que aún no podía responder.
+          ok=""
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://localhost:8010/ready >/dev/null 2>&1; then
+              ok=1; echo "Servicio listo tras ${i} intentos"; break
+            fi
+            sleep 5
+          done
+
+          if [ -z "$ok" ]; then
+            echo "El despliegue no pasó el smoke test; volviendo a la imagen anterior" >&2
+            docker compose logs --tail 100 api >&2 || true
+            if [ -n "$PREVIOUS" ]; then
+              docker tag "$PREVIOUS" ghcr.io/jairosarabia/normarag:latest
+              docker compose up -d
+            fi
+            exit 1
+          fi
+          REMOTE
+
+      - name: Borrar la clave
+        if: always()
+        run: rm -f ~/.ssh/id_deploy

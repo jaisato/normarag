@@ -1,0 +1,55 @@
+# Evaluación de recuperación con umbrales (quality gate).
+# Corre en el runner self-hosted con GPU (stack local levantado) bajo demanda
+# y cada noche. Falla el workflow si hit@5 / MRR / nDCG@10 caen del umbral.
+name: eval
+
+# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_hit:
+        description: "Umbral hit@5"
+        default: "0.60"
+      min_mrr:
+        description: "Umbral MRR"
+        default: "0.50"
+      min_ndcg:
+        description: "Umbral nDCG@10"
+        default: "0.50"
+  schedule:
+    - cron: "0 3 * * *"  # nightly 03:00 UTC
+
+jobs:
+  retrieval-gate:
+    runs-on: [self-hosted, gpu]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar dependencias (core + dev + embeddings CPU)
+        run: pip install -e ".[dev,embed-cpu]"
+
+      - name: Levantar servicios (qdrant/postgres/redis/minio)
+        run: docker compose up -d qdrant postgres redis minio
+
+      - name: Evaluación de recuperación (gate)
+        # Las entradas del workflow pasan por el entorno, nunca interpoladas en
+        # el `run`: `${{ }}` dentro del script se sustituye antes de ejecutarlo,
+        # así que una entrada con comillas o `;` se convertiría en comandos en
+        # un runner self-hosted.
+        env:
+          NORMARAG_QDRANT_URL: http://localhost:6333
+          MIN_HIT: ${{ github.event.inputs.min_hit || '0.60' }}
+          MIN_MRR: ${{ github.event.inputs.min_mrr || '0.50' }}
+          MIN_NDCG: ${{ github.event.inputs.min_ndcg || '0.50' }}
+        run: |
+          python scripts/eval_retrieval.py \
+            --golden evals/golden.jsonl \
+            --min-hit "$MIN_HIT" \
+            --min-mrr "$MIN_MRR" \
+            --min-ndcg "$MIN_NDCG"
+
+      # TODO(jairo): job nightly adicional con RAGAS completo (grupo eval) y
+      # publicación de resultados como artefacto + score en Langfuse.

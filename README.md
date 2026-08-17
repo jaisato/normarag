@@ -1,0 +1,375 @@
+# NormaRAG
+
+> **Asistente normativo español/UE con citación verificable.** Ingiere el BOE
+> desde su API pública de datos abiertos, indexa cada artículo en Qdrant con
+> búsqueda **híbrida** (densa + dispersa, fusión RRF en servidor) y **reranking
+> cross-encoder**, responde con citas `[BOE-A-AAAA-NNNNN, art. N]` y se evalúa
+> de forma continua (métricas de recuperación como gate de CI + RAGAS nightly).
+
+[![ci](https://github.com/jairosarabia/normarag/actions/workflows/ci.yml/badge.svg)](https://github.com/jairosarabia/normarag/actions/workflows/ci.yml)
+[![licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
+[![python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
+
+---
+
+## ¿Qué es?
+
+NormaRAG implementa el patrón RAG de producción completo sobre datos reales que
+cambian a diario: sumario diario del BOE → parsing estructural del XML oficial
+(títulos/capítulos/artículos) → chunking por artículo con **enriquecimiento
+contextual** → indexado híbrido en Qdrant → recuperación con fusión RRF +
+reranker → generación con contrato estricto de citas (o `"No consta en las
+fuentes indexadas."` si no hay evidencia).
+
+```mermaid
+flowchart LR
+  subgraph Ingesta
+    CLI[CLI / POST /admin/ingest] --> Q1[(Redis / RQ)]
+    Q1 --> W[Worker: parsing lxml<br/>chunking por artículo<br/>cabecera contextual - dedup sha256]
+    CLI -.síncrono.-> W
+  end
+  subgraph Almacenamiento híbrido
+    W --> RAW[(Crudos<br/>data/raw - MinIO*)]
+    W --> PG[(PostgreSQL<br/>registro idempotente)]
+    W --> EMB[Embedder<br/>e5+BM25 CPU o BGE-M3 GPU] --> QD[(Qdrant<br/>dense 1024 + sparse<br/>payload indexado)]
+  end
+  subgraph Consulta
+    U[Usuario / Gradio] --> API[FastAPI<br/>/search /ask /ask/stream SSE]
+    API --> RET[Prefetch dense+sparse k=50<br/>fusión RRF + filtros payload]
+    RET --> QD
+    RET --> RR[Reranker bge-reranker-v2-m3<br/>top-50 a top-8 - fallback elegante]
+    RR --> GEN[LiteLLM<br/>Ollama qwen3:8b por defecto<br/>citas obligatorias]
+    GEN --> API
+  end
+  EVAL[evals/golden.jsonl<br/>hit@k - MRR - nDCG@10] -.gate CI.-> RET
+  RAGAS[RAGAS nightly<br/>juez configurable] -.nightly.-> API
+```
+
+\* En local los crudos van a `data/raw`; el backend MinIO está diseñado y
+documentado como `TODO(jairo)` (ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md)).
+
+## Arquitectura y decisiones
+
+Decisiones registradas como ADRs cortos en [`docs/adr/`](docs/adr):
+
+| ADR | Decisión |
+|---|---|
+| [0001](docs/adr/0001-qdrant-hibrido-rrf.md) | Qdrant con *named vectors* (dense 1024 cosine + sparse IDF) y **fusión RRF en el servidor** vía Query API |
+| [0002](docs/adr/0002-embeddings-e5-bm25-bge-m3.md) | Doble backend de embeddings intercambiable: **e5-large + BM25 (FastEmbed, CPU)** por defecto y **BGE-M3 (FlagEmbedding, GPU)** para ingesta por lotes |
+| [0003](docs/adr/0003-almacenamiento-hibrido.md) | **Almacenamiento híbrido**: crudos en MinIO/disco, estado en PostgreSQL, vectores+payload mínimo en Qdrant |
+
+Otras decisiones de diseño relevantes:
+
+- **Imports perezosos**: el core (API, ingesta, métricas) importa solo con las
+  dependencias mínimas; `sentence-transformers`, `FlagEmbedding`, `fastembed`,
+  `ragas` y `gradio` se cargan dentro de funciones y viven en grupos opcionales.
+- **Fallback elegante del reranker**: si `embed-gpu` no está instalado, la API
+  responde con el orden de la fusión RRF (y lo indica en `reranked: false`).
+- **Citas verificadas contra la evidencia**: extraer una cita del texto generado
+  no es lo mismo que verificarla. Cada cita se contrasta con los fragmentos
+  realmente recuperados y sale marcada con `verificada: true|false`; si ninguna
+  resiste el contraste, la respuesta se devuelve con `grounded: false`. Una
+  alucinación como `[BOE-A-2015-99999, art. 300]` no puede pasar por cita real
+  solo porque su URL de boe.es esté bien formada.
+- **Umbral de evidencia con dos escalas**: si el mejor score no supera el umbral,
+  la API no llama al LLM y responde `"No consta en las fuentes indexadas."`
+  (determinista y testeable). Hay **dos** umbrales porque hay dos escalas: con
+  reranker el score es del cross-encoder (~[0,1],
+  `NORMARAG_MIN_SCORE_THRESHOLD`) y sin él es de la fusión RRF
+  (~0,016-0,033, `NORMARAG_MIN_SCORE_THRESHOLD_RRF`). Un único umbral dejaba
+  inservible una de las dos ramas.
+- **Texto indexado ≠ texto almacenado**: la cabecera contextual entra en los
+  vectores (es lo que ancla la rama léxica a la identidad de la norma) pero no
+  en el payload, para no duplicar esa identidad en el prompt ni gastar la
+  ventana del reranker.
+- **Re-indexado no aditivo**: cada punto lleva el `sha256` de la versión del
+  documento; tras el upsert se barren los puntos de versiones anteriores, para
+  que una norma consolidada no deje texto derogado recuperable.
+- **Driver Postgres fuera de las deps core**: la lista mínima no incluye
+  `psycopg`; la imagen Docker lo instala aparte y en local se usa SQLite por
+  defecto (`pip install "psycopg[binary]"` si quieres Postgres sin Docker).
+
+## Requisitos
+
+Entorno de referencia (Windows + WSL2 + Docker + CUDA):
+
+1. **Windows 11** con driver NVIDIA de Windows (nunca instalar driver Linux
+   dentro de WSL).
+2. **WSL2** con Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04` y `wsl --update`).
+   Recomendado `.wslconfig` con `memory=48GB`, `swap=16GB`.
+3. **Docker Engine dentro de WSL2** + `nvidia-container-toolkit`. Verificación:
+   `docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi`.
+4. **Python 3.12** y GNU Make dentro de WSL2.
+5. **Ollama en el host** con el modelo por defecto: `ollama pull qwen3:8b`
+   (los contenedores lo alcanzan vía `http://host.docker.internal:11434`).
+   Alternativa: perfil `gpu` de compose con servicio Ollama propio.
+
+> Regla de oro WSL2: clona el repo en el filesystem Linux (`~/proyectos/...`),
+> no en `/mnt/c/` (I/O hasta 10x más lento).
+
+## Puesta en marcha local paso a paso
+
+```bash
+# 1. Clonar y generar credenciales
+git clone https://github.com/jairosarabia/normarag.git && cd normarag
+make secrets                  # crea .env con credenciales aleatorias (chmod 600)
+
+# 2. Levantar el stack (qdrant + postgres + minio + redis + api + worker)
+make up                       # docker compose up -d --build
+
+# 3. Comprobar salud (/health = vive; /ready = puede atender de verdad)
+curl -s http://localhost:8010/ready
+
+# 4. Ingerir el BOE de un día (dentro del contenedor api o en tu venv local)
+docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --source boe
+#    ... o encolado al worker:
+docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --source boe --enqueue
+
+# 5. Preguntar
+curl -s -X POST http://localhost:8010/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "¿Cuál es el plazo máximo para resolver un procedimiento?"}'
+
+# 6. (Opcional) interfaz Gradio en http://localhost:7860
+make demo                     # docker compose --profile ui up -d
+```
+
+Desarrollo sin Docker (SQLite + Qdrant local):
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+make install                  # pip install -e ".[dev,embed-cpu]"
+docker compose up -d qdrant   # solo el vector store
+uvicorn normarag.api.app:app --port 8010 --reload
+```
+
+## Cómo probarlo
+
+Suite de tests (sin red, sin GPU, con retriever/generador mockeados):
+
+```bash
+make test          # pytest -q
+make lint          # ruff estricto + mypy informativo
+```
+
+Ejemplos de `curl` contra la API:
+
+```bash
+# Salud
+curl -s http://localhost:8010/health
+
+# Búsqueda híbrida (chunks + scores) con filtros de payload
+curl -s -X POST http://localhost:8010/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "silencio administrativo", "top_k": 5,
+       "filters": {"fuente": "boe", "fecha_desde": "2015-01-01"}}'
+
+# Pregunta con respuesta citada (no streaming)
+curl -s -X POST http://localhost:8010/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "¿Qué efectos tiene el silencio administrativo?"}'
+
+# Streaming SSE
+curl -N -X POST http://localhost:8010/ask/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question": "¿Qué efectos tiene el silencio administrativo?"}'
+
+# Ingesta protegida por API key
+curl -s -X POST http://localhost:8010/admin/ingest \
+  -H "Content-Type: application/json" -H "X-API-Key: $NORMARAG_ADMIN_API_KEY" \
+  -d '{"source": "boe", "date": "2026-07-30", "enqueue": true}'
+```
+
+## Configuración
+
+Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
+[`.env.example`](.env.example)):
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `NORMARAG_ADMIN_API_KEY` | *(vacía)* | Clave de `/admin/ingest` (vacía = endpoint deshabilitado, 503) |
+| `NORMARAG_RATE_LIMIT` | `30/minute` | Cuota por IP de los endpoints públicos (grupo `ratelimit`) |
+| `NORMARAG_DOCS_ENABLED` | `true` | Expone `/docs`, `/redoc` y `/openapi.json` |
+| `NORMARAG_METRICS_ENABLED` | `true` | Expone `/metrics` en formato Prometheus (grupo `obs`) |
+| `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
+| `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
+| `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
+| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO (crudos; backend `TODO(jairo)`) |
+| `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
+| `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
+| `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
+| `NORMARAG_DENSE_DIM` | `1024` | Dimensión del vector denso |
+| `NORMARAG_QUANTIZATION_INT8` | `false` | Cuantización escalar int8 de vectores densos |
+| `NORMARAG_EMBEDDING_BACKEND` | `fastembed` | `fastembed` (CPU) o `bge_m3` (GPU) |
+| `NORMARAG_DENSE_MODEL` | `intfloat/multilingual-e5-large` | Modelo denso |
+| `NORMARAG_SPARSE_MODEL` | `Qdrant/bm25` | Modelo sparse (FastEmbed) |
+| `NORMARAG_PREFETCH_LIMIT` | `100` | Candidatos por rama antes de la fusión RRF |
+| `NORMARAG_FUSION_LIMIT` | `50` | Candidatos que devuelve la fusión y ve el reranker |
+| `NORMARAG_TOP_K` | `8` | Resultados finales tras reranking |
+| `NORMARAG_RERANK_ENABLED` | `true` | Activa el reranker cross-encoder |
+| `NORMARAG_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | Modelo de reranking |
+| `NORMARAG_MIN_SCORE_THRESHOLD` | `0.0` | Umbral de evidencia **con** reranker (escala del cross-encoder) |
+| `NORMARAG_MIN_SCORE_THRESHOLD_RRF` | `0.0` | Umbral de evidencia **sin** reranker (escala RRF, ~0,016-0,033) |
+| `NORMARAG_LLM_MODEL` | `ollama/qwen3:8b` | Modelo LiteLLM |
+| `NORMARAG_LLM_API_BASE` | `http://localhost:11434` | Endpoint del proveedor LLM |
+| `NORMARAG_LLM_TIMEOUT` | `120` | Tope de la petición al LLM, en segundos |
+| `NORMARAG_LLM_STREAM_TIMEOUT` | `60` | Tope del hueco entre tokens en streaming |
+| `NORMARAG_CONTEXT_TOKEN_BUDGET` | `3000` | Presupuesto de tokens del contexto |
+| `NORMARAG_CHUNK_MIN_CHARS` / `MAX_CHARS` | `800` / `1750` | Tamaño del texto **indexado** (cuerpo + cabecera) |
+| `NORMARAG_BOE_SECTIONS` | `["1"]` | Secciones del sumario BOE a ingerir |
+| `NORMARAG_BOE_DOWNLOAD_CONCURRENCY` | `5` | Descargas simultáneas del XML de documento |
+| `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (nightly) |
+
+Puertos del host: API **8010** y Gradio **7860** son los únicos expuestos.
+Qdrant **6333**, Postgres **5433**, MinIO **9000/9001** y Redis **6379** se
+publican solo en `127.0.0.1`: Redis sin contraseña junto al worker RQ es una vía
+de ejecución remota de código, así que los servicios de datos no salen de
+loopback y todos exigen credenciales (`make secrets`).
+
+## Evaluación
+
+Dos niveles, con dos velocidades:
+
+1. **Métricas de recuperación puras** (`hit@k`, `MRR`, `nDCG@10`) sobre el
+   golden set [`evals/golden.jsonl`](evals/golden.jsonl) (10 preguntas curadas
+   con artículos de referencia). Sin juez LLM: deterministas y rápidas, son el
+   **quality gate** de CI. Evaluación a nivel de artículo (`parent_id`).
+
+   ```bash
+   make eval
+   # o con umbrales explícitos (exit code 1 si no se cumplen):
+   python scripts/eval_retrieval.py --golden evals/golden.jsonl \
+       --min-hit 0.60 --min-mrr 0.50 --min-ndcg 0.50
+   # smoke sin servicios (verifica el cableado de métricas):
+   python scripts/eval_retrieval.py --self-test
+   ```
+
+2. **RAGAS** (`faithfulness`, `answer_relevancy`, `context_precision`,
+   `context_recall`) con juez configurable vía LiteLLM
+   (`NORMARAG_JUDGE_MODEL`). Requiere `pip install -e ".[eval]"`; pensado para
+   el nightly, no para cada PR. Runner en
+   [`src/normarag/evaluation/ragas_suite.py`](src/normarag/evaluation/ragas_suite.py).
+
+**Entrenamientos avanzados** (carpeta [`training/`](training)):
+`train_embeddings.py` mina pares (consulta sintética → artículo) con *hard
+negatives* BM25 y entrena con `MultipleNegativesRankingLoss`
+(sentence-transformers); `train_reranker.py` es un stub documentado
+(`TODO(jairo)`).
+
+Tabla de ablations (a rellenar con el corpus real; el diseño del sistema deja
+cada variante a un flag de configuración):
+
+| Configuración | hit@5 | MRR | nDCG@10 |
+|---|---|---|---|
+| Denso solo | — | — | — |
+| Híbrido (RRF) | — | — | — |
+| Híbrido + reranker | — | — | — |
+| Híbrido + reranker + contextual | — | — | — |
+
+## Despliegue a producción
+
+### VPS (Compose + Traefik)
+
+Stack idéntico al local, detrás de Traefik con TLS automático y el LLM
+conmutado a proveedor API vía LiteLLM (`NORMARAG_LLM_MODEL` y
+`NORMARAG_LLM_API_BASE` apuntando a Groq/DeepInfra/OpenRouter... o a un
+`ollama` CPU con un modelo 3-4B):
+
+```yaml
+# fragmento de compose.override.yaml en el VPS
+services:
+  api:
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.normarag.rule=Host(`normarag.example.com`)
+      - traefik.http.routers.normarag.tls.certresolver=letsencrypt
+      - traefik.http.services.normarag.loadbalancer.server.port=8000
+```
+
+Flujo: el tag `v*` publica la imagen en GHCR (`docker.yml`) y `deploy-vps.yml`
+hace `compose pull && up -d` por SSH + smoke test de `/health`.
+
+### Hugging Face Space
+
+`deploy-hf.yml` sincroniza la carpeta [`space/`](space) con el Space
+**`Jaisato/normarag-demo`** (Gradio CPU). La demo llama a la API del VPS
+(`NORMARAG_API_URL` en los settings del Space); sin backend configurado arranca
+en modo degradado sin romper el build.
+
+### Secrets de GitHub
+
+| Secret | Usado por | Descripción |
+|---|---|---|
+| `VPS_HOST` | `deploy-vps.yml` | IP/hostname del VPS |
+| `VPS_USER` | `deploy-vps.yml` | Usuario SSH |
+| `VPS_SSH_KEY` | `deploy-vps.yml` | Clave privada SSH (formato PEM) |
+| `VPS_PORT` | `deploy-vps.yml` | Puerto SSH (opcional, 22 por defecto) |
+| `HF_TOKEN` | `deploy-hf.yml` | Token de escritura de Hugging Face |
+| `GITHUB_TOKEN` | `docker.yml` | Automático (push a GHCR) |
+
+## CI/CD
+
+| Workflow | Disparador | Qué hace |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | push/PR | ruff estricto + mypy informativo + pytest |
+| [`eval.yml`](.github/workflows/eval.yml) | manual + nightly (cron) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate) |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | buildx multi-stage → `ghcr.io/jairosarabia/normarag` con caché |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH (appleboy) → `compose pull && up -d` → smoke `/health` |
+| [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
+
+## Puntos de extensión
+
+Marcados en el código con `TODO(jairo):` (buscables con `grep -rn "TODO(jairo)"`):
+
+- **Conector EUR-Lex/Cellar** con la misma interfaz que el conector BOE
+  (`ingestion/boe.py`).
+- **Multi-query expansion y HyDE** como flags con su fila de ablation
+  (`retrieval/hybrid.py`).
+- **Segunda etapa ColBERT** con los multivectores de BGE-M3
+  (`retrieval/rerank.py`).
+- **Parent-document expansion completa** en el ensamblado de contexto
+  (`generation/context.py`, `processing/chunker.py`).
+- **Snapshots automáticos de Qdrant a MinIO** (`indexing/collection.py`,
+  `ingestion/storage.py`).
+- **Fine-tuning del reranker** (`training/train_reranker.py`).
+- **Caché semántica de respuestas** en Redis (`generation/llm.py`).
+- **Panel Langfuse**: los hooks no-op de `observability.py` (`trace_event`,
+  `observe_span`) son el punto de enganche.
+- **Enriquecimiento contextual con LLM** además de la plantilla
+  (`processing/contextual.py`).
+
+## Estructura del repositorio
+
+```text
+normarag/
+├── compose.yaml              # profiles: default (stack), ui (gradio), gpu (ollama)
+├── Dockerfile                # multi-stage, usuario no-root, ARG EXTRAS
+├── Makefile                  # up / down / test / lint / ingest / eval / demo
+├── pyproject.toml            # deps core mínimas + grupos dev/embed-gpu/embed-cpu/eval/ui
+├── .env.example              # todas las variables comentadas
+├── src/normarag/
+│   ├── config.py             # Settings (pydantic-settings, prefijo NORMARAG_)
+│   ├── observability.py      # hooks Langfuse no-op (TODO(jairo))
+│   ├── ingestion/            # boe.py, arxiv.py, registry.py, storage.py,
+│   │                         # pipeline.py, run.py (CLI), worker.py (RQ)
+│   ├── processing/           # parser.py (lxml), chunker.py, contextual.py, dedup.py
+│   ├── indexing/             # embedder.py (2 backends lazy), collection.py, upsert.py
+│   ├── retrieval/            # hybrid.py (Query API+RRF), rerank.py, fusion.py, filters.py
+│   ├── generation/           # llm.py (LiteLLM), prompts.py, context.py, citations.py
+│   ├── api/                  # app.py (FastAPI+SSE), schemas.py, deps.py
+│   └── evaluation/           # retrieval_metrics.py, ragas_suite.py
+├── training/                 # train_embeddings.py (MNRL), train_reranker.py (stub)
+├── scripts/eval_retrieval.py # gate de CI con umbrales
+├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
+├── ui/app.py                 # Gradio contra la API
+├── space/                    # demo standalone para HF Spaces
+├── tests/                    # 30+ tests sin red/GPU (fixtures XML/JSON reales)
+├── docs/adr/                 # 3 ADRs (RRF, embeddings, almacenamiento híbrido)
+└── .github/workflows/        # ci, eval, docker, deploy-vps, deploy-hf
+```
+
+## Licencia
+
+[MIT](LICENSE) © 2026 Jairo Sarabia. Los contenidos del BOE son reutilizables
+conforme a su [aviso legal](https://www.boe.es/informacion/aviso_legal.php)
+(cita de la fuente incluida en cada respuesta vía `url_oficial`).

@@ -1,0 +1,50 @@
+# CI en cada push/PR: lint estricto (ruff), tipos, tests con cobertura y el
+# smoke de las métricas de evaluación.
+name: ci
+
+# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependencias (core + dev)
+        run: pip install -e ".[dev]"
+
+      # ui/ y space/ se despliegan (Gradio y el Space público) y quedaban fuera
+      # de todas las comprobaciones.
+      - name: Ruff (lint estricto)
+        run: ruff check src tests scripts training ui space
+
+      - name: Mypy
+        run: mypy src
+
+      - name: Pytest con cobertura
+        run: pytest -q --cov=normarag --cov-report=term-missing --cov-report=xml
+
+      # El self-test verifica el cableado de las métricas sin necesitar Qdrant.
+      # Existía desde el principio y ningún workflow lo ejecutaba.
+      - name: Smoke del gate de evaluación
+        run: python scripts/eval_retrieval.py --self-test
+
+      - name: Publicar cobertura como artefacto
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
