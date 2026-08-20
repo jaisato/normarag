@@ -122,6 +122,16 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 
 ## Puesta en marcha local paso a paso
 
+> **Si ya tenías el stack levantado con credenciales anteriores**, regenerar el
+> `.env` no basta: `POSTGRES_PASSWORD` y `MINIO_ROOT_PASSWORD` solo se aplican al
+> **inicializar** el volumen, nunca a uno existente. La base conserva la
+> contraseña vieja y la API falla con `password authentication failed`, que
+> `/ready` reporta como `registro: error`. Se arregla sin perder datos:
+>
+> ```bash
+> make rotate-secrets          # aplica el .env a los servicios ya creados
+> ```
+
 ```bash
 # 1. Clonar y generar credenciales
 git clone https://github.com/jairosarabia/normarag.git && cd normarag

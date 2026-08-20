@@ -1,5 +1,5 @@
 # NormaRAG — atajos de desarrollo (ejecutar desde WSL2/Linux).
-.PHONY: install install-rerank up down test lint ingest eval demo clean secrets
+.PHONY: install install-rerank up down test lint ingest eval demo clean secrets rotate-secrets
 
 DATE ?= $(shell date +%F)
 GOLDEN ?= evals/golden.jsonl
@@ -29,7 +29,30 @@ secrets:
 	  } > .env; \
 	  chmod 600 .env; \
 	  echo ".env creado con credenciales aleatorias (permisos 600)."; \
+	  if docker volume ls -q --filter name=normarag_pg-data | grep -q .; then \
+	    echo ""; \
+	    echo "AVISO: ya existe el volumen normarag_pg-data."; \
+	    echo "POSTGRES_PASSWORD solo se aplica al INICIALIZAR el directorio de"; \
+	    echo "datos, asi que la base conserva la contrasena anterior y la API"; \
+	    echo "fallara con 'password authentication failed'."; \
+	    echo "Ejecuta 'make rotate-secrets' tras levantar el stack."; \
+	  fi; \
 	fi
+
+## rotate-secrets: aplica a los servicios ya creados las credenciales del .env
+## POSTGRES_PASSWORD y MINIO_ROOT_PASSWORD solo actuan al inicializar su volumen:
+## sobre un volumen existente hay que cambiar la credencial dentro del servicio.
+## Requiere el stack levantado. No destruye datos.
+rotate-secrets:
+	@test -f .env || { echo "No hay .env: ejecuta 'make secrets' primero."; exit 1; }
+	@PW=$$(grep '^POSTGRES_PASSWORD=' .env | cut -d= -f2-); \
+	test -n "$$PW" || { echo "POSTGRES_PASSWORD vacio en .env"; exit 1; }; \
+	printf "ALTER ROLE normarag WITH PASSWORD :'pw';\n" \
+	  | docker compose exec -T postgres psql -U normarag -d normarag -v pw="$$PW" \
+	  && echo "Contrasena de Postgres actualizada." \
+	  || { echo "Fallo al actualizar Postgres (¿esta levantado?)"; exit 1; }
+	@docker compose restart api worker >/dev/null 2>&1 || true
+	@echo "Servicios reiniciados. Comprueba con: curl -s http://localhost:8010/ready"
 
 ## up: stack completo (qdrant+postgres+minio+redis+api+worker)
 up: secrets

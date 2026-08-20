@@ -89,6 +89,39 @@ def _answer_is_grounded(answer: str, citations: list[CitationModel]) -> bool:
     return any(c.verificada for c in citations)
 
 
+#: Fallos de dependencia con causa reconocible y su pista accionable. El nombre
+#: de la excepción por sí solo ("OperationalError") no dice nada: el caso más
+#: probable en este proyecto es haber rotado las credenciales sobre un volumen
+#: de Postgres ya inicializado, porque POSTGRES_PASSWORD solo se aplica al crear
+#: el directorio de datos, nunca a un clúster existente.
+_PISTAS_DE_ERROR: tuple[tuple[str, str], ...] = (
+    (
+        "password authentication failed",
+        "credenciales rechazadas: si has rotado la contraseña, el volumen "
+        "existente conserva la anterior (usa 'make rotate-secrets')",
+    ),
+    ("could not translate host name", "el host de la base de datos no resuelve"),
+    ("connection refused", "la dependencia no acepta conexiones"),
+    ("does not exist", "la base de datos o el rol no existen"),
+    ("timeout", "la dependencia no respondió a tiempo"),
+)
+
+
+def _describe_check_error(exc: Exception) -> str:
+    """Describe un fallo de dependencia sin filtrar datos de conexión.
+
+    ``/ready`` es un endpoint sin autenticar, así que no puede devolver el DSN
+    ni el mensaje crudo del driver (que incluye host y puerto). Pero devolver
+    solo el tipo de excepción convierte cada incidencia en una sesión de
+    depuración a ciegas, así que se añade una pista de la causa reconocida.
+    """
+    mensaje = str(exc).lower()
+    for patron, pista in _PISTAS_DE_ERROR:
+        if patron in mensaje:
+            return f"error: {type(exc).__name__} ({pista})"
+    return f"error: {type(exc).__name__}"
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Crea la aplicación (factory: facilita tests con dependency_overrides)."""
     settings = settings or get_settings()
@@ -138,7 +171,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             exists = client.collection_exists(settings.qdrant_collection)
             checks["qdrant"] = "ok" if exists else "colección ausente"
         except Exception as exc:  # noqa: BLE001 - el detalle va al cuerpo
-            checks["qdrant"] = f"error: {type(exc).__name__}"
+            checks["qdrant"] = _describe_check_error(exc)
 
         try:
             from normarag.ingestion.registry import IngestionRegistry
@@ -146,7 +179,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             IngestionRegistry(settings.postgres_dsn).counts_by_status()
             checks["registro"] = "ok"
         except Exception as exc:  # noqa: BLE001
-            checks["registro"] = f"error: {type(exc).__name__}"
+            checks["registro"] = _describe_check_error(exc)
 
         listo = all(v == "ok" for v in checks.values())
         return ReadyResponse(ready=listo, version=__version__, checks=checks)
