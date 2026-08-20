@@ -31,6 +31,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-docs", type=int, help="Tope de documentos a procesar")
     parser.add_argument(
+        "--doc-id",
+        action="append",
+        dest="doc_ids",
+        metavar="BOE-A-AAAA-NNNNN",
+        help=(
+            "Ingiere un documento por identificador, ignorando la fecha "
+            "(repetible). Es la via para normas de referencia que no estan en "
+            "ningun sumario reciente, como BOE-A-1978-31229 (Constitucion)"
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Reprocesa aunque el registro diga que el documento ya esta hecho. "
+            "Necesario para repoblar el indice tras un cambio de esquema del "
+            "payload o de modelo de embeddings"
+        ),
+    )
+    parser.add_argument(
         "--skip-index",
         action="store_true",
         help="Registrar y procesar sin generar embeddings ni tocar Qdrant",
@@ -75,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         sections=args.sections,
         max_docs=args.max_docs,
         skip_index=args.skip_index,
+        doc_ids=args.doc_ids,
+        force=args.force,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if not report.get("errors") else 1

@@ -17,14 +17,25 @@ install-rerank:
 ## secrets: genera un .env con credenciales aleatorias (no sobrescribe uno existente)
 secrets:
 	@if [ -f .env ]; then \
-	  echo ".env ya existe: no se toca. Bórralo si quieres regenerarlo."; \
+	  echo ".env ya existe: no se regenera."; \
+	  if grep -q '^QDRANT_API_KEY=' .env && ! grep -q '^NORMARAG_QDRANT_API_KEY=' .env; then \
+	    K=$$(grep '^QDRANT_API_KEY=' .env | cut -d= -f2-); \
+	    printf 'NORMARAG_QDRANT_API_KEY=%s\n' "$$K" >> .env; \
+	    echo "Anadido NORMARAG_QDRANT_API_KEY (lo necesitan los scripts del host)."; \
+	  fi; \
 	else \
 	  { \
 	    echo "# Generado por 'make secrets'. NUNCA subas este fichero al repo."; \
 	    echo "POSTGRES_PASSWORD=$$(openssl rand -hex 24)"; \
 	    echo "REDIS_PASSWORD=$$(openssl rand -hex 24)"; \
 	    echo "MINIO_ROOT_PASSWORD=$$(openssl rand -hex 24)"; \
-	    echo "QDRANT_API_KEY=$$(openssl rand -hex 24)"; \
+	    K=$$(openssl rand -hex 24); \
+	    echo "QDRANT_API_KEY=$$K"; \
+	    echo "# Mismo valor con el prefijo NORMARAG_: compose traduce las"; \
+	    echo "# variables de arriba para los contenedores, pero los scripts que"; \
+	    echo "# se ejecutan en el host (eval_retrieval.py, eval_generation.py)"; \
+	    echo "# leen .env con pydantic-settings, que solo mira NORMARAG_*."; \
+	    echo "NORMARAG_QDRANT_API_KEY=$$K"; \
 	    echo "NORMARAG_ADMIN_API_KEY=$$(openssl rand -hex 24)"; \
 	  } > .env; \
 	  chmod 600 .env; \

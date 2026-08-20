@@ -101,6 +101,7 @@ async def ingest_boe_date(
     sections: Iterable[str] | None = None,
     max_docs: int | None = None,
     skip_index: bool = False,
+    force: bool = False,
 ) -> IngestReport:
     """Ingesta el BOE de un día concreto.
 
@@ -110,6 +111,10 @@ async def ingest_boe_date(
         sections: códigos de sección a incluir (por defecto, settings.boe_sections).
         max_docs: tope de documentos (útil en pruebas manuales).
         skip_index: si es True, registra y procesa pero no genera embeddings.
+        force: reprocesa aunque el registro diga que el documento ya está hecho.
+            Es lo que permite repoblar el índice tras un cambio de esquema del
+            payload o de modelo de embeddings: sin esto, el registro considera
+            el trabajo terminado y no hay forma de rehacerlo.
     """
     report = IngestReport(source="boe")
     registry = IngestionRegistry(settings.postgres_dsn)
@@ -135,7 +140,7 @@ async def ingest_boe_date(
                 if isinstance(xml_bytes, BaseException):
                     raise xml_bytes
                 sha = content_hash(xml_bytes.decode("utf-8", errors="replace"))
-                if not registry.should_process(item.identificador, sha):
+                if not force and not registry.should_process(item.identificador, sha):
                     report.skipped += 1
                     continue
                 registry.register_pending(
@@ -206,12 +211,105 @@ async def ingest_boe_date(
     return report
 
 
+async def ingest_boe_documents(
+    doc_ids: Iterable[str],
+    settings: Settings,
+    *,
+    skip_index: bool = False,
+    force: bool = False,
+) -> IngestReport:
+    """Ingesta documentos del BOE por su identificador, sin pasar por el sumario.
+
+    El sumario diario solo lista lo publicado ese día, así que por esa vía no hay
+    forma de traer una norma de referencia antigua: la Constitución de 1978, la
+    Ley 39/2015... que son justo las que un corpus jurídico necesita y las que
+    aparecen en el golden set. El endpoint de XML funciona por identificador, sin
+    depender de la fecha.
+
+    Reutiliza el mismo camino que la ingesta diaria (registro, crudos, parseo,
+    chunking, sellado y barrido de huérfanos) para que un documento traído así
+    quede exactamente igual que uno del sumario.
+    """
+    report = IngestReport(source="boe")
+    registry = IngestionRegistry(settings.postgres_dsn)
+    raw_store = build_raw_store(settings)
+    indexer = None if skip_index else _build_indexer(settings)
+
+    identificadores = [d.strip() for d in doc_ids if d.strip()]
+    logger.info("Ingesta directa de %d documentos del BOE", len(identificadores))
+
+    client = BoeClient(settings)
+    try:
+        for doc_id in identificadores:
+            try:
+                xml_bytes = await client.fetch_document_xml(doc_id)
+                sha = content_hash(xml_bytes.decode("utf-8", errors="replace"))
+                if not force and not registry.should_process(doc_id, sha):
+                    report.skipped += 1
+                    continue
+                doc = parse_boe_document(xml_bytes)
+                registry.register_pending(
+                    doc_id,
+                    source="boe",
+                    sha256=sha,
+                    title=doc.titulo,
+                    published_at=doc.fecha_publicacion,
+                )
+                raw_store.save("boe", doc_id, xml_bytes)
+
+                chunks = chunk_document(
+                    doc,
+                    min_chars=settings.chunk_min_chars,
+                    max_chars=settings.chunk_max_chars,
+                    header_reserve=header_reserve_for(doc),
+                )
+                chunks = enrich_chunks(chunks, doc)
+                chunks, _ = deduplicate_chunks(chunks)
+
+                if not chunks:
+                    logger.warning("%s: el parser no extrajo ningún fragmento", doc_id)
+                    registry.mark_no_content(doc_id, "parseado sin fragmentos indexables")
+                    report.empty += 1
+                    report.empty_ids.append(doc_id)
+                    continue
+
+                if indexer is not None:
+                    indexer.index_chunks(
+                        chunks,
+                        fuente="boe",
+                        tipo_norma="legislacion",
+                        rango=doc.rango,
+                        titulo_norma=doc.titulo,
+                        fecha_publicacion=doc.fecha_publicacion,
+                        url_oficial=doc.url_oficial,
+                        doc_sha256=sha,
+                    )
+                    indexer.purge_stale_points(doc.doc_id, sha)
+                    registry.mark_processed(doc_id)
+                else:
+                    registry.mark_parsed(doc_id)
+                logger.info("%s: %d fragmentos indexados", doc_id, len(chunks))
+                report.processed += 1
+                report.total_chunks += len(chunks)
+            except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
+                logger.exception("Error procesando %s", doc_id)
+                registry.mark_error(doc_id, str(exc))
+                report.errors += 1
+                report.error_ids.append(doc_id)
+    finally:
+        await client.aclose()
+
+    logger.info("Ingesta directa terminada: %s", report.as_dict())
+    return report
+
+
 async def ingest_arxiv_query(
     query: str,
     settings: Settings,
     *,
     max_docs: int = 25,
     skip_index: bool = False,
+    force: bool = False,
 ) -> IngestReport:
     """Ingesta resultados de una búsqueda en arXiv (título + abstract)."""
     from normarag.processing.chunker import split_text
@@ -229,7 +327,7 @@ async def ingest_arxiv_query(
             try:
                 body = f"{entry.title}\n{entry.summary}"
                 sha = content_hash(body)
-                if not registry.should_process(doc_key, sha):
+                if not force and not registry.should_process(doc_key, sha):
                     report.skipped += 1
                     continue
                 registry.register_pending(
@@ -311,17 +409,36 @@ def run_ingest_sync(
     sections: Iterable[str] | None = None,
     max_docs: int | None = None,
     skip_index: bool = False,
+    doc_ids: Iterable[str] | None = None,
+    force: bool = False,
     settings: Settings | None = None,
 ) -> dict[str, object]:
-    """Punto de entrada síncrono (CLI, jobs RQ y BackgroundTasks de FastAPI)."""
+    """Punto de entrada síncrono (CLI, jobs RQ y BackgroundTasks de FastAPI).
+
+    Con ``doc_ids`` se ingieren esos documentos por identificador y se ignora la
+    fecha: es la vía para traer normas de referencia que no están en ningún
+    sumario reciente.
+    """
     settings = settings or Settings()
     if source == "boe":
-        date = dt.date.fromisoformat(date_iso) if date_iso else dt.date.today()
-        report = asyncio.run(
-            ingest_boe_date(
-                date, settings, sections=sections, max_docs=max_docs, skip_index=skip_index
+        if doc_ids:
+            report = asyncio.run(
+                ingest_boe_documents(
+                    doc_ids, settings, skip_index=skip_index, force=force
+                )
             )
-        )
+        else:
+            date = dt.date.fromisoformat(date_iso) if date_iso else dt.date.today()
+            report = asyncio.run(
+                ingest_boe_date(
+                    date,
+                    settings,
+                    sections=sections,
+                    max_docs=max_docs,
+                    skip_index=skip_index,
+                    force=force,
+                )
+            )
     elif source == "arxiv":
         report = asyncio.run(
             ingest_arxiv_query(
@@ -329,6 +446,7 @@ def run_ingest_sync(
                 settings,
                 max_docs=max_docs or 25,
                 skip_index=skip_index,
+                force=force,
             )
         )
     else:
