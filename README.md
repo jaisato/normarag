@@ -318,13 +318,44 @@ Se regenera con `python scripts/eval_retrieval.py --ablations` (cada variante es
 un cambio de configuración, no un parche en el código) y el nightly la publica
 como artefacto:
 
+Medido sobre 54 preguntas evaluables (más 5 negativas) con las 7 normas del
+golden set indexadas, e5-large + BM25 en CPU y `bge-reranker-v2-m3`:
+
 | Configuración | hit@5 | MRR | nDCG@10 |
 |---|---|---|---|
-| Denso solo | — | — | — |
-| Disperso solo (BM25) | — | — | — |
-| Híbrido (RRF) | — | — | — |
-| Híbrido + reranker | — | — | — |
-| Híbrido + reranker + multi-query | — | — | — |
+| Denso solo | 0,981 | 0,808 | 0,841 |
+| Disperso solo (BM25) | 0,778 | 0,658 | 0,703 |
+| Híbrido (RRF) | 0,981 | 0,835 | 0,858 |
+| **Híbrido + reranker** | **0,981** | **0,924** | **0,928** |
+| Híbrido + multi-query *(sin reranker)* | 0,981 | 0,805 | 0,843 |
+
+`hit@5` está saturado: con 54 preguntas, 0,981 significa que solo falla una. Lo
+que discrimina es MRR y nDCG@10, que miden **dónde** aparece el artículo
+correcto, no solo si aparece.
+
+- **El reranker es la mayor palanca**: +0,089 de MRR sobre el híbrido. Justifica
+  su coste (arrastra torch y es CPU-bound) mejor que ninguna otra pieza.
+- **El híbrido gana al denso solo** en ordenación (0,808 → 0,835), que es lo que
+  sostiene el [ADR 0001](docs/adr/0001-qdrant-hibrido-rrf.md). BM25 por su cuenta
+  es claramente peor (hit@5 0,778) pero aporta al combinarse.
+- **Multi-query empeora** (0,835 → 0,805, ambas sin reranker). La hipótesis era
+  que ayudaría con el desajuste de vocabulario; sobre este golden set no lo hace,
+  probablemente porque las preguntas ya usan terminología normativa y las
+  reformulaciones traen artículos parecidos pero incorrectos. Por eso viene
+  apagado por defecto — y por eso existe esta tabla.
+
+Desglose por tipo, que es donde se ve qué arregla el reranker:
+
+| tipo | MRR sin reranker | MRR con reranker |
+|---|---|---|
+| factual (46) | 0,854 | 0,936 |
+| lexica (4) | 0,750 | **1,000** |
+| multi (4) | 0,613 | 0,708 |
+
+Las consultas léxicas pasan a perfectas: citada la norma literalmente, el
+cross-encoder confirma la coincidencia exacta. Las multi-artículo siguen siendo
+el punto débil (nDCG@10 0,59): necesitan varios artículos y solo el primero
+aparece bien colocado. Es el siguiente frente de trabajo.
 
 ## Despliegue a producción
 
