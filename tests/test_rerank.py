@@ -69,6 +69,39 @@ def test_el_par_incluye_articulo_y_rubrica() -> None:
     assert "cuerpo 0" in capturados[0][1]
 
 
+def test_el_par_incluye_el_titulo_de_la_norma() -> None:
+    """Regresión medida: sin el título, las consultas léxicas se degradan.
+
+    Al quitar la identidad de la norma del par (primera versión del formato
+    compacto), el MRR de las consultas que citan la norma literalmente —"Ley
+    39/2015 artículo 21"— cayó de 1,000 a 0,875: el cross-encoder no podía
+    confirmar que el pasaje perteneciera a la norma citada. La identidad de la
+    norma es señal, no ruido — la misma lección que en la rama BM25.
+    """
+    reranker = CrossEncoderReranker(_settings())
+    capturados: list[tuple[str, str]] = []
+
+    def _spy(pairs):
+        capturados.extend(pairs)
+        return [1.0] * len(pairs)
+
+    reranker._predict = _spy
+    chunk = RetrievedChunk(
+        id="p0",
+        score=0.5,
+        payload={
+            "titulo_norma": "Ley 39/2015, de 1 de octubre",
+            "articulo": "Artículo 21",
+            "rubrica": "Obligación de resolver",
+            "texto": "El plazo máximo será de tres meses.",
+        },
+    )
+    reranker.rerank("Ley 39/2015 artículo 21 plazo", [chunk], top_k=1)
+    pasaje = capturados[0][1]
+    assert pasaje.startswith("Ley 39/2015, de 1 de octubre. Artículo 21 — Obligación de resolver")
+    assert "tres meses" in pasaje
+
+
 def test_fallback_si_el_modelo_no_esta_disponible() -> None:
     """Sin librerías, se degrada al orden de la fusión (no revienta)."""
     reranker = CrossEncoderReranker(_settings())

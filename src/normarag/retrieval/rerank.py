@@ -165,16 +165,29 @@ class CrossEncoderReranker:
     def _pair_text(self, payload: dict[str, object]) -> str:
         """Texto del pasaje que se compara con la consulta.
 
-        El encabezado (artículo y rúbrica) va delante porque es lo que distingue
-        un fragmento de otro dentro de la misma norma, y se recorta el cuerpo —no
-        el encabezado— cuando el par no cabe en la ventana del modelo. Dejar que
-        trunque el tokenizador significaba perder el final del artículo sin
-        control y, en pasajes largos, empujar el encabezado fuera de la ventana.
+        El encabezado va delante porque es lo que distingue un fragmento de
+        otro, y se recorta el cuerpo —no el encabezado— cuando el par no cabe en
+        la ventana del modelo. Dejar que trunque el tokenizador significaba
+        perder el final del artículo sin control y, en pasajes largos, empujar
+        el encabezado fuera de la ventana.
+
+        Lleva **tres** señales, y las tres están medidas:
+
+        * ``titulo_norma``: la identidad de la norma. Al quitarla (primera
+          versión del par compacto), el MRR de las consultas léxicas —"Ley
+          39/2015 artículo 21"— cayó de 1,000 a 0,875: sin el título, el
+          cross-encoder no puede confirmar que el pasaje pertenece a la norma
+          citada. La misma lección que en la rama BM25: la identidad de la
+          norma es señal, no ruido.
+        * ``articulo — rúbrica``: lo que distingue fragmentos dentro de la norma.
+        * el cuerpo, recortado al presupuesto restante.
         """
         articulo = str(payload.get("articulo", "")).strip()
         rubrica = str(payload.get("rubrica", "")).strip()
+        titulo = str(payload.get("titulo_norma", "")).strip()
         texto = str(payload.get("texto", ""))
-        encabezado = " — ".join(p for p in (articulo, rubrica) if p)
+        etiqueta = " — ".join(p for p in (articulo, rubrica) if p)
+        encabezado = ". ".join(p for p in (titulo, etiqueta) if p)
 
         presupuesto = int(self._settings.rerank_max_length * _CHARS_PER_TOKEN)
         if encabezado:

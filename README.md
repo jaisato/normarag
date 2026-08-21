@@ -93,11 +93,14 @@ Otras decisiones de diseño relevantes:
 - **Reranking con escala conocida**: los scores se normalizan explícitamente a
   [0, 1], de modo que `NORMARAG_MIN_SCORE_THRESHOLD` significa lo mismo con
   sentence-transformers, con FlagEmbedding o con un modelo que devuelva logits.
-  El pasaje se recorta antes de puntuar, conservando siempre artículo y rúbrica.
+  El pasaje se recorta antes de puntuar conservando siempre el encabezado
+  (título de la norma, artículo y rúbrica): quitar el título del par hundió las
+  consultas léxicas de MRR 1,000 a 0,875 — la identidad de la norma es señal.
 - **Multi-query expansion** (opcional): reformula la consulta con el LLM y
-  fusiona los rankings por RRF, atacando el desajuste entre la pregunta llana
-  del usuario y el lenguaje normativo. Apagado por defecto: cuesta una llamada
-  extra al LLM y hay que medirlo antes de encenderlo.
+  fusiona los rankings por RRF. Medido: solo aporta **encima del reranker**
+  (+0,009 MRR); sin él, empeora los resultados, porque ensancha el conjunto de
+  candidatos a costa de ruido que nadie filtra. Apagado por defecto: cuesta una
+  llamada extra al LLM por consulta (ver la tabla de ablations).
 - **Driver Postgres fuera de las deps core**: la lista mínima no incluye
   `psycopg`; la imagen Docker lo instala aparte y en local se usa SQLite por
   defecto (`pip install "psycopg[binary]"` si quieres Postgres sin Docker).
@@ -319,43 +322,39 @@ un cambio de configuración, no un parche en el código) y el nightly la publica
 como artefacto:
 
 Medido sobre 54 preguntas evaluables (más 5 negativas) con las 7 normas del
-golden set indexadas, e5-large + BM25 en CPU y `bge-reranker-v2-m3`:
+golden set indexadas en el formato actual del payload, e5-large + BM25 en CPU y
+`bge-reranker-v2-m3` (las cifras de commits anteriores se midieron sobre el
+formato antiguo del índice y no son comparables):
 
 | Configuración | hit@5 | MRR | nDCG@10 |
 |---|---|---|---|
-| Denso solo | 0,981 | 0,808 | 0,841 |
-| Disperso solo (BM25) | 0,778 | 0,658 | 0,703 |
-| Híbrido (RRF) | 0,981 | 0,835 | 0,858 |
-| **Híbrido + reranker** | **0,981** | **0,924** | **0,928** |
-| Híbrido + multi-query *(sin reranker)* | 0,981 | 0,805 | 0,843 |
+| Denso solo | 0,963 | 0,819 | 0,850 |
+| Disperso solo (BM25) | 0,796 | 0,650 | 0,697 |
+| Híbrido (RRF) | 0,963 | 0,846 | 0,876 |
+| Híbrido + reranker | 0,981 | 0,900 | 0,918 |
+| **Híbrido + reranker + multi-query** | **0,981** | **0,909** | **0,924** |
 
-`hit@5` está saturado: con 54 preguntas, 0,981 significa que solo falla una. Lo
-que discrimina es MRR y nDCG@10, que miden **dónde** aparece el artículo
-correcto, no solo si aparece.
+`hit@5` está casi saturado (0,981 = falla una de 54); lo que discrimina es MRR y
+nDCG@10, que miden **dónde** aparece el artículo correcto.
 
-- **El reranker es la mayor palanca**: +0,089 de MRR sobre el híbrido. Justifica
-  su coste (arrastra torch y es CPU-bound) mejor que ninguna otra pieza.
-- **El híbrido gana al denso solo** en ordenación (0,808 → 0,835), que es lo que
-  sostiene el [ADR 0001](docs/adr/0001-qdrant-hibrido-rrf.md). BM25 por su cuenta
-  es claramente peor (hit@5 0,778) pero aporta al combinarse.
-- **Multi-query empeora** (0,835 → 0,805, ambas sin reranker). La hipótesis era
-  que ayudaría con el desajuste de vocabulario; sobre este golden set no lo hace,
-  probablemente porque las preguntas ya usan terminología normativa y las
-  reformulaciones traen artículos parecidos pero incorrectos. Por eso viene
-  apagado por defecto — y por eso existe esta tabla.
-
-Desglose por tipo, que es donde se ve qué arregla el reranker:
-
-| tipo | MRR sin reranker | MRR con reranker |
-|---|---|---|
-| factual (46) | 0,854 | 0,936 |
-| lexica (4) | 0,750 | **1,000** |
-| multi (4) | 0,613 | 0,708 |
-
-Las consultas léxicas pasan a perfectas: citada la norma literalmente, el
-cross-encoder confirma la coincidencia exacta. Las multi-artículo siguen siendo
-el punto débil (nDCG@10 0,59): necesitan varios artículos y solo el primero
-aparece bien colocado. Es el siguiente frente de trabajo.
+- **La escalera es monótona**: cada pieza aporta. El híbrido gana al denso solo
+  (MRR 0,819 → 0,846, la tesis del
+  [ADR 0001](docs/adr/0001-qdrant-hibrido-rrf.md)); el reranker es la mayor
+  palanca individual (0,846 → 0,900); multi-query añade lo último (0,909).
+- **Multi-query solo aporta encima del reranker.** Medido sin él, *empeoraba*
+  (0,835 → 0,805): ensancha el conjunto de candidatos a costa de ruido, y sin
+  una etapa fuerte de precisión ese ruido llega al resultado. Con el
+  cross-encoder detrás, el ruido se filtra y queda la cobertura extra. Sigue
+  apagado por defecto porque cuesta una llamada al LLM por consulta y su
+  ganancia (+0,009 MRR) es pequeña: enciéndelo con
+  `NORMARAG_MULTI_QUERY_ENABLED=true` si esa latencia te compensa.
+- **El par del reranker lleva la identidad de la norma.** Quitarla (una versión
+  intermedia lo hizo) hundió las consultas léxicas de MRR 1,000 a 0,875:
+  "Ley 39/2015 artículo 21" no se puede confirmar sin saber de qué ley es el
+  pasaje. Con `titulo_norma` en el par, las léxicas vuelven a 1,000.
+- **El punto débil son las preguntas multi-artículo** (nDCG@10 ~0,58-0,59 en
+  todas las configuraciones): recuperan siempre algo (hit 1,0) pero solo
+  colocan bien el primer artículo del conjunto. Es el siguiente frente.
 
 ## Despliegue a producción
 
