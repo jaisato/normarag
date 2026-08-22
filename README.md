@@ -261,13 +261,15 @@ Dos niveles, con dos velocidades:
    con artículos de referencia). Sin juez LLM: deterministas y rápidas, son el
    **quality gate** de CI. Evaluación a nivel de artículo (`parent_id`).
 
-   El golden set tiene **59 preguntas** de 7 normas, etiquetadas por tipo:
-   `factual`, `lexica` (el usuario cita la norma literalmente: es el caso que
-   justifica la rama BM25), `multi` (la respuesta exige varios artículos) y
-   `negativa` (la respuesta correcta es abstenerse). Las negativas se excluyen
-   de hit@k —no está definido sobre un conjunto de relevantes vacío— y se miden
-   en el gate de generación. Las métricas se desglosan por tipo: una media
-   global esconde que la rama léxica no funciona.
+   El golden set tiene **95 preguntas** de 10 normas (Constitución, LPAC,
+   LRJSP, ET, LOPDGDD, LCSP, LGT, Código Penal, LJCA y LPRL), etiquetadas por
+   tipo: `factual` (55, con adversariales de confusor cercano), `lexica` (13:
+   el usuario cita la norma literalmente, el caso que justifica la rama BM25),
+   `multi` (17: la respuesta exige varios artículos, incluso de normas
+   distintas) y `negativa` (10: la respuesta correcta es abstenerse). Las
+   negativas se excluyen de hit@k —no está definido sobre un conjunto de
+   relevantes vacío— y se miden en el gate de generación. Las métricas se
+   desglosan por tipo: una media global esconde que la rama léxica no funciona.
 
    ```bash
    make eval
