@@ -150,6 +150,10 @@ services:
         EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
     image: ghcr.io/jairosarabia/normarag:latest
     command: ["python", "-m", "normarag.ingestion.worker"]
+    # La imagen trae un HEALTHCHECK que consulta /ready, pero el worker no
+    # sirve HTTP: sin esto quedaba "unhealthy" para siempre.
+    healthcheck:
+      disable: true
     environment:
       <<: *app-env
     volumes:
@@ -167,6 +171,30 @@ services:
       resources:
         limits:
           memory: 6g
+    restart: unless-stopped
+
+  scheduler:
+    build:
+      context: .
+      args:
+        # La misma imagen que api/worker: comparten etiqueta, y construir con
+        # EXTRAS distintos haría que el último build pisara la imagen de los
+        # otros. El planificador solo encola, pero el peso extra es de la
+        # imagen compartida, no de este servicio.
+        EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
+    image: ghcr.io/jairosarabia/normarag:latest
+    command: ["python", "-m", "normarag.ingestion.scheduler"]
+    environment:
+      <<: *app-env
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    # Sin healthcheck HTTP: el proceso no expone puertos. Que el contenedor
+    # viva es el healthcheck (restart lo levanta si muere).
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
   gradio:

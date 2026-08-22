@@ -177,6 +177,12 @@ class Settings(BaseSettings):
     #: Descargas simultáneas del XML de documento. Acotado por respeto al
     #: servicio público del BOE y para que solo un lote viva en memoria.
     boe_download_concurrency: int = 5
+    #: Planificador de ingesta diaria (servicio ``scheduler`` de compose): hora
+    #: local del contenedor a la que se encola la ingesta del boletín del día.
+    #: El BOE publica de madrugada; a las 06:00 el sumario ya está disponible.
+    ingest_schedule_enabled: bool = True
+    ingest_schedule_hour: int = 6
+    ingest_schedule_minute: int = 0
     arxiv_base_url: str = "https://export.arxiv.org/api/query"
 
     # --- Evaluación ---------------------------------------------------------

@@ -155,6 +155,10 @@ make up                       # docker compose up -d --build
 # 3. Comprobar salud (/health = vive; /ready = puede atender de verdad)
 curl -s http://localhost:8010/ready
 
+# 4. La ingesta diaria es automática: el servicio "scheduler" encola cada día
+#    a las 06:00 el boletín del día (NORMARAG_INGEST_SCHEDULE_*). Lo de abajo
+#    es para poblar el corpus inicial o traer normas concretas.
+
 # 4a. Ingerir las normas de referencia en su versión VIGENTE (consolidada)
 docker compose exec api python -m normarag.ingestion.run --source boe --consolidated \
   --doc-id BOE-A-1978-31229 --doc-id BOE-A-2015-10565
