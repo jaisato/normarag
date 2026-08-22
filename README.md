@@ -85,6 +85,15 @@ Otras decisiones de diseño relevantes:
 - **Re-indexado no aditivo**: cada punto lleva el `sha256` de la versión del
   documento; tras el upsert se barren los puntos de versiones anteriores, para
   que una norma consolidada no deje texto derogado recuperable.
+- **Legislación consolidada como fuente**: el diario contiene la norma *tal como
+  se publicó*, y responder hoy con el texto de 2015 de un artículo reformado en
+  2018 es el peor fallo posible de un asistente normativo (la Ley 39/2015 tiene
+  13 artículos cuya redacción vigente no es la original). `--consolidated` usa
+  la API de legislación consolidada del BOE: cada precepto llega con su
+  historial de versiones y se indexa la vigente. El payload lo marca
+  (`consolidado`, `fecha_consolidacion`), el contexto lo muestra al modelo
+  ("texto consolidado a FECHA") y el prompt solo permite afirmar vigencia
+  cuando el fragmento lo indica.
 - **Parent-document expansion**: se recupera con el fragmento (la señal está
   concentrada) y se responde con el artículo completo (el contexto está
   entero). Los fragmentos del mismo artículo se colapsan en un bloque, así que
@@ -146,7 +155,11 @@ make up                       # docker compose up -d --build
 # 3. Comprobar salud (/health = vive; /ready = puede atender de verdad)
 curl -s http://localhost:8010/ready
 
-# 4. Ingerir el BOE de un día (dentro del contenedor api o en tu venv local)
+# 4a. Ingerir las normas de referencia en su versión VIGENTE (consolidada)
+docker compose exec api python -m normarag.ingestion.run --source boe --consolidated \
+  --doc-id BOE-A-1978-31229 --doc-id BOE-A-2015-10565
+
+# 4b. Ingerir el BOE de un día (lo publicado ese día, tal cual)
 docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --source boe
 #    ... o encolado al worker:
 docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --source boe --enqueue

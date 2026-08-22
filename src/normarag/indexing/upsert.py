@@ -43,6 +43,7 @@ def build_payload(
     fecha_publicacion: str,
     url_oficial: str,
     doc_sha256: str = "",
+    fecha_consolidacion: str = "",
 ) -> dict[str, object]:
     """Payload del punto: lo mínimo para filtrar, citar y mostrar.
 
@@ -74,6 +75,10 @@ def build_payload(
         "texto": chunk.text,
         "sha256": content_hash(chunk.text),
         "doc_sha256": doc_sha256,
+        # Vacía si el texto procede del diario tal cual; con fecha si viene de
+        # la API de legislación consolidada (texto vigente con reformas).
+        "consolidado": bool(fecha_consolidacion),
+        "fecha_consolidacion": fecha_consolidacion,
     }
 
 
@@ -102,6 +107,7 @@ class QdrantIndexer:
         fecha_publicacion: str,
         url_oficial: str,
         doc_sha256: str = "",
+        fecha_consolidacion: str = "",
     ) -> int:
         """Indexa los chunks en lotes de ``embed_batch_size``. Devuelve el total.
 
@@ -134,6 +140,7 @@ class QdrantIndexer:
                         fecha_publicacion=fecha_publicacion,
                         url_oficial=url_oficial,
                         doc_sha256=doc_sha256,
+                        fecha_consolidacion=fecha_consolidacion,
                     ),
                 )
                 for i, chunk in enumerate(batch)

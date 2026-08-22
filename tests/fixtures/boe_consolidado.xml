@@ -1,0 +1,149 @@
+<?xml version='1.0' encoding='utf-8'?>
+<response>
+  <status>
+    <code>200</code>
+    <text>ok</text>
+  </status>
+  <data>
+    <metadatos>
+      <fecha_actualizacion>20260715T081107Z</fecha_actualizacion>
+      <identificador>BOE-A-2015-10565</identificador>
+      <ambito codigo="1">Estatal</ambito>
+      <departamento codigo="7723">Jefatura del Estado</departamento>
+      <rango codigo="1300">Ley</rango>
+      <fecha_disposicion>20151001</fecha_disposicion>
+      <numero_oficial>39/2015</numero_oficial>
+      <titulo>Ley 39/2015, de 1 de octubre, del Procedimiento Administrativo Común de las Administraciones Públicas.</titulo>
+      <diario>Boletín Oficial del Estado</diario>
+      <fecha_publicacion>20151002</fecha_publicacion>
+      <diario_numero>236</diario_numero>
+      <fecha_vigencia>20161002</fecha_vigencia>
+      <estatus_derogacion>N</estatus_derogacion>
+      <estatus_anulacion>N</estatus_anulacion>
+      <vigencia_agotada>N</vigencia_agotada>
+      <estado_consolidacion codigo="3">Finalizado</estado_consolidacion>
+      <url_eli>https://www.boe.es/eli/es/l/2015/10/01/39</url_eli>
+      <url_html_consolidada>https://www.boe.es/buscar/act.php?id=BOE-A-2015-10565</url_html_consolidada>
+    </metadatos>
+    <texto>
+      <bloque id="preambulo" tipo="preambulo">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="centro_redonda">FELIPE VI</p>
+          <p class="centro_redonda">REY DE ESPAÑA</p>
+          <p class="parrafo_2">A todos los que la presente vieren y entendieren.</p>
+          </version>
+      </bloque>
+      <bloque id="tpreliminar" tipo="encabezado" titulo="TÍTULO PRELIMINAR">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="titulo_num">TÍTULO PRELIMINAR</p>
+          <p class="titulo_tit">Disposiciones generales</p>
+        </version>
+      </bloque>
+      <bloque id="a1" tipo="precepto" titulo="Artículo 1">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="articulo">Artículo 1. Objeto de la Ley.</p>
+          <p class="parrafo">1. La presente Ley tiene por objeto regular los requisitos de validez y eficacia de los actos administrativos, el procedimiento administrativo común a todas las Administraciones Públicas, incluyendo el sancionador y el de reclamación de responsabilidad de las Administraciones Públicas, así como los principios a los que se ha de ajustar el ejercicio de la iniciativa legislativa y la potestad reglamentaria.</p>
+          <p class="parrafo">2. Solo mediante ley, cuando resulte eficaz, proporcionado y necesario para la consecución de los fines propios del procedimiento, y de manera motivada, podrán incluirse trámites adicionales o distintos a los contemplados en esta Ley. Reglamentariamente podrán establecerse especialidades del procedimiento referidas a los órganos competentes, plazos propios del concreto procedimiento por razón de la materia, formas de iniciación y terminación, publicación e informes a recabar.</p>
+        </version>
+      </bloque>
+      <bloque id="ti" tipo="encabezado" titulo="TÍTULO I">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="titulo_num">TÍTULO I</p>
+          <p class="titulo_tit">De los interesados en el procedimiento</p>
+        </version>
+      </bloque>
+      <bloque id="ci" tipo="encabezado" titulo="CAPÍTULO I">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="capitulo_num">CAPÍTULO I</p>
+          <p class="capitulo_tit">La capacidad de obrar y el concepto de interesado</p>
+        </version>
+      </bloque>
+      <bloque id="a6" tipo="precepto" titulo="Artículo 6">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="articulo">Artículo 6. Registros electrónicos de apoderamientos.</p>
+          <p class="parrafo">1. La Administración General del Estado, las Comunidades Autónomas y las Entidades Locales dispondrán de un registro electrónico general de apoderamientos, en el que deberán inscribirse, al menos, los de carácter general otorgados apud acta, presencial o electrónicamente, por quien ostente la condición de interesado en un procedimiento administrativo a favor de representante, para actuar en su nombre ante las Administraciones Públicas. También deberá constar el bastanteo realizado del poder.</p>
+          <p class="parrafo">En el ámbito estatal, este registro será el Registro Electrónico de Apoderamientos de la Administración General del Estado.</p>
+          </version>
+        <version id_norma="BOE-A-2018-8574" fecha_publicacion="20180622" fecha_vigencia="20180622">
+          <p class="articulo">Artículo 6. Registros electrónicos de apoderamientos.</p>
+          <p class="parrafo">1. La Administración General del Estado, las Comunidades Autónomas y las Entidades Locales dispondrán de un registro electrónico general de apoderamientos, en el que deberán inscribirse, al menos, los de carácter general otorgados apud acta, presencial o electrónicamente, por quien ostente la condición de interesado en un procedimiento administrativo a favor de representante, para actuar en su nombre ante las Administraciones Públicas. También deberá constar el bastanteo realizado del poder.</p>
+          <p class="parrafo">En el ámbito estatal, este registro será el Registro Electrónico de Apoderamientos de la Administración General del Estado.</p>
+          <blockquote>
+            <p class="nota_pie">Se declara inconstitucional y nulo el segundo párrafo del apartado 4 por Sentencia del TC 55/2018, de 24 de mayo. <a class="refPost">Ref. BOE-A-2018-8574</a></p>
+          </blockquote>
+        </version>
+      </bloque>
+      <bloque id="a13" tipo="precepto" titulo="Artículo 13">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="articulo">Artículo 13. Derechos de las personas en sus relaciones con las Administraciones Públicas.</p>
+          <p class="parrafo">Quienes de conformidad con el artículo 3, tienen capacidad de obrar ante las Administraciones Públicas, son titulares, en sus relaciones con ellas, de los siguientes derechos:</p>
+          <p class="parrafo_2">a) A comunicarse con las Administraciones Públicas a través de un Punto de Acceso General electrónico de la Administración.</p>
+          </version>
+      </bloque>
+      <bloque id="dfseptima" tipo="precepto" titulo="Disposición final séptima">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="articulo">Disposición final séptima. Entrada en vigor.</p>
+          <p class="parrafo">La presente Ley entrará en vigor al año de su publicación en el «Boletín Oficial del Estado».</p>
+          <p class="parrafo">No obstante, las previsiones relativas al registro electrónico de apoderamientos, registro electrónico, registro de empleados públicos habilitados, punto de acceso general electrónico de la Administración y archivo único electrónico producirán efectos a los dos años de la entrada en vigor de la Ley.</p>
+        </version>
+        <version id_norma="BOE-A-2018-12131" fecha_publicacion="20180904" fecha_vigencia="20180904">
+          <p class="articulo">Disposición final séptima. Entrada en vigor.</p>
+          <p class="parrafo">La presente Ley entrará en vigor al año de su publicación en el “Boletín Oficial del Estado”.</p>
+          <p class="parrafo">No obstante, las previsiones relativas al registro electrónico de apoderamientos, registro electrónico, registro de empleados públicos habilitados, punto de acceso general electrónico de la Administración y archivo único electrónico producirán efectos a partir del día 2 de octubre de 2020.</p>
+          <blockquote>
+            <p class="nota_pie">Se modifica por el art. 6 del Real Decreto-ley 11/2018, de 31 de agosto. <a class="refPost">Ref. BOE-A-2018-12131#as-2</a></p>
+          </blockquote>
+          </version>
+        <version id_norma="BOE-A-2020-9131" fecha_publicacion="20200805" fecha_vigencia="20200805">
+          <p class="articulo">Disposición final séptima. Entrada en vigor.</p>
+          <p class="parrafo">La presente Ley entrará en vigor al año de su publicación en el "Boletín Oficial del Estado".</p>
+          <p class="parrafo">No obstante, las previsiones relativas al registro electrónico de apoderamientos, registro electrónico, registro de empleados públicos habilitados, punto de acceso general electrónico de la Administración y archivo único electrónico producirán efectos a partir del día 2 de abril de 2021.</p>
+          <blockquote>
+            <p class="nota_pie">Se modifica por la disposición final 6 del Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-9131#df-6</a></p>
+            <p class="nota_pie">Se modifica por el art. 6 del Real Decreto-ley 11/2018, de 31 de agosto. <a class="refPost">Ref. BOE-A-2018-12131#as-2</a></p>
+          </blockquote>
+        </version>
+        <version id_norma="BOE-A-2020-10491" fecha_publicacion="20200911" fecha_vigencia="20200911">
+          <p class="articulo">Disposición final séptima. Entrada en vigor.</p>
+          <p class="parrafo">La presente Ley entrará en vigor al año de su publicación en el “Boletín Oficial del Estado”.</p>
+          <p class="parrafo">No obstante, las previsiones relativas al registro electrónico de apoderamientos, registro electrónico, registro de empleados públicos habilitados, punto de acceso general electrónico de la Administración y archivo único electrónico producirán efectos a partir del día 2 de octubre de 2020.</p>
+          <blockquote>
+            <p class="nota_pie">Se deja sin efecto la modificación por Resolución de 10 de septiembre de 2020, que publica el Acuerdo del Congreso de los Diputados por el que se deroga el Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-10491</a></p>
+            <p class="nota_pie">Se modifica por la disposición final 6 del Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-9131#df-6</a></p>
+            <p class="nota_pie">Se modifica por el art. 6 del Real Decreto-ley 11/2018, de 31 de agosto. <a class="refPost">Ref. BOE-A-2018-12131#as-2</a></p>
+          </blockquote>
+        </version>
+        <version id_norma="BOE-A-2020-11043" fecha_publicacion="20200923" fecha_vigencia="20200923">
+          <p class="articulo">Disposición final séptima. Entrada en vigor.</p>
+          <p class="parrafo">La presente Ley entrará en vigor al año de su publicación en el “Boletín Oficial del Estado”.</p>
+          <p class="parrafo">No obstante, las previsiones relativas al registro electrónico de apoderamientos, registro electrónico, registro de empleados públicos habilitados, punto de acceso general electrónico de la Administración y archivo único electrónico producirán efectos a partir del día 2 de abril de 2021.</p>
+          <blockquote>
+            <p class="nota_pie">Se modifica por la disposición final 9 del Real Decreto-ley 28/2020, de 22 de septiembre. <a class="refPost">Ref. BOE-A-2020-11043#df-9</a></p>
+            <p class="nota_pie">Se deja sin efecto la modificación por Resolución de 10 de septiembre de 2020, que publica el Acuerdo del Congreso de los Diputados por el que se deroga el Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-10491</a></p>
+            <p class="nota_pie">Se modifica por la disposición final 6 del Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-9131#df-6</a></p>
+            <p class="nota_pie">Se modifica por el art. 6 del Real Decreto-ley 11/2018, de 31 de agosto. <a class="refPost">Ref. BOE-A-2018-12131#as-2</a></p>
+          </blockquote>
+        </version>
+        <version id_norma="BOE-A-2021-11472" fecha_publicacion="20210710" fecha_vigencia="20210711">
+          <p class="articulo">Disposición final séptima. Entrada en vigor.</p>
+          <p class="parrafo">La presente Ley entrará en vigor al año de su publicación en el “Boletín Oficial del Estado”.</p>
+          <p class="parrafo">No obstante, las previsiones relativas al registro electrónico de apoderamientos, registro electrónico, registro de empleados públicos habilitados, punto de acceso general electrónico de la Administración y archivo único electrónico producirán efectos a partir del día 2 de abril de 2021.</p>
+          <blockquote>
+            <p class="nota_pie">Se modifica por la disposición final 9 de la Ley 10/2021, de 9 de julio. <a class="refPost">Ref. BOE-A-2021-11472#df-9</a></p>
+            <p class="nota_pie">Se modifica por la disposición final 9 del Real Decreto-ley 28/2020, de 22 de septiembre. <a class="refPost">Ref. BOE-A-2020-11043#df-9</a></p>
+            <p class="nota_pie">Se deja sin efecto la modificación por Resolución de 10 de septiembre de 2020, que publica el Acuerdo del Congreso de los Diputados por el que se deroga el Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-10491</a></p>
+            <p class="nota_pie">Se modifica por la disposición final 6 del Real Decreto-ley 27/2020, de 4 de agosto. <a class="refPost">Ref. BOE-A-2020-9131#df-6</a></p>
+            <p class="nota_pie">Se modifica por el art. 6 del Real Decreto-ley 11/2018, de 31 de agosto. <a class="refPost">Ref. BOE-A-2018-12131#as-2</a></p>
+          </blockquote>
+        </version>
+      </bloque>
+      <bloque id="firma" tipo="firma">
+        <version id_norma="BOE-A-2015-10565" fecha_publicacion="20151002" fecha_vigencia="20161002">
+          <p class="parrafo_2">Por tanto,</p>
+          <p class="parrafo">Mando a todos los españoles, particulares y autoridades, que guarden y hagan guardar esta ley.</p>
+          <p class="parrafo_2">Madrid, 1 de octubre de 2015.</p>
+          </version>
+      </bloque>
+    </texto>
+  </data>
+</response>

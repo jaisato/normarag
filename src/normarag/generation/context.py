@@ -48,6 +48,11 @@ def format_chunk_block(chunk: RetrievedChunk) -> str:
     titulo = payload.get("titulo_norma", "")
     url = payload.get("url_oficial", "")
     header = f"[{doc_id}{', ' + articulo if articulo else ''}] {titulo}".strip()
+    consolidacion = payload.get("fecha_consolidacion", "")
+    if consolidacion:
+        # El modelo puede así afirmar vigencia con fecha, en vez de tener
+        # prohibido hablar de ella (regla 7 del prompt).
+        header = f"{header} (texto consolidado a {consolidacion})"
     if url:
         header = f"{header}\n{url}"
     return f"<fragmento>\n{header}\n{payload.get('texto', '')}\n</fragmento>"

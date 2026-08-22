@@ -56,6 +56,9 @@ class ParsedDocument:
     materias: tuple[str, ...] = ()
     preamble: str = ""
     articles: list[ParsedArticle] = field(default_factory=list)
+    #: Fecha de la consolidación (ISO) cuando el documento procede de la API de
+    #: legislación consolidada; vacía si es el texto del diario tal cual.
+    fecha_consolidacion: str = ""
 
 
 def _iso_date(raw: str | None) -> str:

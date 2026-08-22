@@ -29,6 +29,7 @@ from normarag.config import Settings
 logger = logging.getLogger("normarag.ingestion.boe")
 
 SUMMARY_PATH = "/datosabiertos/api/boe/sumario/{date}"
+CONSOLIDATED_PATH = "/datosabiertos/api/legislacion-consolidada/id/{doc_id}"
 DOCUMENT_XML_PATH = "/diario_boe/xml.php"
 USER_AGENT = "NormaRAG/0.1 (+https://github.com/jairosarabia/normarag)"
 #: Tope de tamaño por documento. El BOE más extenso ronda unos pocos MB; 32 MB
@@ -114,6 +115,23 @@ class BoeClient:
             return None
         response.raise_for_status()
         return response.json()
+
+    async def fetch_consolidated_xml(self, doc_id: str) -> bytes:
+        """Descarga el XML de legislación consolidada (metadatos + texto vigente).
+
+        Una sola petición trae los metadatos y todos los bloques con su
+        historial de versiones. Solo sirve XML: pedir JSON devuelve 400.
+        """
+        url = self._base + CONSOLIDATED_PATH.format(doc_id=doc_id)
+        response = await self._get(url, headers={"Accept": "application/xml"})
+        response.raise_for_status()
+        content = response.content
+        if len(content) > MAX_DOCUMENT_BYTES:
+            raise ValueError(
+                f"Consolidado {doc_id} de {len(content)} bytes: supera el límite de "
+                f"{MAX_DOCUMENT_BYTES}"
+            )
+        return content
 
     async def fetch_document_xml(self, doc_id: str) -> bytes:
         """Descarga el XML completo de un documento por su identificador BOE.

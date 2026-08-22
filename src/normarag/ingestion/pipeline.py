@@ -217,6 +217,7 @@ async def ingest_boe_documents(
     *,
     skip_index: bool = False,
     force: bool = False,
+    consolidated: bool = False,
 ) -> IngestReport:
     """Ingesta documentos del BOE por su identificador, sin pasar por el sumario.
 
@@ -225,6 +226,12 @@ async def ingest_boe_documents(
     Ley 39/2015... que son justo las que un corpus jurídico necesita y las que
     aparecen en el golden set. El endpoint de XML funciona por identificador, sin
     depender de la fecha.
+
+    Con ``consolidated=True`` se usa la API de **legislación consolidada**: el
+    texto vigente con las reformas incorporadas, que es la fuente correcta para
+    responder Derecho actual. El diario contiene la norma tal como se publicó, y
+    la Ley 39/2015, por ejemplo, tiene 13 artículos cuya versión vigente no es
+    la de 2015.
 
     Reutiliza el mismo camino que la ingesta diaria (registro, crudos, parseo,
     chunking, sellado y barrido de huérfanos) para que un documento traído así
@@ -242,12 +249,20 @@ async def ingest_boe_documents(
     try:
         for doc_id in identificadores:
             try:
-                xml_bytes = await client.fetch_document_xml(doc_id)
+                if consolidated:
+                    xml_bytes = await client.fetch_consolidated_xml(doc_id)
+                else:
+                    xml_bytes = await client.fetch_document_xml(doc_id)
                 sha = content_hash(xml_bytes.decode("utf-8", errors="replace"))
                 if not force and not registry.should_process(doc_id, sha):
                     report.skipped += 1
                     continue
-                doc = parse_boe_document(xml_bytes)
+                if consolidated:
+                    from normarag.processing.consolidated import parse_consolidated_document
+
+                    doc = parse_consolidated_document(xml_bytes)
+                else:
+                    doc = parse_boe_document(xml_bytes)
                 registry.register_pending(
                     doc_id,
                     source="boe",
@@ -255,7 +270,10 @@ async def ingest_boe_documents(
                     title=doc.titulo,
                     published_at=doc.fecha_publicacion,
                 )
-                raw_store.save("boe", doc_id, xml_bytes)
+                raw_store.save(
+                    "boe", doc_id, xml_bytes,
+                    suffix=".consolidado.xml" if consolidated else ".xml",
+                )
 
                 chunks = chunk_document(
                     doc,
@@ -283,6 +301,7 @@ async def ingest_boe_documents(
                         fecha_publicacion=doc.fecha_publicacion,
                         url_oficial=doc.url_oficial,
                         doc_sha256=sha,
+                        fecha_consolidacion=doc.fecha_consolidacion,
                     )
                     indexer.purge_stale_points(doc.doc_id, sha)
                     registry.mark_processed(doc_id)
@@ -411,6 +430,7 @@ def run_ingest_sync(
     skip_index: bool = False,
     doc_ids: Iterable[str] | None = None,
     force: bool = False,
+    consolidated: bool = False,
     settings: Settings | None = None,
 ) -> dict[str, object]:
     """Punto de entrada síncrono (CLI, jobs RQ y BackgroundTasks de FastAPI).
@@ -424,7 +444,11 @@ def run_ingest_sync(
         if doc_ids:
             report = asyncio.run(
                 ingest_boe_documents(
-                    doc_ids, settings, skip_index=skip_index, force=force
+                    doc_ids,
+                    settings,
+                    skip_index=skip_index,
+                    force=force,
+                    consolidated=consolidated,
                 )
             )
         else:

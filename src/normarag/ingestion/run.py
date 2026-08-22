@@ -42,6 +42,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--consolidated",
+        action="store_true",
+        help=(
+            "Con --doc-id: usa la API de legislacion consolidada (texto vigente "
+            "con las reformas incorporadas) en vez del diario original"
+        ),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help=(
@@ -97,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_index=args.skip_index,
         doc_ids=args.doc_ids,
         force=args.force,
+        consolidated=args.consolidated,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if not report.get("errors") else 1
