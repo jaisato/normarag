@@ -89,6 +89,18 @@ class Settings(BaseSettings):
     fusion_limit: int = 50
     #: Resultados finales (tras reranking) entregados al generador.
     top_k: int = 8
+    #: Tope de fragmentos por artículo en la selección final (0 = sin tope).
+    #: Ataca el punto débil medido en las preguntas multi-artículo: el reranker
+    #: ordena por relevancia individual y cinco fragmentos del mismo artículo
+    #: pueden monopolizar el top-k mientras el segundo artículo de la respuesta
+    #: queda fuera. El tope se aplica sobre el ranking del reranker y rellena
+    #: con los saltados si no se llena el top-k (nunca entrega menos evidencia).
+    max_fragments_per_parent: int = 0
+    #: Descompone consultas compuestas ("¿qué plazo hay y qué pasa si no
+    #: resuelven?") en sub-cuestiones con el LLM y fusiona los rankings por RRF.
+    #: Cuesta una llamada al LLM por consulta. Si está activa junto a
+    #: multi_query, manda la descomposición.
+    query_decomposition_enabled: bool = False
 
     # --- Multi-query expansion -----------------------------------------------
     #: Reformula la consulta con el LLM y fusiona los rankings por RRF. Ataca el

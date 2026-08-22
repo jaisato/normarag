@@ -89,6 +89,22 @@ def test_fusion_premia_lo_que_aparece_en_varias_formulaciones() -> None:
     assert fusionado[0] == "b"
 
 
+def test_modo_descomposicion_usa_su_prompt() -> None:
+    """Reformular y descomponer comparten fontanería; solo cambia el prompt."""
+    capturados: list[list[dict[str, str]]] = []
+
+    def _spy(messages):
+        capturados.append(messages)
+        return "¿Qué plazo hay para resolver?\n¿Qué efectos tiene el silencio?"
+
+    variantes = generate_variants(
+        "¿Qué plazo hay y qué pasa si no resuelven?", _settings(), complete=_spy,
+        mode="decompose",
+    )
+    assert "descompone" in capturados[0][0]["content"]
+    assert len(variantes) == 3  # original + 2 sub-cuestiones
+
+
 def test_prompt_prohibe_inventar_articulos() -> None:
     """Un artículo inventado en la reformulación lo persigue la rama léxica."""
     mensajes = build_expansion_messages("¿plazo?", 3)

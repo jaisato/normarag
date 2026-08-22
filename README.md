@@ -110,6 +110,15 @@ Otras decisiones de diseño relevantes:
   (+0,009 MRR); sin él, empeora los resultados, porque ensancha el conjunto de
   candidatos a costa de ruido que nadie filtra. Apagado por defecto: cuesta una
   llamada extra al LLM por consulta (ver la tabla de ablations).
+- **Diversidad y descomposición** (fase E, medidas sobre el corpus
+  consolidado): el tope de fragmentos por artículo
+  (`NORMARAG_MAX_FRAGMENTS_PER_PARENT`) es un no-op para las métricas de
+  recuperación *por construcción* — ya deduplican por artículo — y su valor vive
+  en la composición del contexto de `/ask`, medible solo en el gate de
+  generación; apagado por defecto. La **descomposición de consultas compuestas**
+  (`NORMARAG_QUERY_DECOMPOSITION_ENABLED`) sí mueve la métrica: multi nDCG@10
+  0,578 → 0,604 y factual MRR 0,892 → 0,901, sin dañar nada — pero cuesta una
+  llamada al LLM por consulta, así que queda tras flag, como multi-query.
 - **Driver Postgres fuera de las deps core**: la lista mínima no incluye
   `psycopg`; la imagen Docker lo instala aparte y en local se usa SQLite por
   defecto (`pip install "psycopg[binary]"` si quieres Postgres sin Docker).

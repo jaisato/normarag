@@ -48,6 +48,37 @@ Reglas:
 """
 
 
+DECOMPOSITION_SYSTEM_PROMPT = """\
+Eres un experto en normativa española que descompone consultas para un buscador
+jurídico. Si la pregunta contiene VARIAS cuestiones independientes, sepáralas.
+
+Reglas:
+1. Devuelve una cuestión por línea, sin numerar ni añadir comentarios.
+2. Cada cuestión debe poder responderse con un único artículo o precepto.
+3. Si la pregunta ya es una única cuestión, devuélvela tal cual, sola.
+4. NO inventes números de artículo ni identificadores de norma.
+5. Conserva la terminología jurídica de la pregunta original.
+"""
+
+
+def build_decomposition_messages(query: str, n: int) -> list[dict[str, str]]:
+    """Mensajes para descomponer una consulta compuesta en sub-cuestiones.
+
+    Ataca el punto débil medido en las preguntas multi-artículo (nDCG@10 0,63
+    frente a 0,91 en factuales): "¿qué plazo hay y qué pasa si no resuelven?"
+    necesita el artículo 21 Y el 24, pero como consulta única el ranking favorece
+    fragmentos que hablan de ambas cosas a medias. Buscar cada sub-cuestión por
+    separado y fusionar por RRF trae los mejores fragmentos de CADA una.
+    """
+    return [
+        {"role": "system", "content": DECOMPOSITION_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": f"Descompón esta consulta (máximo {n} cuestiones):\n{query}",
+        },
+    ]
+
+
 def build_expansion_messages(query: str, n: int) -> list[dict[str, str]]:
     """Mensajes para pedir al LLM ``n`` reformulaciones de la consulta."""
     return [
@@ -83,13 +114,21 @@ def parse_variants(raw: str, original: str, max_variants: int) -> list[str]:
 
 
 def generate_variants(
-    query: str, settings: Settings, complete: Callable[[list[dict[str, str]]], str] | None = None
+    query: str,
+    settings: Settings,
+    complete: Callable[[list[dict[str, str]]], str] | None = None,
+    *,
+    mode: str = "reformulate",
 ) -> list[str]:
-    """Genera reformulaciones de la consulta. Devuelve al menos la original.
+    """Genera variantes de la consulta. Devuelve al menos la original.
 
     Args:
         complete: función de completado (inyectable en tests). Por defecto usa
             :class:`~normarag.generation.llm.LLMClient`.
+        mode: ``reformulate`` (mismo sentido, otro vocabulario) o ``decompose``
+            (separar una consulta compuesta en sub-cuestiones). Comparten toda
+            la fontanería — generación, parseo tolerante, degradación — porque
+            solo difieren en el prompt.
     """
     n = settings.multi_query_variants
     if n <= 0:
@@ -101,8 +140,11 @@ def generate_variants(
         cliente = LLMClient(settings)
         complete = cliente.complete
 
+    builder = (
+        build_decomposition_messages if mode == "decompose" else build_expansion_messages
+    )
     try:
-        raw = complete(build_expansion_messages(query, n))
+        raw = complete(builder(query, n))
     except Exception:
         # El LLM puede estar caído o lento: buscar con la consulta original es
         # peor recuperación, pero sigue siendo una respuesta.

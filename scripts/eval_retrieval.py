@@ -159,6 +159,14 @@ ABLATIONS = [
     ("Híbrido (RRF)", {"rerank_enabled": False}),
     ("Híbrido + reranker", {"rerank_enabled": True}),
     ("Híbrido + reranker + multi-query", {"rerank_enabled": True, "multi_query_enabled": True}),
+    (
+        "Híbrido + reranker + diversidad",
+        {"rerank_enabled": True, "max_fragments_per_parent": 2},
+    ),
+    (
+        "Híbrido + reranker + descomposición",
+        {"rerank_enabled": True, "query_decomposition_enabled": True},
+    ),
 ]
 
 

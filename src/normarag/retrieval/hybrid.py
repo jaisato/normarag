@@ -84,13 +84,29 @@ class HybridRetriever:
         top_k = top_k or self._settings.top_k
         qdrant_filter = build_qdrant_filter(filters)
 
-        if self._settings.multi_query_enabled and self._settings.multi_query_variants > 0:
+        variantes_activas = self._settings.multi_query_variants > 0
+        if self._settings.query_decomposition_enabled and variantes_activas:
+            candidates = self._search_multi_query(
+                query, qdrant_filter, top_k, mode="decompose"
+            )
+        elif self._settings.multi_query_enabled and variantes_activas:
             candidates = self._search_multi_query(query, qdrant_filter, top_k)
         else:
             candidates = self._search_single(query, qdrant_filter, top_k)
 
         logger.debug("%d candidatos tras la fusión RRF", len(candidates))
-        chunks, reranked = self._reranker.rerank(query, candidates, top_k)
+
+        # Con el tope de diversidad, el reranker devuelve un pool mayor para que
+        # la selección final tenga de dónde elegir artículos distintos.
+        max_per_parent = self._settings.max_fragments_per_parent
+        pool = top_k if max_per_parent <= 0 else min(len(candidates), top_k * 4)
+        chunks, reranked = self._reranker.rerank(query, candidates, max(top_k, pool))
+        if max_per_parent > 0:
+            from normarag.retrieval.diversity import diversify_by_parent
+
+            chunks = diversify_by_parent(chunks, top_k, max_per_parent)
+        else:
+            chunks = chunks[:top_k]
 
         if expand_parents and self._settings.parent_expansion_enabled:
             from normarag.retrieval.expansion import expand_to_parents
@@ -150,7 +166,7 @@ class HybridRetriever:
         ]
 
     def _search_multi_query(
-        self, query: str, qdrant_filter: Any, top_k: int
+        self, query: str, qdrant_filter: Any, top_k: int, *, mode: str = "reformulate"
     ) -> list[RetrievedChunk]:
         """Busca con varias formulaciones y fusiona los rankings por RRF.
 
@@ -160,7 +176,7 @@ class HybridRetriever:
         """
         from normarag.retrieval.expansion_query import fuse_variant_rankings, generate_variants
 
-        variantes = generate_variants(query, self._settings)
+        variantes = generate_variants(query, self._settings, mode=mode)
         if len(variantes) <= 1:
             return self._search_single(query, qdrant_filter, top_k)
 
