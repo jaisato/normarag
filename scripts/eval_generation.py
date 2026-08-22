@@ -103,6 +103,14 @@ def _responder(golden: list[GoldenExample], top_k: int) -> list[dict[str, object
                 "se_abstiene": answer_is_abstention(respuesta),
                 "n_citas": len(citas),
                 "n_citas_verificadas": sum(1 for c in citas if c.verificada),
+                # Evidencia recuperada (doc, artículo): permite re-verificar las
+                # mismas respuestas offline si cambia el verificador, sin pagar
+                # otra vez la recuperación. Exactamente lo que hizo falta cuando
+                # el gate destapó el caso de los subapartados.
+                "evidencia": [
+                    [str(c.payload.get("doc_id", "")), str(c.payload.get("articulo", ""))]
+                    for c in chunks
+                ],
             }
         )
     return muestras

@@ -130,9 +130,12 @@ class Settings(BaseSettings):
     #: resume el acuerdo entre la rama densa y la léxica.
     rerank_rrf_blend: float = 0.0
     #: Umbral del mejor score para considerar la respuesta fundamentada, cuando
-    #: el reranker ha actuado (scores del cross-encoder, ~[0, 1]). 0.0 lo
-    #: deshabilita; ~0.25 es razonable.
-    min_score_threshold: float = 0.0
+    #: el reranker ha actuado (scores del cross-encoder, normalizados a [0, 1]).
+    #: Calibrado sobre el golden set: las negativas puntúan 0,003-0,157 (más una
+    #: adversarial en 0,56 que debe atrapar el modelo) y las positivas 0,35-1,0.
+    #: Con 0,25, cuatro de cinco negativas se filtran sin llamar al LLM y ninguna
+    #: positiva se pierde. 0.0 lo deshabilita.
+    min_score_threshold: float = 0.25
     #: Umbral equivalente para la rama de fallback, donde el score es de la
     #: fusión RRF y vive en otra escala (~1/(60+rango) => 0.016-0.033). Usar
     #: aquí el valor pensado para el reranker haría que toda consulta

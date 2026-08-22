@@ -63,6 +63,33 @@ class Citation:
         return f"https://www.boe.es/diario_boe/txt.php?id={self.doc_id}"
 
 
+#: Ordinales latinos de artículos duplicados: "14 bis" es un artículo DISTINTO
+#: de "14" y no puede colapsar a su base.
+_LATIN_ORDINALS = frozenset(
+    {"bis", "ter", "quater", "quinquies", "sexies", "septies", "octies", "nonies"}
+)
+
+
+def article_base(normalized: str) -> str:
+    """Número de artículo base de una referencia normalizada.
+
+    Los modelos citan con subapartado — ``"21.3"``, ``"47.1.a"``, ``"34, 1.a)"`` —
+    que es práctica jurídica correcta (más precisa, no menos). El payload guarda
+    el artículo entero ("Artículo 21"), así que la verificación compara **bases**:
+    el subapartado vive dentro del artículo recuperado.
+
+    ``"21 3"`` -> ``"21"``; ``"47 1 a"`` -> ``"47"``; ``"14 bis"`` -> ``"14 bis"``
+    (bis/ter... son artículos distintos y se conservan).
+    """
+    tokens = normalized.split()
+    if not tokens:
+        return ""
+    base = [tokens[0]]
+    if len(tokens) > 1 and tokens[1] in _LATIN_ORDINALS:
+        base.append(tokens[1])
+    return " ".join(base)
+
+
 def normalize_article(label: str | None) -> str:
     """Normaliza una referencia a artículo para poder comparar dos formatos.
 
@@ -98,14 +125,16 @@ def extract_citations(text: str) -> list[Citation]:
 
 
 def _evidence_index(chunks: Iterable[_ChunkLike]) -> dict[str, set[str]]:
-    """Índice {doc_id -> artículos normalizados} de lo realmente recuperado."""
+    """Índice {doc_id -> artículos base normalizados} de lo realmente recuperado."""
     index: dict[str, set[str]] = {}
     for chunk in chunks:
         payload = chunk.payload or {}
         doc_id = str(payload.get("doc_id", "")).upper()
         if not doc_id:
             continue
-        index.setdefault(doc_id, set()).add(normalize_article(str(payload.get("articulo", ""))))
+        index.setdefault(doc_id, set()).add(
+            article_base(normalize_article(str(payload.get("articulo", ""))))
+        )
     return index
 
 
@@ -128,7 +157,11 @@ def verify_citations(
         elif citation.articulo is None:
             ok = True
         else:
-            ok = normalize_article(citation.articulo) in articles
+            # Se compara el artículo BASE: una cita "21.3" verifica contra el
+            # "Artículo 21" recuperado (el subapartado vive dentro del artículo).
+            # Medido en el gate: 12 de las 19 respuestas "sin cita verificada"
+            # de la primera ejecución citaban con subapartado correcto.
+            ok = article_base(normalize_article(citation.articulo)) in articles
         verified.append(replace(citation, verificada=ok))
     return verified
 

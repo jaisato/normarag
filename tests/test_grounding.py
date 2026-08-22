@@ -20,9 +20,27 @@ def test_sin_chunks_no_hay_evidencia() -> None:
     assert is_grounded([], _settings(), reranked=True) is False
 
 
-def test_sin_umbral_basta_con_tener_chunks() -> None:
-    assert is_grounded([_chunk(0.01)], _settings(), reranked=True) is True
-    assert is_grounded([_chunk(0.01)], _settings(), reranked=False) is True
+def test_umbral_deshabilitado_basta_con_tener_chunks() -> None:
+    settings = _settings(min_score_threshold=0.0, min_score_threshold_rrf=0.0)
+    assert is_grounded([_chunk(0.01)], settings, reranked=True) is True
+    assert is_grounded([_chunk(0.01)], settings, reranked=False) is True
+
+
+def test_el_umbral_calibrado_es_el_valor_por_defecto() -> None:
+    """Fija la calibración de la fase A sobre el golden set.
+
+    Negativas: 0,003-0,157 (más una adversarial en 0,56 que atrapa el modelo).
+    Positivas: 0,35-1,0. Con 0,25, cuatro de cinco negativas se filtran sin
+    llamar al LLM y ninguna positiva se pierde (banda segura: 0,20-0,30).
+    """
+    settings = _settings()
+    assert settings.min_score_threshold == 0.25
+    # Un score típico de negativa se filtra; uno típico de positiva pasa.
+    assert is_grounded([_chunk(0.157)], settings, reranked=True) is False
+    assert is_grounded([_chunk(0.35)], settings, reranked=True) is True
+    # La rama RRF conserva su propio umbral (otra escala): sigue en 0.
+    assert settings.min_score_threshold_rrf == 0.0
+    assert is_grounded([_chunk(0.02)], settings, reranked=False) is True
 
 
 def test_el_umbral_aplicado_depende_de_si_hubo_reranker() -> None:

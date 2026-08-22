@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from normarag.generation.citations import (
+    article_base,
     extract_and_verify,
     extract_citations,
     normalize_article,
@@ -95,6 +96,41 @@ def test_no_verifica_documento_inventado() -> None:
     chunks = [_chunk("BOE-A-2015-10565", "Artículo 21")]
     citations = extract_and_verify("Un año [BOE-A-2015-99999, art. 300].", chunks)
     assert citations[0].verificada is False
+
+
+def test_cita_con_subapartado_verifica_contra_el_articulo_base() -> None:
+    """Regresión medida en el gate de generación.
+
+    El modelo cita con subapartado — "21.3", "47.1.a" — que es práctica jurídica
+    correcta. 12 de las 19 respuestas "sin cita verificada" de la primera
+    ejecución del gate tenían el documento y el artículo base correctos: el
+    fallo era del verificador, que exigía igualdad exacta.
+    """
+    chunks = [_chunk("BOE-A-2015-10565", "Artículo 21")]
+    for cita in ("21.3", "21.2 y 21.3", "21, párrafo 2.a"):
+        out = extract_and_verify(f"Dice [BOE-A-2015-10565, art. {cita}].", chunks)
+        assert out[0].verificada is True, cita
+
+
+def test_bis_no_colapsa_a_su_articulo_base() -> None:
+    """"14 bis" es un artículo DISTINTO de "14": citar uno no verifica el otro."""
+    solo_14 = [_chunk("BOE-A-2015-10565", "Artículo 14")]
+    out = extract_and_verify("Dice [BOE-A-2015-10565, art. 14 bis].", solo_14)
+    assert out[0].verificada is False
+    solo_bis = [_chunk("BOE-A-2015-10565", "Artículo 14 bis")]
+    out = extract_and_verify("Dice [BOE-A-2015-10565, art. 14 bis.2].", solo_bis)
+    assert out[0].verificada is True
+    out = extract_and_verify("Dice [BOE-A-2015-10565, art. 14].", solo_bis)
+    assert out[0].verificada is False
+
+
+@pytest.mark.parametrize(
+    ("entrada", "esperado"),
+    [("21 3", "21"), ("47 1 a", "47"), ("14 bis", "14 bis"), ("14 bis 2", "14 bis"),
+     ("68 parrafo 1 a", "68"), ("", "")],
+)
+def test_article_base(entrada: str, esperado: str) -> None:
+    assert article_base(entrada) == esperado
 
 
 def test_no_verifica_articulo_inventado_del_documento_correcto() -> None:
