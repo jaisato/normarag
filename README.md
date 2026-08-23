@@ -119,6 +119,12 @@ Otras decisiones de diseño relevantes:
   (`NORMARAG_QUERY_DECOMPOSITION_ENABLED`) sí mueve la métrica: multi nDCG@10
   0,578 → 0,604 y factual MRR 0,892 → 0,901, sin dañar nada — pero cuesta una
   llamada al LLM por consulta, así que queda tras flag, como multi-query.
+- **Caché exacta de respuestas** en Redis (fase G): la generación es la etapa
+  más cara y las preguntas se repiten. Coincidencia **exacta** por diseño — una
+  caché semántica puede servir la respuesta de una pregunta parecida pero
+  distinta ("recurso de alzada" vs "de reposición"), y ese fallo es
+  inaceptable aquí. TTL de 24 h porque el corpus cambia a diario. Sin Redis,
+  no-op.
 - **Driver Postgres fuera de las deps core**: la lista mínima no incluye
   `psycopg`; la imagen Docker lo instala aparte y en local se usa SQLite por
   defecto (`pip install "psycopg[binary]"` si quieres Postgres sin Docker).
@@ -337,10 +343,21 @@ fragmentos del mismo artículo comparten casi todo el texto y repartirlos entre
 particiones daría una métrica de validación falsamente optimista.
 
 ```bash
-# Preparar los pares sin GPU:
+# Exportar el corpus y preparar los pares sin GPU:
+python scripts/export_chunks.py --out data/chunks.jsonl --max-chunks 2500
 python training/train_reranker.py --chunks-file data/chunks.jsonl \
     --pairs-out data/rerank_pairs.jsonl --dry-run
 ```
+
+**Resultado del experimento** (1 época, 4.570 pares con hard negatives BM25,
+RTX 4070 8 GB): el modelo ajustado **no se adopta**. Global empeora (MRR 0,852 →
+0,823) y las léxicas se hunden (1,000 → 0,859): la firma del sobreajuste a las
+consultas sintéticas por plantilla del minado. El hallazgo que deja: en las
+preguntas **multi-artículo** el ajustado es lo mejor medido (MRR 0,610 → 0,703),
+así que existe un reranker especializado ahí — la dirección futura es minar
+consultas compuestas reales en lugar de plantillas. Un fine-tuning que no supera
+al base en la ablation no se despliega; el experimento documentado con su
+resultado negativo también es conocimiento.
 
 Tabla de ablations (a rellenar con el corpus real; el diseño del sistema deja
 cada variante a un flag de configuración):

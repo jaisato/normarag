@@ -51,6 +51,10 @@ rerank = [
 embed-gpu = [
     "sentence-transformers>=3.0",
     "FlagEmbedding>=1.2.10",
+    # El fit de CrossEncoder en sentence-transformers >= 4 exige ambos
+    # (su Trainer se apoya en datasets y accelerate).
+    "datasets>=2.19",
+    "accelerate>=1.1.0",
 ]
 # Limitación de tasa de /search y /ask. Opcional e importado de forma perezosa:
 # sin el grupo, la API arranca igual y solo avisa por log de que no hay cuota.
