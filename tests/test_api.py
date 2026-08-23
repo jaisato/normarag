@@ -350,6 +350,66 @@ def test_filtros_se_pasan_al_retriever(api) -> None:
     assert retriever.last_filters.fecha_desde == "2015-01-01"
 
 
+def test_generacion_vacia_es_502_y_no_se_cachea(settings: Settings) -> None:
+    """Regresión del smoke real: el modelo devolvió vacío y se cacheó 24 h.
+
+    Una generación vacía (presupuesto agotado en razonamiento interno, backend
+    degradado) es un fallo transitorio, no una respuesta. Servirla como 200 la
+    hacía indistinguible de una respuesta legítima, y cachearla convertía el
+    incidente en un día entero de respuestas vacías.
+    """
+
+    class GeneradorVacio:
+        def answer(self, question, chunks) -> str:
+            return "   "
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield ""
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: GeneradorVacio()
+    with TestClient(app) as client:
+        response = client.post("/ask", json={"question": "¿Plazo para resolver?"})
+    assert response.status_code == 502
+
+
+def test_solo_se_cachean_respuestas_fundamentadas(settings: Settings, monkeypatch) -> None:
+    """Una abstención del modelo puede ser transitoria: no se congela 24 h."""
+    guardadas: list[dict] = []
+
+    from normarag.generation.cache import AnswerCache
+
+    monkeypatch.setattr(AnswerCache, "get", lambda self, q, extras="": None)
+    monkeypatch.setattr(
+        AnswerCache, "set", lambda self, q, r, extras="": guardadas.append(r)
+    )
+
+    class SinCitas:
+        def answer(self, question, chunks) -> str:
+            return "Respuesta sin ninguna cita."
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield ""
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: SinCitas()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿Plazo?"}).json()
+    assert body["grounded"] is False
+    assert guardadas == [], "una respuesta no fundamentada no debe cachearse"
+
+    # La fundamentada sí se cachea.
+    app.dependency_overrides[get_generator] = lambda: FakeGenerator()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿Plazo?"}).json()
+    assert body["grounded"] is True
+    assert len(guardadas) == 1
+
+
 def test_admin_ingest_sin_clave(api) -> None:
     client, _, _ = api
     response = client.post("/admin/ingest", json={"source": "boe"})

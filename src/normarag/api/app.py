@@ -236,6 +236,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         with observe_span("generation"):
             answer = generator.answer(body.question, chunks)
+        if not answer.strip():
+            # Un modelo que devuelve vacío (presupuesto agotado en razonamiento
+            # interno, backend degradado) es un fallo de generación, no una
+            # respuesta: servirlo como tal —y peor, cachearlo— convierte un
+            # incidente transitorio en 24 horas de respuestas vacías.
+            trace_event("ask_empty_generation", {})
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="El modelo no devolvió contenido; reintenta la consulta.",
+            )
         citations = [
             CitationModel(
                 doc_id=c.doc_id,
@@ -261,7 +271,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             chunks=[_to_chunk_result(c) for c in chunks],
             model=settings.llm_model,
         )
-        answer_cache.set(body.question, respuesta.model_dump(), cache_extras)
+        # Solo se cachea lo fundamentado: una abstención del modelo puede ser
+        # transitoria (una mala generación) y congelarla 24 h la convertiría en
+        # la respuesta oficial del sistema durante un día entero.
+        if grounded:
+            answer_cache.set(body.question, respuesta.model_dump(), cache_extras)
         return respuesta
 
     @app.post("/ask/stream")
