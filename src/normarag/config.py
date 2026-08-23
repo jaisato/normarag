@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     minio_access_key: str = "normarag"
     minio_secret_key: str = "normarag-secret"
     minio_bucket: str = "normarag-raw"
+    #: Backend del almacén de crudos: disco local o MinIO/S3 (grupo opcional
+    #: "s3", que aporta boto3).
+    raw_store_backend: Literal["local", "minio"] = "local"
     #: Directorio para datos locales (XML crudos, SQLite...).
     data_dir: Path = Path("data")
 
@@ -153,6 +156,15 @@ class Settings(BaseSettings):
     #: aquí el valor pensado para el reranker haría que toda consulta
     #: respondiera "No consta en las fuentes indexadas.".
     min_score_threshold_rrf: float = 0.0
+
+    # --- Caché de respuestas -------------------------------------------------
+    #: Cachea la respuesta completa de /ask en Redis por pregunta EXACTA
+    #: (normalizada). Nunca semántica: en un asistente jurídico, servir la
+    #: respuesta de una pregunta parecida-pero-distinta es inaceptable.
+    answer_cache_enabled: bool = True
+    #: El corpus cambia a diario con la ingesta programada: una respuesta
+    #: cacheada no debe sobrevivir a la norma que cita.
+    answer_cache_ttl_seconds: int = 24 * 3600
 
     # --- Generación (LiteLLM) ----------------------------------------------
     llm_model: str = "ollama/qwen3:8b"

@@ -47,6 +47,7 @@ from normarag.api.schemas import (
     SearchResponse,
 )
 from normarag.config import Settings, get_settings
+from normarag.generation.cache import AnswerCache
 from normarag.generation.citations import extract_and_verify
 from normarag.generation.grounding import answer_is_abstention, is_grounded
 from normarag.generation.prompts import NO_EVIDENCE_ANSWER
@@ -137,6 +138,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     # Cuota por IP para los endpoints anónimos que disparan inferencia.
     ratelimit.install(app, settings)
+    # Caché exacta de respuestas de /ask (no aplica al streaming).
+    answer_cache = AnswerCache(settings)
 
     if settings.metrics_enabled and setup_metrics():
 
@@ -208,6 +211,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> AskResponse:
         """Respuesta fundamentada con citas [BOE-A-AAAA-NNNNN, art. N]."""
         filters = body.filters.to_retrieval_filters() if body.filters else None
+        # La clave incluye los filtros y el top_k: cambian la respuesta.
+        cache_extras = json.dumps(
+            [body.top_k, body.filters.model_dump() if body.filters else None],
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        cacheada = answer_cache.get(body.question, cache_extras)
+        if cacheada is not None:
+            trace_event("ask_cache_hit", {})
+            return AskResponse(**cacheada)
         with observe_span("retrieval"):
             chunks, reranked = retriever.search(
                 body.question, top_k=body.top_k, filters=filters, expand_parents=True
@@ -241,13 +254,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "grounded": grounded,
             },
         )
-        return AskResponse(
+        respuesta = AskResponse(
             answer=answer,
             grounded=grounded,
             citations=citations,
             chunks=[_to_chunk_result(c) for c in chunks],
             model=settings.llm_model,
         )
+        answer_cache.set(body.question, respuesta.model_dump(), cache_extras)
+        return respuesta
 
     @app.post("/ask/stream")
     async def ask_stream(

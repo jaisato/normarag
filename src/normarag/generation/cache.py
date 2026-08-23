@@ -1,0 +1,110 @@
+"""Caché de respuestas de /ask en Redis.
+
+La generación es, con diferencia, la etapa más cara (segundos de LLM por
+consulta), y las preguntas de los usuarios se repiten: cachear la respuesta
+completa es la mayor reducción de coste y latencia disponible.
+
+Dos decisiones deliberadas:
+
+* **Coincidencia exacta, no semántica.** Una caché semántica (por similitud de
+  embeddings) puede servir la respuesta de una pregunta *parecida pero
+  distinta* — "¿plazo para recurrir en alzada?" contra "¿plazo para recurrir en
+  reposición?" se parecen mucho y tienen respuestas incompatibles. En un
+  asistente jurídico ese fallo es inaceptable, así que la clave es el hash de
+  la pregunta normalizada (más los parámetros que cambian la respuesta). Menos
+  aciertos de caché a cambio de cero respuestas equivocadas por colisión.
+* **TTL corto por defecto (24 h).** El corpus cambia a diario con la ingesta
+  programada; una respuesta cacheada no debe sobrevivir a la norma que cita.
+
+Redis ya está en el stack (cola RQ), así que no hay dependencia nueva. Si no
+responde, la caché degrada a no-op: nunca es motivo para no responder.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from typing import Any
+
+from normarag.config import Settings
+
+logger = logging.getLogger("normarag.generation.cache")
+
+
+def cache_key(question: str, settings: Settings, extras: str = "") -> str:
+    """Clave estable de la respuesta a una pregunta con la configuración actual.
+
+    Incluye todo lo que cambia la respuesta: el modelo, el top_k y los filtros
+    (``extras``). La pregunta se normaliza (espacios, mayúsculas) para que
+    variantes triviales compartan entrada.
+    """
+    normalizada = " ".join(question.split()).lower()
+    material = "|".join(
+        (normalizada, settings.llm_model, str(settings.top_k), extras)
+    )
+    return "normarag:ask:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+class AnswerCache:
+    """Caché exacta de respuestas con degradación a no-op sin Redis."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._client: Any = None
+        self._unavailable = False
+
+    def _redis(self) -> Any | None:
+        if self._unavailable or not self._settings.answer_cache_enabled:
+            return None
+        if self._client is None:
+            try:
+                import redis
+
+                self._client = redis.Redis.from_url(
+                    self._settings.redis_url,
+                    socket_connect_timeout=1,
+                    socket_timeout=1,
+                )
+                self._client.ping()
+            except Exception:
+                # Redis caído o inaccesible: la caché no puede ser motivo de
+                # fallo ni de latencia extra (timeouts de 1 s).
+                self._unavailable = True
+                self._client = None
+                logger.warning(
+                    "Caché de respuestas no disponible (Redis no responde); "
+                    "se genera sin caché"
+                )
+                return None
+        return self._client
+
+    def get(self, question: str, extras: str = "") -> dict[str, Any] | None:
+        """Respuesta cacheada para la pregunta, o ``None``."""
+        client = self._redis()
+        if client is None:
+            return None
+        try:
+            raw = client.get(cache_key(question, self._settings, extras))
+            if raw is None:
+                return None
+            data = json.loads(raw)
+            logger.debug("Acierto de caché de respuesta")
+            return dict(data)
+        except Exception:
+            logger.warning("Fallo leyendo la caché; se genera sin caché", exc_info=True)
+            return None
+
+    def set(self, question: str, respuesta: dict[str, Any], extras: str = "") -> None:
+        """Guarda la respuesta con el TTL configurado. Nunca propaga fallos."""
+        client = self._redis()
+        if client is None:
+            return
+        try:
+            client.setex(
+                cache_key(question, self._settings, extras),
+                self._settings.answer_cache_ttl_seconds,
+                json.dumps(respuesta, ensure_ascii=False),
+            )
+        except Exception:
+            logger.warning("Fallo escribiendo la caché", exc_info=True)

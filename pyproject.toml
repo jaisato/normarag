@@ -61,6 +61,10 @@ embed-gpu = [
 ratelimit = [
     "slowapi>=0.1.9",
 ]
+# Almacén de crudos en MinIO/S3 (NORMARAG_RAW_STORE_BACKEND=minio).
+s3 = [
+    "boto3>=1.34",
+]
 # Métricas Prometheus en /metrics. Igual de opcional que el anterior.
 obs = [
     "prometheus-client>=0.20",
