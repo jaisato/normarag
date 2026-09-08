@@ -9,6 +9,7 @@ ficheros (``data/raw``); en producción, MinIO/S3 vía el backend ``minio``
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -25,6 +26,17 @@ class RawDocumentStore(Protocol):
         ...
 
 
+def _storage_parts(source: str, doc_id: str, suffix: str) -> tuple[str, str]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", source):
+        raise ValueError("Invalid raw document source")
+    if not re.fullmatch(r"(?:\.[A-Za-z0-9_-]+)+", suffix):
+        raise ValueError("Invalid raw document suffix")
+    safe_id = doc_id.replace("/", "_").replace("\\", "_")
+    if not safe_id or "\x00" in safe_id or safe_id in {".", ".."}:
+        raise ValueError("Invalid raw document id")
+    return source, safe_id + suffix
+
+
 class LocalRawStore:
     """Almacén en disco local: ``{data_dir}/raw/{source}/{doc_id}.xml``."""
 
@@ -32,8 +44,11 @@ class LocalRawStore:
         self._base_dir = base_dir
 
     def save(self, source: str, doc_id: str, content: bytes, suffix: str = ".xml") -> str:
-        safe_id = doc_id.replace("/", "_")
-        target = self._base_dir / "raw" / source / f"{safe_id}{suffix}"
+        source, filename = _storage_parts(source, doc_id, suffix)
+        root = (self._base_dir / "raw").resolve()
+        target = (root / source / filename).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError("Raw document path escapes storage")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         return str(target)
@@ -78,8 +93,8 @@ class MinioRawStore:
         return self._client
 
     def save(self, source: str, doc_id: str, content: bytes, suffix: str = ".xml") -> str:
-        safe_id = doc_id.replace("/", "_")
-        key = f"raw/{source}/{safe_id}{suffix}"
+        source, filename = _storage_parts(source, doc_id, suffix)
+        key = f"raw/{source}/{filename}"
         client = self._ensure_client()
         client.put_object(
             Bucket=self._settings.minio_bucket, Key=key, Body=content
