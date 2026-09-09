@@ -99,11 +99,12 @@ def ndcg_at_k(relevant: Sequence[str], retrieved: Sequence[str], k: int = 10) ->
     relevant_set = set(relevant)
     if not relevant_set:
         return 0.0
-    dcg = sum(
-        1.0 / math.log2(position + 1)
-        for position, item in enumerate(retrieved[:k], start=1)
-        if item in relevant_set
-    )
+    dcg = 0.0
+    seen: set[str] = set()
+    for position, item in enumerate(retrieved[:k], start=1):
+        if item in relevant_set and item not in seen:
+            dcg += 1.0 / math.log2(position + 1)
+        seen.add(item)
     ideal_hits = min(len(relevant_set), k)
     idcg = sum(1.0 / math.log2(position + 1) for position in range(1, ideal_hits + 1))
     return dcg / idcg if idcg > 0 else 0.0
