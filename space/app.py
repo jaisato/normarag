@@ -62,7 +62,7 @@ with gr.Blocks(title="NormaRAG Demo") as demo:
         "# NormaRAG — asistente normativo (demo)\n"
         "Búsqueda híbrida sobre el BOE con **citas verificables** "
         "`[BOE-A-AAAA-NNNNN, art. N]`. Código: "
-        "[github.com/jairosarabia/normarag](https://github.com/jairosarabia/normarag)"
+        "[github.com/jaisato/normarag](https://github.com/jaisato/normarag)"
     )
     if not API_URL:
         gr.Markdown(UNCONFIGURED_MESSAGE)
