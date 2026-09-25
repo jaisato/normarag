@@ -118,7 +118,9 @@ services:
         # instalaban embed-cpu y embed-gpu a la vez: onnxruntime *y* torch en la
         # misma imagen, varios GB para usar uno de los dos.
         EXTRAS: ${API_EXTRAS:-embed-cpu}
-    image: ghcr.io/jairosarabia/normarag:latest
+    # La imagen que publica docker.yml. NORMARAG_IMAGE permite usar otro
+    # registro o namespace (la comparten api, worker y scheduler).
+    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
     environment:
       <<: *app-env
     # Único servicio expuesto fuera de loopback (detrás de Traefik en el VPS).
@@ -148,7 +150,7 @@ services:
       context: .
       args:
         EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
-    image: ghcr.io/jairosarabia/normarag:latest
+    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
     command: ["python", "-m", "normarag.ingestion.worker"]
     # La imagen trae un HEALTHCHECK que consulta /ready, pero el worker no
     # sirve HTTP: sin esto quedaba "unhealthy" para siempre.
@@ -182,7 +184,7 @@ services:
         # otros. El planificador solo encola, pero el peso extra es de la
         # imagen compartida, no de este servicio.
         EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
-    image: ghcr.io/jairosarabia/normarag:latest
+    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
     command: ["python", "-m", "normarag.ingestion.scheduler"]
     environment:
       <<: *app-env
@@ -203,7 +205,7 @@ services:
       context: .
       args:
         EXTRAS: ui
-    image: ghcr.io/jairosarabia/normarag-ui:latest
+    image: ${NORMARAG_UI_IMAGE:-ghcr.io/jaisato/normarag-ui}:latest
     command: ["python", "ui/app.py"]
     environment:
       NORMARAG_API_URL: http://api:8000

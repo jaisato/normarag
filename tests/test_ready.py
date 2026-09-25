@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,7 +18,7 @@ def test_health_no_comprueba_dependencias() -> None:
     assert cuerpo["status"] == "ok"
 
 
-def _ready(monkeypatch: pytest.MonkeyPatch, *, qdrant_ok: bool) -> dict:
+def _ready(monkeypatch: pytest.MonkeyPatch, *, qdrant_ok: bool) -> httpx.Response:
     """Llama a /ready con un cliente Qdrant doble (sin red ni hilos de fondo)."""
 
     class FakeClient:
@@ -33,21 +34,37 @@ def _ready(monkeypatch: pytest.MonkeyPatch, *, qdrant_ok: bool) -> dict:
     app = create_app(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     with TestClient(app) as client:
-        return client.get("/ready").json()
+        return client.get("/ready")
 
 
 def test_ready_verde_con_las_dependencias_sanas(monkeypatch: pytest.MonkeyPatch) -> None:
-    cuerpo = _ready(monkeypatch, qdrant_ok=True)
+    respuesta = _ready(monkeypatch, qdrant_ok=True)
+    assert respuesta.status_code == 200
+    cuerpo = respuesta.json()
     assert cuerpo["ready"] is True
     assert cuerpo["checks"] == {"qdrant": "ok", "registro": "ok"}
 
 
 def test_ready_rojo_si_falla_una_dependencia(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Una dependencia caída basta para no estar listo, y se identifica cuál."""
-    cuerpo = _ready(monkeypatch, qdrant_ok=False)
+    """Una dependencia caída basta para no estar listo, y se identifica cuál.
+
+    Con 503 y no 200: el HEALTHCHECK de la imagen y el smoke test del
+    despliegue usan ``curl -f``, que solo falla ante un código de error.
+    """
+    respuesta = _ready(monkeypatch, qdrant_ok=False)
+    assert respuesta.status_code == 503
+    cuerpo = respuesta.json()
     assert cuerpo["ready"] is False
     assert cuerpo["checks"]["registro"] == "ok"
     assert "no acepta conexiones" in cuerpo["checks"]["qdrant"]
+
+
+def test_openapi_documenta_el_503_de_ready_con_el_mismo_cuerpo() -> None:
+    app = create_app(Settings(_env_file=None, postgres_dsn="sqlite://"))
+    respuestas = app.openapi()["paths"]["/ready"]["get"]["responses"]
+    esquema = {"$ref": "#/components/schemas/ReadyResponse"}
+    for codigo in ("200", "503"):
+        assert respuestas[codigo]["content"]["application/json"]["schema"] == esquema
 
 
 def test_credenciales_rechazadas_dan_una_pista_accionable() -> None:

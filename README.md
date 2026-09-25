@@ -6,7 +6,7 @@
 > cross-encoder**, responde con citas `[BOE-A-AAAA-NNNNN, art. N]` y se evalúa
 > de forma continua (métricas de recuperación como gate de CI + RAGAS nightly).
 
-[![ci](https://github.com/jairosarabia/normarag/actions/workflows/ci.yml/badge.svg)](https://github.com/jairosarabia/normarag/actions/workflows/ci.yml)
+[![ci](https://github.com/jaisato/normarag/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/normarag/actions/workflows/ci.yml)
 [![licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 [![python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
 
@@ -161,7 +161,7 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 
 ```bash
 # 1. Clonar y generar credenciales
-git clone https://github.com/jairosarabia/normarag.git && cd normarag
+git clone https://github.com/jaisato/normarag.git && cd normarag
 make secrets                  # crea .env con credenciales aleatorias (chmod 600)
 
 # 2. Levantar el stack (qdrant + postgres + minio + redis + api + worker)
@@ -448,7 +448,7 @@ en modo degradado sin romper el build.
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push/PR | ruff estricto + mypy informativo + pytest |
 | [`eval.yml`](.github/workflows/eval.yml) | manual + nightly (cron) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate) |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | buildx multi-stage → `ghcr.io/jairosarabia/normarag` con caché |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | buildx multi-stage → `ghcr.io/jaisato/normarag` con caché |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH (appleboy) → `compose pull && up -d` → smoke `/health` |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
 

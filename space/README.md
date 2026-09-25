@@ -13,7 +13,7 @@ short_description: RAG normativo BOE con citas verificables (demo)
 
 # NormaRAG — demo pública
 
-Demo ligera de [NormaRAG](https://github.com/jairosarabia/normarag): asistente
+Demo ligera de [NormaRAG](https://github.com/jaisato/normarag): asistente
 normativo español con búsqueda híbrida (Qdrant), reranking y **citas
 verificables** artículo a artículo.
 

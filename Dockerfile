@@ -40,7 +40,7 @@ RUN pip install --no-cache-dir --no-deps --prefix=/install --force-reinstall .
 
 FROM python:3.12-slim AS runtime
 
-LABEL org.opencontainers.image.source="https://github.com/jairosarabia/normarag" \
+LABEL org.opencontainers.image.source="https://github.com/jaisato/normarag" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.description="NormaRAG: RAG normativo con Qdrant híbrido y RAGAS"
 

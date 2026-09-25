@@ -84,7 +84,7 @@ ui = [
 ]
 
 [project.urls]
-Repository = "https://github.com/jairosarabia/normarag"
+Repository = "https://github.com/jaisato/normarag"
 
 [tool.setuptools.packages.find]
 where = ["src"]

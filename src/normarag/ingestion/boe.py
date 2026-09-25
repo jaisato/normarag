@@ -31,7 +31,7 @@ logger = logging.getLogger("normarag.ingestion.boe")
 SUMMARY_PATH = "/datosabiertos/api/boe/sumario/{date}"
 CONSOLIDATED_PATH = "/datosabiertos/api/legislacion-consolidada/id/{doc_id}"
 DOCUMENT_XML_PATH = "/diario_boe/xml.php"
-USER_AGENT = "NormaRAG/0.1 (+https://github.com/jairosarabia/normarag)"
+USER_AGENT = "NormaRAG/0.1 (+https://github.com/jaisato/normarag)"
 #: Tope de tamaño por documento. El BOE más extenso ronda unos pocos MB; 32 MB
 #: deja margen de sobra y acota el consumo de memoria del worker.
 MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
