@@ -1,11 +1,21 @@
 from pathlib import Path
 from unittest.mock import Mock
+
 import pytest
+
 from normarag.config import Settings
 from normarag.ingestion.storage import LocalRawStore, MinioRawStore
 
 
-@pytest.mark.parametrize("source,suffix", [("../outside", ".xml"), ("/tmp", ".xml"), ("boe", "/../../outside.xml"), ("boe", "")])
+@pytest.mark.parametrize(
+    ("source", "suffix"),
+    [
+        ("../outside", ".xml"),
+        ("/tmp", ".xml"),
+        ("boe", "/../../outside.xml"),
+        ("boe", ""),
+    ],
+)
 def test_raw_stores_reject_unsafe_components_before_writing(tmp_path, source, suffix):
     remote = Mock()
     stores = [LocalRawStore(tmp_path), MinioRawStore(Settings(), client=remote)]
