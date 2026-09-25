@@ -31,7 +31,11 @@ def rrf_fuse(rankings: Sequence[Sequence[str]], k: int = 60) -> list[tuple[str, 
     first_seen: dict[str, int] = {}
     counter = 0
     for ranking in rankings:
+        seen_in_ranking: set[str] = set()
         for position, item_id in enumerate(ranking, start=1):
+            if item_id in seen_in_ranking:
+                continue
+            seen_in_ranking.add(item_id)
             scores[item_id] = scores.get(item_id, 0.0) + 1.0 / (k + position)
             if item_id not in first_seen:
                 first_seen[item_id] = counter
