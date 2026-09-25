@@ -6,7 +6,9 @@ on:
     tags: ["v*"]
 
 env:
-  IMAGE: ghcr.io/jairosarabia/normarag
+  # El GITHUB_TOKEN solo puede publicar en el namespace del propietario del
+  # repositorio. GHCR exige minúsculas, y el slug (jaisato/normarag) ya lo es.
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   # Puerta de calidad: un tag v* publicaba :latest y disparaba el despliegue al

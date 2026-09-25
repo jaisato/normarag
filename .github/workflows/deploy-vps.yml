@@ -66,7 +66,9 @@ jobs:
             echo "El despliegue no pasó el smoke test; volviendo a la imagen anterior" >&2
             docker compose logs --tail 100 api >&2 || true
             if [ -n "$PREVIOUS" ]; then
-              docker tag "$PREVIOUS" ghcr.io/jairosarabia/normarag:latest
+              # La misma referencia que el image: de compose.yaml. Si el VPS la
+              # cambia con NORMARAG_IMAGE, debe exportarla también en esta sesión.
+              docker tag "$PREVIOUS" "${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest"
               docker compose up -d
             fi
             exit 1

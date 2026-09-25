@@ -448,7 +448,7 @@ en modo degradado sin romper el build.
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push/PR | ruff estricto + mypy informativo + pytest |
 | [`eval.yml`](.github/workflows/eval.yml) | manual + nightly (cron) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate) |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | buildx multi-stage → `ghcr.io/jairosarabia/normarag` con caché |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | buildx multi-stage → `ghcr.io/jaisato/normarag` con caché |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH (appleboy) → `compose pull && up -d` → smoke `/health` |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
 
