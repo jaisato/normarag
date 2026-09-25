@@ -155,8 +155,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Liveness: el proceso responde. No comprueba dependencias."""
         return HealthResponse(version=__version__)
 
-    @app.get("/ready", response_model=ReadyResponse)
+    @app.get(
+        "/ready",
+        response_model=ReadyResponse,
+        responses={
+            status.HTTP_503_SERVICE_UNAVAILABLE: {
+                "model": ReadyResponse,
+                "description": "Alguna dependencia no está disponible",
+            }
+        },
+    )
     def ready(
+        response: Response,
         settings: Annotated[Settings, Depends(get_settings)],
     ) -> ReadyResponse:
         """Readiness: comprueba de verdad que el servicio puede atender.
@@ -164,6 +174,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ``/health`` devolvía "ok" sin mirar nada, así que el smoke test del
         despliegue daba verde contra un servicio incapaz de responder (Qdrant
         caído, colección inexistente, registro inaccesible).
+
+        Si no está listo responde 503 con el mismo cuerpo: el HEALTHCHECK de la
+        imagen y el smoke test usan ``curl -f``, que con un 200 daba por sano un
+        servicio con ``ready: false``.
         """
         checks: dict[str, str] = {}
 
@@ -185,6 +199,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks["registro"] = _describe_check_error(exc)
 
         listo = all(v == "ok" for v in checks.values())
+        if not listo:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return ReadyResponse(ready=listo, version=__version__, checks=checks)
 
     @app.post("/search", response_model=SearchResponse)
