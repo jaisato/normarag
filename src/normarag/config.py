@@ -42,6 +42,23 @@ class Settings(BaseSettings):
     #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
     #: ocupa un hilo del threadpool: solo para desarrollo.
     allow_inline_ingest: bool = False
+    #: Exige en el arranque los grupos opcionales que la configuración da por
+    #: activos (``ratelimit``, ``obs``, ``rerank`` y el backend de embeddings).
+    #: En desarrollo, ``False``: cada pieza ausente degrada con un aviso. En la
+    #: imagen Docker, ``True``: una API pública sin cuota ni reranker por un
+    #: ``EXTRAS`` incompleto es un error de despliegue, no un modo degradado.
+    require_extras: bool = False
+    #: Carga embeddings y reranker en el arranque (lifespan) en vez de en la
+    #: primera petición. El proceso no acepta tráfico hasta tenerlos, así que
+    #: ``/ready`` no da verde con los modelos a medio cargar y la primera
+    #: consulta no paga decenas de segundos. Cuesta arranques más largos: con
+    #: la caché de modelos en un volumen (compose) son segundos; sin caché, la
+    #: descarga inicial puede exceder la ventana del smoke test del despliegue.
+    preload_models: bool = False
+    #: Segundos que ``/ready`` reutiliza su último resultado. El HEALTHCHECK, el
+    #: smoke test y cualquier orquestador sondean a la vez: con la caché, cada
+    #: ventana cuesta un solo viaje a Postgres y a Qdrant. 0 la desactiva.
+    ready_cache_ttl_seconds: float = 5.0
 
     # --- Almacenamiento ----------------------------------------------------
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).
@@ -207,6 +224,15 @@ class Settings(BaseSettings):
     ingest_schedule_enabled: bool = True
     ingest_schedule_hour: int = 6
     ingest_schedule_minute: int = 0
+    #: Días hacia atrás que revisa cada ciclo del planificador: encola todos
+    #: los del intervalo que el registro no da por ingeridos (backfill acotado).
+    #: Antes solo se encolaba el día en curso, y un fallo de Redis o un
+    #: reinicio a la hora justa perdía ese boletín para siempre.
+    ingest_backfill_days: int = 7
+    #: Horas tras las que un día encolado/en curso sin resultado se vuelve a
+    #: encolar (el job se perdió o el worker murió a medias). La ingesta es
+    #: idempotente, así que reencolar de más solo cuesta trabajo, no datos.
+    ingest_requeue_after_hours: int = 6
     arxiv_base_url: str = "https://export.arxiv.org/api/query"
 
     # --- Evaluación ---------------------------------------------------------

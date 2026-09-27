@@ -4,7 +4,7 @@
 > desde su API pública de datos abiertos, indexa cada artículo en Qdrant con
 > búsqueda **híbrida** (densa + dispersa, fusión RRF en servidor) y **reranking
 > cross-encoder**, responde con citas `[BOE-A-AAAA-NNNNN, art. N]` y se evalúa
-> de forma continua (métricas de recuperación como gate de CI + RAGAS nightly).
+> con métricas de recuperación como gate de CI y RAGAS bajo demanda.
 
 [![ci](https://github.com/jaisato/normarag/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/normarag/actions/workflows/ci.yml)
 [![licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
@@ -42,11 +42,12 @@ flowchart LR
     GEN --> API
   end
   EVAL[evals/golden.jsonl<br/>hit@k - MRR - nDCG@10] -.gate CI.-> RET
-  RAGAS[RAGAS nightly<br/>juez configurable] -.nightly.-> API
+  RAGAS[RAGAS bajo demanda<br/>juez configurable] -.eval.yml.-> API
 ```
 
-\* En local los crudos van a `data/raw`; el backend MinIO está diseñado y
-documentado como `TODO(jairo)` (ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md)).
+\* En local los crudos van a `data/raw`; en Docker/producción, al bucket de
+MinIO con `NORMARAG_RAW_STORE_BACKEND=minio` (grupo opcional `s3`; ver
+[ADR 0003](docs/adr/0003-almacenamiento-hibrido.md)).
 
 ## Arquitectura y decisiones
 
@@ -63,8 +64,10 @@ Otras decisiones de diseño relevantes:
 - **Imports perezosos**: el core (API, ingesta, métricas) importa solo con las
   dependencias mínimas; `sentence-transformers`, `FlagEmbedding`, `fastembed`,
   `ragas` y `gradio` se cargan dentro de funciones y viven en grupos opcionales.
-- **Fallback elegante del reranker**: si `embed-gpu` no está instalado, la API
-  responde con el orden de la fusión RRF (y lo indica en `reranked: false`).
+- **Fallback elegante del reranker**: si el grupo `rerank` no está instalado,
+  la API responde con el orden de la fusión RRF (y lo indica en
+  `reranked: false`). En producción ese fallback es un error de despliegue, y
+  `NORMARAG_REQUIRE_EXTRAS` lo convierte en un fallo de arranque.
 - **Citas verificadas contra la evidencia**: extraer una cita del texto generado
   no es lo mismo que verificarla. Cada cita se contrasta con los fragmentos
   realmente recuperados y sale marcada con `verificada: true|false`; si ninguna
@@ -171,8 +174,11 @@ make up                       # docker compose up -d --build
 curl -s http://localhost:8010/ready
 
 # 4. La ingesta diaria es automática: el servicio "scheduler" encola cada día
-#    a las 06:00 el boletín del día (NORMARAG_INGEST_SCHEDULE_*). Lo de abajo
-#    es para poblar el corpus inicial o traer normas concretas.
+#    a las 06:00 el boletín del día (NORMARAG_INGEST_SCHEDULE_*) y, con él,
+#    cualquier día de la última semana que el registro (tabla ingest_runs)
+#    no dé por ingerido: un fallo de Redis o un reinicio a la hora justa ya no
+#    pierde un boletín. Los jobs se encolan con reintentos (RQ Retry). Lo de
+#    abajo es para poblar el corpus inicial o traer normas concretas.
 
 # 4a. Ingerir las normas de referencia en su versión VIGENTE (consolidada)
 docker compose exec api python -m normarag.ingestion.run --source boe --consolidated \
@@ -207,14 +213,15 @@ Suite de tests (sin red, sin GPU, con retriever/generador mockeados):
 
 ```bash
 make test          # pytest -q
-make lint          # ruff estricto + mypy informativo
+make lint          # ruff estricto + mypy (bloqueante en CI)
 ```
 
 Ejemplos de `curl` contra la API:
 
 ```bash
-# Salud
+# Salud: /health = el proceso vive; /ready = Qdrant y registro responden (503 si no)
 curl -s http://localhost:8010/health
+curl -s http://localhost:8010/ready
 
 # Búsqueda híbrida (chunks + scores) con filtros de payload
 curl -s -X POST http://localhost:8010/search \
@@ -250,9 +257,13 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_DOCS_ENABLED` | `true` | Expone `/docs`, `/redoc` y `/openapi.json` |
 | `NORMARAG_METRICS_ENABLED` | `true` | Expone `/metrics` en formato Prometheus (grupo `obs`) |
 | `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
+| `NORMARAG_REQUIRE_EXTRAS` | `false` (`true` en la imagen) | Falla el arranque si falta un grupo opcional que la configuración da por activo |
+| `NORMARAG_PRELOAD_MODELS` | `false` | Carga embeddings y reranker en el arranque, no en la primera petición |
+| `NORMARAG_READY_CACHE_TTL_SECONDS` | `5` | Segundos que `/ready` reutiliza su último resultado (recursos compartidos, `SELECT 1`) |
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
-| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO (crudos; backend `TODO(jairo)`) |
+| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `minio` (grupo `s3`) |
+| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO de los crudos (con `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`) |
 | `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
 | `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
 | `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
@@ -276,13 +287,20 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_CHUNK_MIN_CHARS` / `MAX_CHARS` | `800` / `1750` | Tamaño del texto **indexado** (cuerpo + cabecera) |
 | `NORMARAG_BOE_SECTIONS` | `["1"]` | Secciones del sumario BOE a ingerir |
 | `NORMARAG_BOE_DOWNLOAD_CONCURRENCY` | `5` | Descargas simultáneas del XML de documento |
-| `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (nightly) |
+| `NORMARAG_INGEST_SCHEDULE_ENABLED` / `HOUR` / `MINUTE` | `true` / `6` / `0` | Planificador de la ingesta diaria (deshabilitado, el proceso queda en espera) |
+| `NORMARAG_INGEST_BACKFILL_DAYS` | `7` | Días hacia atrás que cada ciclo revisa y encola si el registro no los da por ingeridos |
+| `NORMARAG_INGEST_REQUEUE_AFTER_HOURS` | `6` | Horas tras las que un día encolado sin resultado se vuelve a encolar |
+| `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (`eval.yml` bajo demanda) |
 
-Puertos del host: API **8010** y Gradio **7860** son los únicos expuestos.
-Qdrant **6333**, Postgres **5433**, MinIO **9000/9001** y Redis **6379** se
-publican solo en `127.0.0.1`: Redis sin contraseña junto al worker RQ es una vía
-de ejecución remota de código, así que los servicios de datos no salen de
-loopback y todos exigen credenciales (`make secrets`).
+Puertos del host: **todos** se publican en `127.0.0.1` por defecto, incluidos
+la API (**8010**) y Gradio (**7860**); `API_BIND` y `UI_BIND` en el `.env` los
+abren a otra interfaz si hace falta. Qdrant **6333**, Postgres **5433**, MinIO
+**9000/9001** y Redis **6379** no tienen esa opción: Redis sin contraseña junto
+al worker RQ es una vía de ejecución remota de código, así que los servicios de
+datos no salen de loopback y todos exigen credenciales (`make secrets`).
+Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
+de la imagen) y `FORWARDED_ALLOW_IPS` (proxies de confianza para
+`X-Forwarded-For`), ambas descritas en [Despliegue](#despliegue-a-producción).
 
 ## Evaluación
 
@@ -363,8 +381,8 @@ Tabla de ablations (a rellenar con el corpus real; el diseño del sistema deja
 cada variante a un flag de configuración):
 
 Se regenera con `python scripts/eval_retrieval.py --ablations` (cada variante es
-un cambio de configuración, no un parche en el código) y el nightly la publica
-como artefacto:
+un cambio de configuración, no un parche en el código) y `eval.yml` la publica
+como artefacto en cada ejecución:
 
 Medido sobre 54 preguntas evaluables (más 5 negativas) con las 7 normas del
 golden set indexadas en el formato actual del payload, e5-large + BM25 en CPU y
@@ -421,8 +439,52 @@ services:
       - traefik.http.services.normarag.loadbalancer.server.port=8000
 ```
 
-Flujo: el tag `v*` publica la imagen en GHCR (`docker.yml`) y `deploy-vps.yml`
-hace `compose pull && up -d` por SSH + smoke test de `/health`.
+Flujo: el tag `v*` publica la imagen en GHCR (`docker.yml`, tras pasar lint y
+tests) y `deploy-vps.yml` hace `compose pull && up -d` por SSH nativo (sin
+acciones de terceros: la clave del VPS es el secreto más sensible) y un smoke
+test contra `/ready` con reintentos; si no da verde, vuelve a la imagen
+anterior.
+
+### Extras de la imagen y cabeceras de proxy
+
+La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank`** (valor
+por defecto del `Dockerfile`, de `IMAGE_EXTRAS` en `compose.yaml` y del
+`build-args` de `docker.yml`). Durante meses se construyó solo con `embed-cpu`
+y nadie lo notó, porque cada grupo ausente degrada en silencio:
+
+| Grupo | Aporta | Sin él |
+|---|---|---|
+| `embed-cpu` | e5 + BM25 vía FastEmbed | no hay búsqueda |
+| `ratelimit` | `slowapi` | `/search` y `/ask` anónimos **sin cuota** |
+| `obs` | `prometheus-client` | sin `/metrics` |
+| `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
+
+Por eso la imagen lleva **`NORMARAG_REQUIRE_EXTRAS=true`**: si la configuración
+da por activa una capacidad (`RATE_LIMIT_ENABLED`, `METRICS_ENABLED`,
+`RERANK_ENABLED`, el backend de embeddings) y su grupo no está instalado, la
+API **no arranca** y el mensaje lista lo que falta. En desarrollo (`false`) se
+conserva la degradación elegante.
+
+Dos ajustes de red que antes estaban fijos en la imagen:
+
+- **`FORWARDED_ALLOW_IPS`** (por defecto `127.0.0.1`): de qué proxies acepta
+  uvicorn `X-Forwarded-For`, que es la IP que ve la cuota por IP. Antes el
+  `CMD` llevaba `--forwarded-allow-ips "*"`, y con el puerto publicado
+  cualquier cliente podía falsear su IP. En el VPS, con Traefik en la red de
+  compose, pon en el `.env` la IP o la red del proxy, p. ej.
+  `FORWARDED_ALLOW_IPS=172.16.0.0/12`. Sin esto la cuota sigue activa, pero
+  cuenta a todos los clientes como uno solo (la IP de Traefik).
+- **`API_BIND`** (por defecto `127.0.0.1`): interfaz del host en la que se
+  publica `8010`. Traefik alcanza el puerto `8000` del contenedor por la red de
+  compose y el smoke test del despliegue usa `localhost`, así que no hace falta
+  abrirlo; `API_BIND=0.0.0.0` lo hace explícito si de verdad se quiere.
+
+Carga de modelos: el backend de embeddings y el reranker se cargan de forma
+perezosa **bajo cerrojo** (una sola copia por proceso aunque lleguen peticiones
+simultáneas en frío). Con `NORMARAG_PRELOAD_MODELS=true` se cargan en el
+arranque y el proceso no acepta tráfico hasta tenerlos; compose monta el
+volumen `model-cache` en `/home/appuser/.cache` (`HF_HOME`,
+`FASTEMBED_CACHE_PATH`) para que recrear el contenedor no vuelva a descargarlos.
 
 ### Hugging Face Space
 
@@ -446,10 +508,10 @@ en modo degradado sin romper el build.
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push/PR | ruff estricto + mypy informativo + pytest |
-| [`eval.yml`](.github/workflows/eval.yml) | manual + nightly (cron) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate) |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | buildx multi-stage → `ghcr.io/jaisato/normarag` con caché |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH (appleboy) → `compose pull && up -d` → smoke `/health` |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | ruff estricto + mypy + pytest con cobertura + smoke de `eval_retrieval.py --self-test` |
+| [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate). La ejecución nocturna está desactivada hasta registrar ese runner |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH nativo → `compose pull && up -d` → smoke `/ready` con reintentos y rollback a la imagen anterior |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
 
 ## Puntos de extensión
@@ -464,8 +526,8 @@ Marcados en el código con `TODO(jairo):` (buscables con `grep -rn "TODO(jairo)"
   (`retrieval/rerank.py`).
 - **Parent-document expansion completa** en el ensamblado de contexto
   (`generation/context.py`, `processing/chunker.py`).
-- **Snapshots automáticos de Qdrant a MinIO** (`indexing/collection.py`,
-  `ingestion/storage.py`).
+- **Snapshots automáticos de Qdrant a MinIO** (`indexing/collection.py`; el
+  almacén de crudos en MinIO ya existe en `ingestion/storage.py`).
 - **Fine-tuning del reranker** (`training/train_reranker.py`).
 - **Caché semántica de respuestas** en Redis (`generation/llm.py`).
 - **Panel Langfuse**: los hooks no-op de `observability.py` (`trace_event`,
@@ -478,27 +540,28 @@ Marcados en el código con `TODO(jairo):` (buscables con `grep -rn "TODO(jairo)"
 ```text
 normarag/
 ├── compose.yaml              # profiles: default (stack), ui (gradio), gpu (ollama)
-├── Dockerfile                # multi-stage, usuario no-root, ARG EXTRAS
+├── Dockerfile                # multi-stage, usuario no-root, ARG EXTRAS (producción por defecto)
+├── .dockerignore             # fuera del contexto: .venv, .env, .git, modelos, datos
 ├── Makefile                  # up / down / test / lint / ingest / eval / demo
-├── pyproject.toml            # deps core mínimas + grupos dev/embed-gpu/embed-cpu/eval/ui
+├── pyproject.toml            # deps core mínimas + grupos dev/embed-cpu/embed-gpu/rerank/ratelimit/obs/s3/eval/ui
 ├── .env.example              # todas las variables comentadas
 ├── src/normarag/
 │   ├── config.py             # Settings (pydantic-settings, prefijo NORMARAG_)
-│   ├── observability.py      # hooks Langfuse no-op (TODO(jairo))
-│   ├── ingestion/            # boe.py, arxiv.py, registry.py, storage.py,
-│   │                         # pipeline.py, run.py (CLI), worker.py (RQ)
+│   ├── observability.py      # métricas Prometheus opcionales (grupo obs); Langfuse TODO(jairo)
+│   ├── ingestion/            # boe.py, arxiv.py, registry.py, storage.py (local/MinIO),
+│   │                         # pipeline.py, run.py (CLI), worker.py (RQ), scheduler.py
 │   ├── processing/           # parser.py (lxml), chunker.py, contextual.py, dedup.py
 │   ├── indexing/             # embedder.py (2 backends lazy), collection.py, upsert.py
 │   ├── retrieval/            # hybrid.py (Query API+RRF), rerank.py, fusion.py, filters.py
 │   ├── generation/           # llm.py (LiteLLM), prompts.py, context.py, citations.py
-│   ├── api/                  # app.py (FastAPI+SSE), schemas.py, deps.py
+│   ├── api/                  # app.py (FastAPI+SSE), schemas.py, deps.py, readiness.py, extras.py
 │   └── evaluation/           # retrieval_metrics.py, ragas_suite.py
 ├── training/                 # train_embeddings.py (MNRL), train_reranker.py (stub)
 ├── scripts/eval_retrieval.py # gate de CI con umbrales
 ├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
 ├── ui/app.py                 # Gradio contra la API
 ├── space/                    # demo standalone para HF Spaces
-├── tests/                    # 30+ tests sin red/GPU (fixtures XML/JSON reales)
+├── tests/                    # 270 tests sin red/GPU (fixtures XML/JSON reales)
 ├── docs/adr/                 # 3 ADRs (RRF, embeddings, almacenamiento híbrido)
 └── .github/workflows/        # ci, eval, docker, deploy-vps, deploy-hf
 ```

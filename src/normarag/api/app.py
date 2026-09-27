@@ -16,15 +16,16 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import Annotated
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 
 from normarag import __version__
-from normarag.api import ratelimit
+from normarag.api import deps, ratelimit
 from normarag.api.deps import (
     GeneratorLike,
     IngestRunnerLike,
@@ -34,6 +35,8 @@ from normarag.api.deps import (
     get_retriever,
     require_admin_key,
 )
+from normarag.api.extras import ensure_extras
+from normarag.api.readiness import ReadinessProbe, describe_check_error
 from normarag.api.schemas import (
     AskRequest,
     AskResponse,
@@ -90,52 +93,46 @@ def _answer_is_grounded(answer: str, citations: list[CitationModel]) -> bool:
     return any(c.verificada for c in citations)
 
 
-#: Fallos de dependencia con causa reconocible y su pista accionable. El nombre
-#: de la excepción por sí solo ("OperationalError") no dice nada: el caso más
-#: probable en este proyecto es haber rotado las credenciales sobre un volumen
-#: de Postgres ya inicializado, porque POSTGRES_PASSWORD solo se aplica al crear
-#: el directorio de datos, nunca a un clúster existente.
-_PISTAS_DE_ERROR: tuple[tuple[str, str], ...] = (
-    (
-        "password authentication failed",
-        "credenciales rechazadas: si has rotado la contraseña, el volumen "
-        "existente conserva la anterior (usa 'make rotate-secrets')",
-    ),
-    ("could not translate host name", "el host de la base de datos no resuelve"),
-    ("connection refused", "la dependencia no acepta conexiones"),
-    ("does not exist", "la base de datos o el rol no existen"),
-    ("timeout", "la dependencia no respondió a tiempo"),
-)
-
-
-def _describe_check_error(exc: Exception) -> str:
-    """Describe un fallo de dependencia sin filtrar datos de conexión.
-
-    ``/ready`` es un endpoint sin autenticar, así que no puede devolver el DSN
-    ni el mensaje crudo del driver (que incluye host y puerto). Pero devolver
-    solo el tipo de excepción convierte cada incidencia en una sesión de
-    depuración a ciegas, así que se añade una pista de la causa reconocida.
-    """
-    mensaje = str(exc).lower()
-    for patron, pista in _PISTAS_DE_ERROR:
-        if patron in mensaje:
-            return f"error: {type(exc).__name__} ({pista})"
-    return f"error: {type(exc).__name__}"
+#: Reexportado desde readiness.py (los tests y el resto del código lo importan de aquí).
+_describe_check_error = describe_check_error
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Crea la aplicación (factory: facilita tests con dependency_overrides)."""
     settings = settings or get_settings()
+    # Antes de construir nada: en producción, un grupo opcional ausente es un
+    # fallo de arranque (ver api/extras.py), no un aviso enterrado en el log.
+    ensure_extras(settings)
+    # Sonda de /ready: motor y cliente compartidos, cerrados en el apagado.
+    readiness = ReadinessProbe(settings, ttl_seconds=settings.ready_cache_ttl_seconds)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.preload_models:
+            # En un hilo: la carga es síncrona y larga, y aunque aún no hay
+            # tráfico, no conviene bloquear el bucle de eventos del arranque.
+            logger.info("Precargando modelos de embeddings y reranker...")
+            with observe_span("preload_models"):
+                await run_in_threadpool(deps.preload_models, settings)
+            logger.info("Modelos precargados")
+        try:
+            yield
+        finally:
+            probe = getattr(app.state, "readiness", readiness)
+            await run_in_threadpool(probe.close)
+
     app = FastAPI(
         title="NormaRAG API",
         version=__version__,
         description="RAG normativo con búsqueda híbrida (Qdrant), reranking y citas verificables",
+        lifespan=lifespan,
         # La documentación interactiva describe la superficie completa de la API,
         # /admin incluido: conviene poder apagarla en un despliegue público.
         docs_url="/docs" if settings.docs_enabled else None,
         redoc_url="/redoc" if settings.docs_enabled else None,
         openapi_url="/openapi.json" if settings.docs_enabled else None,
     )
+    app.state.readiness = readiness
     # Cuota por IP para los endpoints anónimos que disparan inferencia.
     ratelimit.install(app, settings)
     # Caché exacta de respuestas de /ask (no aplica al streaming).
@@ -165,10 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
         },
     )
-    def ready(
-        response: Response,
-        settings: Annotated[Settings, Depends(get_settings)],
-    ) -> ReadyResponse:
+    def ready(request: Request, response: Response) -> ReadyResponse:
         """Readiness: comprueba de verdad que el servicio puede atender.
 
         ``/health`` devolvía "ok" sin mirar nada, así que el smoke test del
@@ -178,27 +172,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Si no está listo responde 503 con el mismo cuerpo: el HEALTHCHECK de la
         imagen y el smoke test usan ``curl -f``, que con un 200 daba por sano un
         servicio con ``ready: false``.
+
+        La comprobación la hace la sonda de ``app.state`` (ver readiness.py):
+        motor y cliente compartidos, ``SELECT 1`` contra el registro y una caché
+        de pocos segundos para que los sondeos no cuesten un viaje cada uno.
         """
-        checks: dict[str, str] = {}
-
-        try:
-            from normarag.indexing.collection import get_client
-
-            client = get_client(settings)
-            exists = client.collection_exists(settings.qdrant_collection)
-            checks["qdrant"] = "ok" if exists else "colección ausente"
-        except Exception as exc:  # noqa: BLE001 - el detalle va al cuerpo
-            checks["qdrant"] = _describe_check_error(exc)
-
-        try:
-            from normarag.ingestion.registry import IngestionRegistry
-
-            IngestionRegistry(settings.postgres_dsn).counts_by_status()
-            checks["registro"] = "ok"
-        except Exception as exc:  # noqa: BLE001
-            checks["registro"] = _describe_check_error(exc)
-
-        listo = all(v == "ok" for v in checks.values())
+        probe: ReadinessProbe = request.app.state.readiness
+        listo, checks = probe.check()
         if not listo:
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return ReadyResponse(ready=listo, version=__version__, checks=checks)

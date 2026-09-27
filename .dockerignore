@@ -1,0 +1,55 @@
+# Contexto de build de la imagen. Sin este fichero, `docker build .` enviaba al
+# daemon el repositorio entero: el .venv (5,7 GB), los modelos y checkpoints
+# locales, los datos y —lo peor— el .env con las credenciales, que habría
+# acabado en una capa si algún COPY lo hubiera alcanzado. El Dockerfile solo
+# copia pyproject.toml, README.md, src/, ui/, scripts/ y evals/.
+
+# Entornos y secretos
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Control de versiones y herramientas
+.git/
+.github/
+.claude/
+.mcp.json
+.ignore
+graft/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Artefactos locales pesados (modelos, checkpoints, datos)
+models/
+checkpoints/
+data/
+*.db
+*.sqlite3
+
+# No forman parte de la imagen
+tests/
+training/
+docs/
+space/
+compose.yaml
+compose.override.yaml
+Makefile
+VALIDATION.md
+LICENSE
+
+# IDE / SO
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

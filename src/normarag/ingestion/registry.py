@@ -3,13 +3,21 @@
 Tabla ``documents``: identificador BOE/arXiv, hash del contenido, estado y
 fechas. Relanzar una ingesta no duplica trabajo: un documento solo se procesa
 si es nuevo, si cambió su hash (consolidación) o si quedó en error.
+
+Tabla ``ingest_runs``: una fila por (fuente, día) con el estado de la ingesta
+de ese boletín. Es la memoria del planificador: sin ella solo sabía encolar
+"hoy", y un día que fallaba al encolar (o un reinicio a la hora justa) se
+perdía para siempre. Con ella, cada ciclo encola todos los días recientes que
+no consten como ingeridos.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from sqlalchemy import DateTime, String, Text, create_engine, func, select
+from sqlalchemy import DateTime, Integer, String, Text, create_engine, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 STATUS_PENDING = "pending"
@@ -23,9 +31,29 @@ STATUS_PARSED = "parsed"
 #: terminal: antes se contaba como éxito y el documento nunca llegaba al índice.
 STATUS_NO_CONTENT = "sin_contenido"
 
+#: Estados de la ingesta de un día (tabla ``ingest_runs``). Solo ``processed``
+#: es terminal; los demás hacen que el planificador vuelva a encolar el día.
+RUN_ENQUEUED = "enqueued"
+RUN_RUNNING = "running"
+RUN_PROCESSED = "processed"
+RUN_ERROR = "error"
+
 
 def _utcnow() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
+
+
+def _as_utc(value: dt.datetime) -> dt.datetime:
+    """Normaliza a UTC con zona: SQLite devuelve naive lo que Postgres da aware."""
+    return value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class RunState:
+    """Estado de la ingesta de un día y su antigüedad, para el planificador."""
+
+    status: str
+    age_seconds: float
 
 
 class Base(DeclarativeBase):
@@ -50,8 +78,26 @@ class DocumentRecord(Base):
     )
 
 
+class IngestRunRecord(Base):
+    """Estado de la ingesta programada de un boletín (fuente + día)."""
+
+    __tablename__ = "ingest_runs"
+
+    source: Mapped[str] = mapped_column(String(16), primary_key=True)
+    run_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), default=RUN_ENQUEUED, index=True)
+    job_id: Mapped[str] = mapped_column(String(64), default="")
+    processed: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    detail: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
 class IngestionRegistry:
-    """Fachada sobre la tabla ``documents`` con las operaciones del pipeline."""
+    """Fachada sobre ``documents`` e ``ingest_runs`` con las operaciones del pipeline."""
 
     def __init__(self, dsn: str) -> None:
         # pool_pre_ping descarta conexiones muertas antes de usarlas: sin él, un
@@ -127,3 +173,72 @@ class IngestionRegistry:
                 .group_by(DocumentRecord.status)
             ).all()
         return {str(status): int(total) for status, total in rows}
+
+    # --- ingesta programada por día (tabla ingest_runs) ----------------------
+
+    def record_run(
+        self,
+        source: str,
+        run_date: dt.date,
+        status: str,
+        *,
+        job_id: str | None = None,
+        processed: int | None = None,
+        errors: int | None = None,
+        detail: str = "",
+    ) -> None:
+        """Crea o actualiza el estado de la ingesta de un día.
+
+        Los campos opcionales a ``None`` conservan el valor anterior: el worker
+        marca ``running`` sin conocer el job id que puso el planificador, y el
+        planificador marca ``enqueued`` sin conocer los contadores del worker.
+        La fecha de actualización se fuerza siempre, también cuando no cambia
+        ningún campo: es lo que mide la antigüedad de un día encolado.
+        """
+        with Session(self._engine) as session:
+            record = session.get(IngestRunRecord, (source, run_date.isoformat()))
+            if record is None:
+                record = IngestRunRecord(source=source, run_date=run_date.isoformat())
+                session.add(record)
+            record.status = status
+            record.detail = detail[:2000]
+            if job_id is not None:
+                record.job_id = job_id
+            if processed is not None:
+                record.processed = processed
+            if errors is not None:
+                record.errors = errors
+            record.updated_at = _utcnow()
+            session.commit()
+
+    def run_statuses(self, source: str, dates: Sequence[dt.date]) -> dict[dt.date, RunState]:
+        """Estado y antigüedad (segundos) de los días dados; los desconocidos no aparecen."""
+        if not dates:
+            return {}
+        claves = {d.isoformat(): d for d in dates}
+        ahora = _utcnow()
+        with Session(self._engine) as session:
+            rows = session.execute(
+                select(IngestRunRecord).where(
+                    IngestRunRecord.source == source,
+                    IngestRunRecord.run_date.in_(list(claves)),
+                )
+            ).scalars()
+            return {
+                claves[row.run_date]: RunState(
+                    status=row.status,
+                    age_seconds=max(0.0, (ahora - _as_utc(row.updated_at)).total_seconds()),
+                )
+                for row in rows
+            }
+
+    def last_successful_run_date(self, source: str) -> dt.date | None:
+        """Último día cuya ingesta terminó bien (informativo; el backfill mira cada día)."""
+        with Session(self._engine) as session:
+            ultimo = session.execute(
+                select(func.max(IngestRunRecord.run_date)).where(
+                    IngestRunRecord.source == source,
+                    IngestRunRecord.status == RUN_PROCESSED,
+                )
+            ).scalar_one_or_none()
+        return dt.date.fromisoformat(ultimo) if ultimo else None
