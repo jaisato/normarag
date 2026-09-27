@@ -17,7 +17,10 @@ Dos decisiones deliberadas:
   programada; una respuesta cacheada no debe sobrevivir a la norma que cita.
 
 Redis ya está en el stack (cola RQ), así que no hay dependencia nueva. Si no
-responde, la caché degrada a no-op: nunca es motivo para no responder.
+responde, la caché degrada a no-op: nunca es motivo para no responder. La
+conexión se reintenta pasado ``RECONNECT_COOLDOWN_SECONDS``: un corte de Redis
+en la primera consulta no puede dejar la caché apagada hasta el siguiente
+reinicio de la API.
 """
 
 from __future__ import annotations
@@ -25,11 +28,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
+from collections.abc import Callable
 from typing import Any
 
 from normarag.config import Settings
 
 logger = logging.getLogger("normarag.generation.cache")
+
+#: Segundos sin volver a intentar conectar tras un fallo de conexión. Evita
+#: pagar el timeout de conexión (1 s) en cada consulta mientras Redis sigue
+#: caído, sin renunciar a la caché para siempre.
+RECONNECT_COOLDOWN_SECONDS = 30.0
 
 
 def cache_key(question: str, settings: Settings, extras: str = "") -> str:
@@ -49,13 +59,19 @@ def cache_key(question: str, settings: Settings, extras: str = "") -> str:
 class AnswerCache:
     """Caché exacta de respuestas con degradación a no-op sin Redis."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self._settings = settings
         self._client: Any = None
         self._unavailable = False
+        self._retry_at = 0.0
+        self._clock = clock
 
     def _redis(self) -> Any | None:
-        if self._unavailable or not self._settings.answer_cache_enabled:
+        if not self._settings.answer_cache_enabled:
+            return None
+        if self._unavailable and self._clock() < self._retry_at:
             return None
         if self._client is None:
             try:
@@ -71,12 +87,15 @@ class AnswerCache:
                 # Redis caído o inaccesible: la caché no puede ser motivo de
                 # fallo ni de latencia extra (timeouts de 1 s).
                 self._unavailable = True
+                self._retry_at = self._clock() + RECONNECT_COOLDOWN_SECONDS
                 self._client = None
                 logger.warning(
                     "Caché de respuestas no disponible (Redis no responde); "
-                    "se genera sin caché"
+                    "se genera sin caché y se reintenta en %.0f s",
+                    RECONNECT_COOLDOWN_SECONDS,
                 )
                 return None
+            self._unavailable = False
         return self._client
 
     def get(self, question: str, extras: str = "") -> dict[str, Any] | None:

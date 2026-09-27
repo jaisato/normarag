@@ -97,6 +97,47 @@ def test_redis_caido_degrada_a_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cache._unavailable is True
 
 
+def test_redis_caido_se_reintenta_tras_el_enfriamiento(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un corte de Redis en la primera consulta no apaga la caché para siempre."""
+    import sys
+    import types
+
+    from normarag.generation import cache as cache_mod
+
+    estado = {"caido": True, "intentos": 0}
+    fake = FakeRedis()
+    modulo = types.ModuleType("redis")
+
+    class _Redis:
+        @staticmethod
+        def from_url(*a, **k):
+            estado["intentos"] += 1
+            if estado["caido"]:
+                raise ConnectionError("Redis no responde")
+            return fake
+
+    modulo.Redis = _Redis  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "redis", modulo)
+
+    ahora = [1000.0]
+    cache = AnswerCache(_settings(), clock=lambda: ahora[0])
+    assert cache.get("q") is None
+    assert estado["intentos"] == 1
+
+    # Dentro del enfriamiento no se reintenta (no se paga el timeout por consulta).
+    estado["caido"] = False
+    ahora[0] += cache_mod.RECONNECT_COOLDOWN_SECONDS / 2
+    assert cache.get("q") is None
+    assert estado["intentos"] == 1
+
+    # Pasado el enfriamiento, reconecta y la caché vuelve a funcionar.
+    ahora[0] += cache_mod.RECONNECT_COOLDOWN_SECONDS
+    cache.set("q", {"answer": "x"})
+    assert estado["intentos"] == 2
+    assert cache._unavailable is False
+    assert cache.get("q") == {"answer": "x"}
+
+
 def test_fallo_de_lectura_no_propaga() -> None:
     cache, fake = _cache_con_fake(_settings())
 
