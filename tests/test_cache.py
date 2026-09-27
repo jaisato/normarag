@@ -146,3 +146,46 @@ def test_fallo_de_lectura_no_propaga() -> None:
 
     fake.get = _revienta  # type: ignore[assignment]
     assert cache.get("q") is None
+
+
+def test_reconexion_concurrente_es_single_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Varios hilos de /ask a la vez: un solo sondeo y un único cliente."""
+    import sys
+    import threading
+    import types
+
+    entrar = threading.Event()
+    soltar = threading.Event()
+    creados: list[FakeRedis] = []
+
+    class _LentoRedis(FakeRedis):
+        def ping(self) -> bool:
+            entrar.set()
+            soltar.wait(timeout=5)
+            return super().ping()
+
+    modulo = types.ModuleType("redis")
+
+    class _Redis:
+        @staticmethod
+        def from_url(*a, **k):
+            fake = _LentoRedis()
+            creados.append(fake)
+            return fake
+
+    modulo.Redis = _Redis  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "redis", modulo)
+
+    cache = AnswerCache(_settings())
+    resultados: list[object] = []
+    sondeador = threading.Thread(target=lambda: resultados.append(cache._redis()))
+    sondeador.start()
+    assert entrar.wait(timeout=5)
+    # Mientras un hilo sondea, los demás no crean clientes ni esperan.
+    otros = [cache._redis() for _ in range(5)]
+    assert otros == [None] * 5
+    soltar.set()
+    sondeador.join(timeout=5)
+    assert len(creados) == 1
+    assert resultados == [creados[0]]
+    assert cache._redis() is creados[0]

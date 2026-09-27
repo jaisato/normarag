@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -67,36 +68,53 @@ class AnswerCache:
         self._unavailable = False
         self._retry_at = 0.0
         self._clock = clock
+        # Serializa el sondeo de conexión: sin él, varios hilos de /ask podían
+        # sondear Redis a la vez, crear clientes que compiten y un fallo tardío
+        # podía sobrescribir con ``None`` un cliente ya válido.
+        self._connect_lock = threading.Lock()
 
     def _redis(self) -> Any | None:
         if not self._settings.answer_cache_enabled:
             return None
+        client = self._client
+        if client is not None:
+            return client
         if self._unavailable and self._clock() < self._retry_at:
             return None
-        if self._client is None:
+        # Single-flight: solo un hilo sondea; el resto trata la caché como no
+        # disponible en vez de esperar (la caché nunca debe añadir latencia).
+        if not self._connect_lock.acquire(blocking=False):
+            return None
+        try:
+            if self._client is not None:
+                return self._client
+            if self._unavailable and self._clock() < self._retry_at:
+                return None
             try:
                 import redis
 
-                self._client = redis.Redis.from_url(
+                candidate = redis.Redis.from_url(
                     self._settings.redis_url,
                     socket_connect_timeout=1,
                     socket_timeout=1,
                 )
-                self._client.ping()
+                candidate.ping()
             except Exception:
                 # Redis caído o inaccesible: la caché no puede ser motivo de
                 # fallo ni de latencia extra (timeouts de 1 s).
                 self._unavailable = True
                 self._retry_at = self._clock() + RECONNECT_COOLDOWN_SECONDS
-                self._client = None
                 logger.warning(
                     "Caché de respuestas no disponible (Redis no responde); "
                     "se genera sin caché y se reintenta en %.0f s",
                     RECONNECT_COOLDOWN_SECONDS,
                 )
                 return None
+            self._client = candidate
             self._unavailable = False
-        return self._client
+            return candidate
+        finally:
+            self._connect_lock.release()
 
     def get(self, question: str, extras: str = "") -> dict[str, Any] | None:
         """Respuesta cacheada para la pregunta, o ``None``."""
