@@ -224,6 +224,15 @@ class Settings(BaseSettings):
     ingest_schedule_enabled: bool = True
     ingest_schedule_hour: int = 6
     ingest_schedule_minute: int = 0
+    #: Días hacia atrás que revisa cada ciclo del planificador: encola todos
+    #: los del intervalo que el registro no da por ingeridos (backfill acotado).
+    #: Antes solo se encolaba el día en curso, y un fallo de Redis o un
+    #: reinicio a la hora justa perdía ese boletín para siempre.
+    ingest_backfill_days: int = 7
+    #: Horas tras las que un día encolado/en curso sin resultado se vuelve a
+    #: encolar (el job se perdió o el worker murió a medias). La ingesta es
+    #: idempotente, así que reencolar de más solo cuesta trabajo, no datos.
+    ingest_requeue_after_hours: int = 6
     arxiv_base_url: str = "https://export.arxiv.org/api/query"
 
     # --- Evaluación ---------------------------------------------------------

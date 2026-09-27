@@ -1,0 +1,139 @@
+"""Tests del encolado RQ y del job de ingesta (sin Redis: cola doble)."""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import pytest
+
+from normarag.config import get_settings
+from normarag.ingestion import worker
+from normarag.ingestion.registry import RUN_ERROR, RUN_PROCESSED, IngestionRegistry
+
+
+def test_enqueue_lleva_reintentos_y_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un fallo transitorio (BOE o Postgres caídos un rato) ya no deja el job en failed."""
+    import redis
+    import rq
+
+    capturado: dict = {}
+
+    class FakeQueue:
+        def __init__(self, name: str, connection=None) -> None:
+            capturado["queue"] = name
+
+        def enqueue(self, f, *args, **kwargs):
+            capturado["f"], capturado["args"], capturado["kwargs"] = f, args, kwargs
+
+            class Job:
+                id = "job-77"
+
+            return Job()
+
+    monkeypatch.setattr(redis.Redis, "from_url", classmethod(lambda cls, url: object()))
+    monkeypatch.setattr(rq, "Queue", FakeQueue)
+
+    job_id = worker.enqueue_ingest("boe", date_iso="2026-08-20", sections=["1", "3"])
+
+    assert job_id == "job-77"
+    assert capturado["queue"] == worker.QUEUE_NAME
+    assert capturado["f"] is worker.ingest_job
+    assert capturado["args"] == ("boe", "2026-08-20", None, ["1", "3"], None, False)
+    assert capturado["kwargs"]["job_timeout"] == 3600
+    retry = capturado["kwargs"]["retry"]
+    assert isinstance(retry, rq.Retry)
+    assert retry.max == 3
+    assert retry.intervals == [60, 300, 900]
+
+
+@pytest.fixture()
+def registro(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IngestionRegistry:
+    dsn = f"sqlite:///{tmp_path / 'registro.db'}"
+    monkeypatch.setenv("NORMARAG_POSTGRES_DSN", dsn)
+    get_settings.cache_clear()
+    return IngestionRegistry(dsn)
+
+
+def _pipeline_falso(
+    monkeypatch: pytest.MonkeyPatch, resultado=None, error: Exception | None = None
+):
+    llamadas: list[tuple] = []
+
+    def _run(source, date_iso, **kwargs):
+        llamadas.append((source, date_iso, kwargs))
+        if error is not None:
+            raise error
+        return resultado
+
+    monkeypatch.setattr("normarag.ingestion.pipeline.run_ingest_sync", _run)
+    return llamadas
+
+
+def test_el_job_anota_el_dia_como_ingerido(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    informe = {"source": "boe", "processed": 4, "errors": 0, "error_ids": []}
+    llamadas = _pipeline_falso(monkeypatch, informe)
+    assert worker.ingest_job("boe", "2026-08-20", sections=["1"]) == informe
+    assert llamadas[0][2]["sections"] == ["1"]
+    estado = registro.run_statuses("boe", [dt.date(2026, 8, 20)])[dt.date(2026, 8, 20)]
+    assert estado.status == RUN_PROCESSED
+    assert registro.last_successful_run_date("boe") == dt.date(2026, 8, 20)
+
+
+def test_un_domingo_sin_boletin_cuenta_como_ingerido(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    """Cero documentos y cero errores es un día hecho: el backfill no vuelve sobre él."""
+    _pipeline_falso(monkeypatch, {"source": "boe", "processed": 0, "errors": 0})
+    worker.ingest_job("boe", "2026-08-23")
+    assert registro.run_statuses("boe", [dt.date(2026, 8, 23)])[dt.date(2026, 8, 23)].status == (
+        RUN_PROCESSED
+    )
+
+
+def test_documentos_con_error_dejan_el_dia_pendiente(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    """El pipeline no revienta por un documento; el día debe reencolarse igualmente."""
+    _pipeline_falso(
+        monkeypatch,
+        {"source": "boe", "processed": 3, "errors": 1, "error_ids": ["BOE-A-2026-1"]},
+    )
+    worker.ingest_job("boe", "2026-08-20")
+    estado = registro.run_statuses("boe", [dt.date(2026, 8, 20)])[dt.date(2026, 8, 20)]
+    assert estado.status == RUN_ERROR
+    assert registro.last_successful_run_date("boe") is None
+
+
+def test_un_job_que_revienta_anota_el_error_y_lo_propaga(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    """Propagar es lo que activa el Retry de RQ; anotar, lo que ve el planificador."""
+    _pipeline_falso(monkeypatch, error=ConnectionError("boe.es no responde"))
+    with pytest.raises(ConnectionError):
+        worker.ingest_job("boe", "2026-08-20")
+    assert registro.run_statuses("boe", [dt.date(2026, 8, 20)])[dt.date(2026, 8, 20)].status == (
+        RUN_ERROR
+    )
+
+
+def test_las_ingestas_sin_dia_no_se_anotan(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    _pipeline_falso(monkeypatch, {"source": "arxiv", "processed": 2, "errors": 0})
+    worker.ingest_job("arxiv", None, query="rag")
+    worker.ingest_job("boe", None)
+    assert registro.last_successful_run_date("arxiv") is None
+    assert registro.last_successful_run_date("boe") is None
+
+
+def test_un_registro_inaccesible_no_altera_el_resultado_del_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NORMARAG_POSTGRES_DSN", "postgresql+psycopg://x:y@host.invalido:1/db")
+    get_settings.cache_clear()
+    informe = {"source": "boe", "processed": 1, "errors": 0}
+    _pipeline_falso(monkeypatch, informe)
+    assert worker.ingest_job("boe", "2026-08-20") == informe

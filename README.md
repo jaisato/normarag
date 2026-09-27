@@ -171,8 +171,11 @@ make up                       # docker compose up -d --build
 curl -s http://localhost:8010/ready
 
 # 4. La ingesta diaria es automática: el servicio "scheduler" encola cada día
-#    a las 06:00 el boletín del día (NORMARAG_INGEST_SCHEDULE_*). Lo de abajo
-#    es para poblar el corpus inicial o traer normas concretas.
+#    a las 06:00 el boletín del día (NORMARAG_INGEST_SCHEDULE_*) y, con él,
+#    cualquier día de la última semana que el registro (tabla ingest_runs)
+#    no dé por ingerido: un fallo de Redis o un reinicio a la hora justa ya no
+#    pierde un boletín. Los jobs se encolan con reintentos (RQ Retry). Lo de
+#    abajo es para poblar el corpus inicial o traer normas concretas.
 
 # 4a. Ingerir las normas de referencia en su versión VIGENTE (consolidada)
 docker compose exec api python -m normarag.ingestion.run --source boe --consolidated \
@@ -279,6 +282,9 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_CHUNK_MIN_CHARS` / `MAX_CHARS` | `800` / `1750` | Tamaño del texto **indexado** (cuerpo + cabecera) |
 | `NORMARAG_BOE_SECTIONS` | `["1"]` | Secciones del sumario BOE a ingerir |
 | `NORMARAG_BOE_DOWNLOAD_CONCURRENCY` | `5` | Descargas simultáneas del XML de documento |
+| `NORMARAG_INGEST_SCHEDULE_ENABLED` / `HOUR` / `MINUTE` | `true` / `6` / `0` | Planificador de la ingesta diaria (deshabilitado, el proceso queda en espera) |
+| `NORMARAG_INGEST_BACKFILL_DAYS` | `7` | Días hacia atrás que cada ciclo revisa y encola si el registro no los da por ingeridos |
+| `NORMARAG_INGEST_REQUEUE_AFTER_HOURS` | `6` | Horas tras las que un día encolado sin resultado se vuelve a encolar |
 | `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (nightly) |
 
 Puertos del host: **todos** se publican en `127.0.0.1` por defecto, incluidos
