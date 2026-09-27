@@ -34,8 +34,9 @@ fuente de verdad, es un índice reconstruible.
 
 - Reindexar con otro modelo de embeddings = recorrer MinIO/Postgres y repoblar
   Qdrant; no hay dependencia de las fuentes externas.
-- En local, el almacén de crudos es el sistema de ficheros (`data/raw`);
-  el backend MinIO está marcado como TODO(jairo) en `ingestion/storage.py`
-  para no añadir boto3 a las deps core mínimas.
+- En local, el almacén de crudos es el sistema de ficheros (`data/raw`); el
+  backend MinIO de `ingestion/storage.py` se activa con
+  `NORMARAG_RAW_STORE_BACKEND=minio` y vive en el grupo opcional `s3`, para no
+  añadir boto3 a las deps core mínimas.
 - Snapshots de Qdrant hacia MinIO: TODO(jairo) (programados, con restore
   documentado).
