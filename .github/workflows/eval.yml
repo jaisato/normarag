@@ -5,8 +5,8 @@
 #   - generación: abstención y citas verificadas (determinista) y, opcionalmente,
 #     RAGAS con juez configurable.
 #
-# Corre en el runner self-hosted con GPU (stack local levantado) bajo demanda y
-# cada noche.
+# Corre en el runner self-hosted con GPU (stack local levantado). De momento solo
+# bajo demanda: la ejecución nocturna está desactivada hasta registrar ese runner.
 name: eval
 
 # Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
@@ -29,8 +29,11 @@ on:
         description: "Ejecutar además RAGAS (lento, requiere juez)"
         type: boolean
         default: false
-  schedule:
-    - cron: "0 3 * * *"  # nightly 03:00 UTC
+  # Sin ejecución nocturna: aún no hay runner [self-hosted, gpu] registrado y el
+  # job programado esperaba en cola 24 h hasta cancelarse cada noche. Cuando el
+  # runner exista (ver README > CI/CD), reactívala descomentando:
+  # schedule:
+  #   - cron: "0 3 * * *"  # nightly 03:00 UTC
 
 jobs:
   retrieval-gate:
