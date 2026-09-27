@@ -252,6 +252,7 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
 | `NORMARAG_REQUIRE_EXTRAS` | `false` (`true` en la imagen) | Falla el arranque si falta un grupo opcional que la configuración da por activo |
 | `NORMARAG_PRELOAD_MODELS` | `false` | Carga embeddings y reranker en el arranque, no en la primera petición |
+| `NORMARAG_READY_CACHE_TTL_SECONDS` | `5` | Segundos que `/ready` reutiliza su último resultado (recursos compartidos, `SELECT 1`) |
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO (crudos; backend `TODO(jairo)`) |

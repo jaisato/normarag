@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     #: la caché de modelos en un volumen (compose) son segundos; sin caché, la
     #: descarga inicial puede exceder la ventana del smoke test del despliegue.
     preload_models: bool = False
+    #: Segundos que ``/ready`` reutiliza su último resultado. El HEALTHCHECK, el
+    #: smoke test y cualquier orquestador sondean a la vez: con la caché, cada
+    #: ventana cuesta un solo viaje a Postgres y a Qdrant. 0 la desactiva.
+    ready_cache_ttl_seconds: float = 5.0
 
     # --- Almacenamiento ----------------------------------------------------
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).
