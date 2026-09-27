@@ -51,8 +51,11 @@ jobs:
         with:
           context: .
           push: true
+          # El conjunto de producción completo (es el ARG por defecto del
+          # Dockerfile; explícito aquí para que un cambio se vea en el diff).
+          # Solo embed-cpu dejaba la API sin cuota, sin /metrics y sin reranker.
           build-args: |
-            EXTRAS=embed-cpu
+            EXTRAS=embed-cpu,ratelimit,obs,rerank
           tags: |
             ${{ env.IMAGE }}:${{ github.ref_name }}
             ${{ env.IMAGE }}:latest

@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
     #: ocupa un hilo del threadpool: solo para desarrollo.
     allow_inline_ingest: bool = False
+    #: Exige en el arranque los grupos opcionales que la configuración da por
+    #: activos (``ratelimit``, ``obs``, ``rerank`` y el backend de embeddings).
+    #: En desarrollo, ``False``: cada pieza ausente degrada con un aviso. En la
+    #: imagen Docker, ``True``: una API pública sin cuota ni reranker por un
+    #: ``EXTRAS`` incompleto es un error de despliegue, no un modo degradado.
+    require_extras: bool = False
 
     # --- Almacenamiento ----------------------------------------------------
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).

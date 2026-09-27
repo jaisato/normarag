@@ -114,18 +114,26 @@ services:
     build:
       context: .
       args:
-        # Solo el backend de embeddings que la API usa realmente. Antes se
-        # instalaban embed-cpu y embed-gpu a la vez: onnxruntime *y* torch en la
-        # misma imagen, varios GB para usar uno de los dos.
-        EXTRAS: ${API_EXTRAS:-embed-cpu}
+        # Grupos opcionales de la imagen compartida por api, worker y scheduler.
+        # El conjunto de producción completo: con solo embed-cpu la API quedaba
+        # sin cuota, sin /metrics y sin reranker, y cada ausencia se callaba
+        # (api/extras.py lo convierte ahora en un fallo de arranque). embed-gpu
+        # sigue fuera: onnxruntime y torch a la vez son varios GB para usar uno.
+        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
     # La imagen que publica docker.yml. NORMARAG_IMAGE permite usar otro
     # registro o namespace (la comparten api, worker y scheduler).
     image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
     environment:
       <<: *app-env
-    # Único servicio expuesto fuera de loopback (detrás de Traefik en el VPS).
+      # De qué proxies acepta uvicorn X-Forwarded-For (la IP del cliente que
+      # ve la cuota). Loopback por defecto; en el VPS, la IP o la red de
+      # Traefik. Nunca "*": con el puerto publicado, cualquiera falsea su IP.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    # Solo loopback por defecto: Traefik (en la misma red Docker) llega al
+    # puerto 8000 del contenedor sin pasar por aquí, y el smoke test del
+    # despliegue usa localhost. API_BIND=0.0.0.0 lo abre si de verdad hace falta.
     ports:
-      - "8010:8000"
+      - "${API_BIND:-127.0.0.1}:8010:8000"
     volumes:
       - app-data:/app/data
     depends_on:
@@ -149,7 +157,10 @@ services:
     build:
       context: .
       args:
-        EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
+        # La misma imagen que la API: comparten etiqueta, así que el worker no
+        # es "más ligero" por declarar menos grupos (y la imagen se almacena
+        # una sola vez en disco).
+        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
     image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
     command: ["python", "-m", "normarag.ingestion.worker"]
     # La imagen trae un HEALTHCHECK que consulta /ready, pero el worker no
@@ -183,7 +194,7 @@ services:
         # EXTRAS distintos haría que el último build pisara la imagen de los
         # otros. El planificador solo encola, pero el peso extra es de la
         # imagen compartida, no de este servicio.
-        EXTRAS: ${WORKER_EXTRAS:-embed-cpu}
+        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
     image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
     command: ["python", "-m", "normarag.ingestion.scheduler"]
     environment:
@@ -210,8 +221,9 @@ services:
     environment:
       NORMARAG_API_URL: http://api:8000
       GRADIO_SERVER_NAME: 0.0.0.0
+    # Mismo criterio que la API: loopback salvo que se abra a propósito.
     ports:
-      - "7860:7860"
+      - "${UI_BIND:-127.0.0.1}:7860:7860"
     depends_on:
       - api
     restart: unless-stopped

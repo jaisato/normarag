@@ -34,6 +34,7 @@ from normarag.api.deps import (
     get_retriever,
     require_admin_key,
 )
+from normarag.api.extras import ensure_extras
 from normarag.api.schemas import (
     AskRequest,
     AskResponse,
@@ -126,6 +127,9 @@ def _describe_check_error(exc: Exception) -> str:
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Crea la aplicación (factory: facilita tests con dependency_overrides)."""
     settings = settings or get_settings()
+    # Antes de construir nada: en producción, un grupo opcional ausente es un
+    # fallo de arranque (ver api/extras.py), no un aviso enterrado en el log.
+    ensure_extras(settings)
     app = FastAPI(
         title="NormaRAG API",
         version=__version__,

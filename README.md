@@ -250,6 +250,7 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_DOCS_ENABLED` | `true` | Expone `/docs`, `/redoc` y `/openapi.json` |
 | `NORMARAG_METRICS_ENABLED` | `true` | Expone `/metrics` en formato Prometheus (grupo `obs`) |
 | `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
+| `NORMARAG_REQUIRE_EXTRAS` | `false` (`true` en la imagen) | Falla el arranque si falta un grupo opcional que la configuración da por activo |
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO (crudos; backend `TODO(jairo)`) |
@@ -278,11 +279,15 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_BOE_DOWNLOAD_CONCURRENCY` | `5` | Descargas simultáneas del XML de documento |
 | `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (nightly) |
 
-Puertos del host: API **8010** y Gradio **7860** son los únicos expuestos.
-Qdrant **6333**, Postgres **5433**, MinIO **9000/9001** y Redis **6379** se
-publican solo en `127.0.0.1`: Redis sin contraseña junto al worker RQ es una vía
-de ejecución remota de código, así que los servicios de datos no salen de
-loopback y todos exigen credenciales (`make secrets`).
+Puertos del host: **todos** se publican en `127.0.0.1` por defecto, incluidos
+la API (**8010**) y Gradio (**7860**); `API_BIND` y `UI_BIND` en el `.env` los
+abren a otra interfaz si hace falta. Qdrant **6333**, Postgres **5433**, MinIO
+**9000/9001** y Redis **6379** no tienen esa opción: Redis sin contraseña junto
+al worker RQ es una vía de ejecución remota de código, así que los servicios de
+datos no salen de loopback y todos exigen credenciales (`make secrets`).
+Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
+de la imagen) y `FORWARDED_ALLOW_IPS` (proxies de confianza para
+`X-Forwarded-For`), ambas descritas en [Despliegue](#despliegue-a-producción).
 
 ## Evaluación
 
@@ -423,6 +428,40 @@ services:
 
 Flujo: el tag `v*` publica la imagen en GHCR (`docker.yml`) y `deploy-vps.yml`
 hace `compose pull && up -d` por SSH + smoke test de `/health`.
+
+### Extras de la imagen y cabeceras de proxy
+
+La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank`** (valor
+por defecto del `Dockerfile`, de `IMAGE_EXTRAS` en `compose.yaml` y del
+`build-args` de `docker.yml`). Durante meses se construyó solo con `embed-cpu`
+y nadie lo notó, porque cada grupo ausente degrada en silencio:
+
+| Grupo | Aporta | Sin él |
+|---|---|---|
+| `embed-cpu` | e5 + BM25 vía FastEmbed | no hay búsqueda |
+| `ratelimit` | `slowapi` | `/search` y `/ask` anónimos **sin cuota** |
+| `obs` | `prometheus-client` | sin `/metrics` |
+| `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
+
+Por eso la imagen lleva **`NORMARAG_REQUIRE_EXTRAS=true`**: si la configuración
+da por activa una capacidad (`RATE_LIMIT_ENABLED`, `METRICS_ENABLED`,
+`RERANK_ENABLED`, el backend de embeddings) y su grupo no está instalado, la
+API **no arranca** y el mensaje lista lo que falta. En desarrollo (`false`) se
+conserva la degradación elegante.
+
+Dos ajustes de red que antes estaban fijos en la imagen:
+
+- **`FORWARDED_ALLOW_IPS`** (por defecto `127.0.0.1`): de qué proxies acepta
+  uvicorn `X-Forwarded-For`, que es la IP que ve la cuota por IP. Antes el
+  `CMD` llevaba `--forwarded-allow-ips "*"`, y con el puerto publicado
+  cualquier cliente podía falsear su IP. En el VPS, con Traefik en la red de
+  compose, pon en el `.env` la IP o la red del proxy, p. ej.
+  `FORWARDED_ALLOW_IPS=172.16.0.0/12`. Sin esto la cuota sigue activa, pero
+  cuenta a todos los clientes como uno solo (la IP de Traefik).
+- **`API_BIND`** (por defecto `127.0.0.1`): interfaz del host en la que se
+  publica `8010`. Traefik alcanza el puerto `8000` del contenedor por la red de
+  compose y el smoke test del despliegue usa `localhost`, así que no hace falta
+  abrirlo; `API_BIND=0.0.0.0` lo hace explícito si de verdad se quiere.
 
 ### Hugging Face Space
 
