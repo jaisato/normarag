@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     #: imagen Docker, ``True``: una API pública sin cuota ni reranker por un
     #: ``EXTRAS`` incompleto es un error de despliegue, no un modo degradado.
     require_extras: bool = False
+    #: Carga embeddings y reranker en el arranque (lifespan) en vez de en la
+    #: primera petición. El proceso no acepta tráfico hasta tenerlos, así que
+    #: ``/ready`` no da verde con los modelos a medio cargar y la primera
+    #: consulta no paga decenas de segundos. Cuesta arranques más largos: con
+    #: la caché de modelos en un volumen (compose) son segundos; sin caché, la
+    #: descarga inicial puede exceder la ventana del smoke test del despliegue.
+    preload_models: bool = False
 
     # --- Almacenamiento ----------------------------------------------------
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).

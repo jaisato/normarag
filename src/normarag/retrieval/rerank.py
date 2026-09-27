@@ -162,6 +162,14 @@ class CrossEncoderReranker:
                     exc_info=True,
                 )
 
+    def warmup(self) -> None:
+        """Carga el modelo ahora (arranque con ``NORMARAG_PRELOAD_MODELS``).
+
+        Si no está disponible no falla: deja el fallback preparado, igual que
+        haría la primera búsqueda.
+        """
+        self._load()
+
     def _pair_text(self, payload: dict[str, object]) -> str:
         """Texto del pasaje que se compara con la consulta.
 

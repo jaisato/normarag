@@ -251,6 +251,7 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_METRICS_ENABLED` | `true` | Expone `/metrics` en formato Prometheus (grupo `obs`) |
 | `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
 | `NORMARAG_REQUIRE_EXTRAS` | `false` (`true` en la imagen) | Falla el arranque si falta un grupo opcional que la configuración da por activo |
+| `NORMARAG_PRELOAD_MODELS` | `false` | Carga embeddings y reranker en el arranque, no en la primera petición |
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO (crudos; backend `TODO(jairo)`) |
@@ -462,6 +463,13 @@ Dos ajustes de red que antes estaban fijos en la imagen:
   publica `8010`. Traefik alcanza el puerto `8000` del contenedor por la red de
   compose y el smoke test del despliegue usa `localhost`, así que no hace falta
   abrirlo; `API_BIND=0.0.0.0` lo hace explícito si de verdad se quiere.
+
+Carga de modelos: el backend de embeddings y el reranker se cargan de forma
+perezosa **bajo cerrojo** (una sola copia por proceso aunque lleguen peticiones
+simultáneas en frío). Con `NORMARAG_PRELOAD_MODELS=true` se cargan en el
+arranque y el proceso no acepta tráfico hasta tenerlos; compose monta el
+volumen `model-cache` en `/home/appuser/.cache` (`HF_HOME`,
+`FASTEMBED_CACHE_PATH`) para que recrear el contenedor no vuelva a descargarlos.
 
 ### Hugging Face Space
 

@@ -71,7 +71,11 @@ COPY --chown=appuser:appgroup ui ./ui
 COPY --chown=appuser:appgroup scripts ./scripts
 COPY --chown=appuser:appgroup evals ./evals
 
-RUN mkdir -p /app/data && chown -R appuser:appgroup /app/data
+# /app/data: datos locales. /home/appuser/.cache: modelos descargados (HF y
+# FastEmbed); compose lo monta como volumen para que un despliegue (que recrea
+# el contenedor) no vuelva a bajar varios GB de modelos en cada arranque.
+RUN mkdir -p /app/data /home/appuser/.cache \
+    && chown -R appuser:appgroup /app/data /home/appuser/.cache
 
 USER appuser
 # NORMARAG_REQUIRE_EXTRAS: en esta imagen, una capacidad activa en la
@@ -83,7 +87,9 @@ USER appuser
 # (p. ej. FORWARDED_ALLOW_IPS=172.16.0.0/12 en el .env del VPS).
 ENV PYTHONUNBUFFERED=1 \
     NORMARAG_REQUIRE_EXTRAS=true \
-    FORWARDED_ALLOW_IPS=127.0.0.1
+    FORWARDED_ALLOW_IPS=127.0.0.1 \
+    HF_HOME=/home/appuser/.cache/huggingface \
+    FASTEMBED_CACHE_PATH=/home/appuser/.cache/fastembed
 
 EXPOSE 8000
 

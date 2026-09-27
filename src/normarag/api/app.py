@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import Annotated
 
@@ -24,7 +25,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 
 from normarag import __version__
-from normarag.api import ratelimit
+from normarag.api import deps, ratelimit
 from normarag.api.deps import (
     GeneratorLike,
     IngestRunnerLike,
@@ -130,10 +131,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Antes de construir nada: en producción, un grupo opcional ausente es un
     # fallo de arranque (ver api/extras.py), no un aviso enterrado en el log.
     ensure_extras(settings)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.preload_models:
+            # En un hilo: la carga es síncrona y larga, y aunque aún no hay
+            # tráfico, no conviene bloquear el bucle de eventos del arranque.
+            logger.info("Precargando modelos de embeddings y reranker...")
+            with observe_span("preload_models"):
+                await run_in_threadpool(deps.preload_models, settings)
+            logger.info("Modelos precargados")
+        yield
+
     app = FastAPI(
         title="NormaRAG API",
         version=__version__,
         description="RAG normativo con búsqueda híbrida (Qdrant), reranking y citas verificables",
+        lifespan=lifespan,
         # La documentación interactiva describe la superficie completa de la API,
         # /admin incluido: conviene poder apagarla en un despliegue público.
         docs_url="/docs" if settings.docs_enabled else None,

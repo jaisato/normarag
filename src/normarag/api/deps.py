@@ -107,6 +107,20 @@ def get_generator(settings: Annotated[Settings, Depends(get_settings)]) -> Gener
     return _generator_singleton
 
 
+def preload_models(settings: Settings) -> None:
+    """Construye el retriever singleton y carga sus modelos (arranque).
+
+    Es la misma instancia que servirán después las peticiones: no se carga
+    nada dos veces. Un fallo aquí sube y aborta el arranque a propósito: es
+    preferible a un proceso que acepta tráfico y responde 500 a la primera
+    consulta.
+    """
+    retriever = get_retriever(settings)
+    warm = getattr(retriever, "warmup", None)
+    if callable(warm):
+        warm()
+
+
 def reset_singletons() -> None:
     """Descarta los singletons de proceso (aislamiento entre tests)."""
     global _retriever_singleton, _generator_singleton

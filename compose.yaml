@@ -129,6 +129,10 @@ services:
       # ve la cuota). Loopback por defecto; en el VPS, la IP o la red de
       # Traefik. Nunca "*": con el puerto publicado, cualquiera falsea su IP.
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # Carga los modelos en el arranque en vez de en la primera consulta.
+      # Opcional: alarga el arranque (segundos con la caché de abajo; minutos
+      # la primera vez, cuando aún hay que descargarlos).
+      NORMARAG_PRELOAD_MODELS: ${NORMARAG_PRELOAD_MODELS:-false}
     # Solo loopback por defecto: Traefik (en la misma red Docker) llega al
     # puerto 8000 del contenedor sin pasar por aquí, y el smoke test del
     # despliegue usa localhost. API_BIND=0.0.0.0 lo abre si de verdad hace falta.
@@ -136,6 +140,9 @@ services:
       - "${API_BIND:-127.0.0.1}:8010:8000"
     volumes:
       - app-data:/app/data
+      # Modelos descargados (e5, BM25, reranker). Sin volumen, cada despliegue
+      # recreaba el contenedor y volvía a bajar varios GB en el arranque.
+      - model-cache:/home/appuser/.cache
     depends_on:
       postgres:
         condition: service_healthy
@@ -171,6 +178,7 @@ services:
       <<: *app-env
     volumes:
       - app-data:/app/data
+      - model-cache:/home/appuser/.cache
     depends_on:
       postgres:
         condition: service_healthy
@@ -249,4 +257,5 @@ volumes:
   pg-data:
   minio-data:
   app-data:
+  model-cache:
   ollama-data:

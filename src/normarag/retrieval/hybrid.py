@@ -61,6 +61,19 @@ class HybridRetriever:
 
             self._embedder = build_embedder(self._settings)
 
+    def warmup(self) -> None:
+        """Construye el cliente y carga embeddings y reranker de antemano.
+
+        Lo llama el arranque de la API con ``NORMARAG_PRELOAD_MODELS=true``: la
+        primera consulta deja de pagar la carga de los modelos (decenas de
+        segundos en CPU) y el proceso no acepta tráfico hasta tenerlos.
+        """
+        self._ensure_ready()
+        warm = getattr(self._embedder, "warmup", None)
+        if callable(warm):
+            warm()
+        self._reranker.warmup()
+
     def search(
         self,
         query: str,

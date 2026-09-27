@@ -14,6 +14,7 @@ librerías: los imports pesados viven dentro de los métodos.
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -49,6 +50,15 @@ class Embedder(ABC):
     def embed_query(self, text: str) -> tuple[list[float], SparseVectorData]:
         """Genera el embedding de una consulta (lado búsqueda)."""
 
+    def warmup(self) -> None:  # noqa: B027 - no-op a propósito, no abstracto
+        """Carga los modelos ahora, en vez de en la primera petición.
+
+        Lo usa el arranque de la API (``NORMARAG_PRELOAD_MODELS``) para que la
+        primera consulta no pague la carga y ``/ready`` no dé verde antes de
+        tiempo. Por defecto no hace nada: un backend sin estado perezoso no
+        necesita calentarse.
+        """
+
 
 class FastEmbedBackend(Embedder):
     """Backend CPU/ONNX: e5 (denso, con prefijos) + BM25 (sparse) vía FastEmbed."""
@@ -57,22 +67,41 @@ class FastEmbedBackend(Embedder):
         self._settings = settings
         self._dense_model: Any = None
         self._sparse_model: Any = None
+        # El backend vive dentro del retriever singleton, compartido por los
+        # hilos del threadpool de la API. La carga perezosa sin cerrojo tenía
+        # dos fallos en frío con peticiones simultáneas: dos hilos cargaban
+        # e5-large a la vez (el doble de memoria en un contenedor de 6 GB), y
+        # como el modelo denso se asignaba antes que el disperso, un segundo
+        # hilo veía el denso listo, se saltaba la carga y fallaba con el
+        # disperso aún a None (500 en la petición).
+        self._lock = threading.Lock()
+        self._loaded = False
 
     def _ensure_models(self) -> None:
-        if self._dense_model is not None:
+        if self._loaded:
             return
-        # Import lazy: fastembed solo es necesario si se usa este backend.
-        from fastembed import SparseTextEmbedding, TextEmbedding
+        with self._lock:
+            if self._loaded:  # doble comprobación bajo cerrojo
+                return
+            # Import lazy: fastembed solo es necesario si se usa este backend.
+            from fastembed import SparseTextEmbedding, TextEmbedding
 
-        self._dense_model = TextEmbedding(model_name=self._settings.dense_model)
-        try:
-            self._sparse_model = SparseTextEmbedding(
-                model_name=self._settings.sparse_model,
-                language=self._settings.sparse_language,
-            )
-        except TypeError:
-            # Modelos sparse que no aceptan "language" (p. ej. SPLADE).
-            self._sparse_model = SparseTextEmbedding(model_name=self._settings.sparse_model)
+            dense = TextEmbedding(model_name=self._settings.dense_model)
+            try:
+                sparse = SparseTextEmbedding(
+                    model_name=self._settings.sparse_model,
+                    language=self._settings.sparse_language,
+                )
+            except TypeError:
+                # Modelos sparse que no aceptan "language" (p. ej. SPLADE).
+                sparse = SparseTextEmbedding(model_name=self._settings.sparse_model)
+            # Se publican los dos a la vez y la bandera al final: ningún hilo
+            # puede ver un backend a medio cargar.
+            self._dense_model, self._sparse_model = dense, sparse
+            self._loaded = True
+
+    def warmup(self) -> None:
+        self._ensure_models()
 
     def embed_passages(self, texts: Sequence[str]) -> EmbeddedBatch:
         self._ensure_models()
@@ -101,18 +130,26 @@ class BgeM3Backend(Embedder):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._model: Any = None
+        # Mismo cerrojo que en FastEmbedBackend: un solo modelo por proceso.
+        self._lock = threading.Lock()
 
     def _ensure_model(self) -> None:
         if self._model is not None:
             return
-        # Import lazy: FlagEmbedding (torch) solo si se usa este backend.
-        from FlagEmbedding import BGEM3FlagModel
+        with self._lock:
+            if self._model is not None:
+                return
+            # Import lazy: FlagEmbedding (torch) solo si se usa este backend.
+            from FlagEmbedding import BGEM3FlagModel
 
-        model_name = self._settings.dense_model
-        if "e5" in model_name:
-            # El backend BGE-M3 ignora el modelo e5 configurado para fastembed.
-            model_name = "BAAI/bge-m3"
-        self._model = BGEM3FlagModel(model_name, use_fp16=True)
+            model_name = self._settings.dense_model
+            if "e5" in model_name:
+                # El backend BGE-M3 ignora el modelo e5 configurado para fastembed.
+                model_name = "BAAI/bge-m3"
+            self._model = BGEM3FlagModel(model_name, use_fp16=True)
+
+    def warmup(self) -> None:
+        self._ensure_model()
 
     @staticmethod
     def _lexical_to_sparse(weights: dict[str, float]) -> SparseVectorData:
