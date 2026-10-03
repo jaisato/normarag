@@ -1,0 +1,5 @@
+# Etiquetas de runners self-hosted que actionlint no conoce de serie.
+# eval.yml corre en [self-hosted, gpu] (runner aún por registrar, ver README).
+self-hosted-runner:
+  labels:
+    - gpu

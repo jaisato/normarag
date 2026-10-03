@@ -40,7 +40,9 @@ jobs:
   retrieval-gate:
     runs-on: [self-hosted, gpu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Instalar dependencias (core + dev + embeddings CPU)
         run: pip install -e ".[dev,embed-cpu]"
@@ -81,7 +83,7 @@ jobs:
           NORMARAG_QDRANT_URL: http://localhost:6333
         run: python scripts/eval_retrieval.py --ablations | tee ablations.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: ablations
@@ -92,7 +94,9 @@ jobs:
     needs: retrieval-gate
     runs-on: [self-hosted, gpu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Instalar dependencias (con el grupo de evaluación)
         run: pip install -e ".[dev,embed-cpu,eval]"
@@ -108,7 +112,7 @@ jobs:
             --out generacion.jsonl \
             ${{ github.event.inputs.ragas == 'true' && '--ragas' || '' }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: muestras-generacion

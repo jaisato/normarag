@@ -1,0 +1,18 @@
+# Mantiene al día los SHAs de las acciones ancladas en .github/workflows/*.yml
+# (Dependabot actualiza el SHA y el comentario con la versión a la vez). Los
+# workflows reutilizables de jaisato/.github se invocan por rama (@main) y no
+# los toca. Las dependencias Python siguen sin fijar (rangos en pyproject).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns: ["*"]
