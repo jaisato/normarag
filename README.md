@@ -4,7 +4,8 @@
 > desde su API pública de datos abiertos, indexa cada artículo en Qdrant con
 > búsqueda **híbrida** (densa + dispersa, fusión RRF en servidor) y **reranking
 > cross-encoder**, responde con citas `[BOE-A-AAAA-NNNNN, art. N]` y se evalúa
-> con métricas de recuperación como gate de CI y RAGAS bajo demanda.
+> con métricas de recuperación con umbrales (quality gate) y RAGAS, ambos bajo
+> demanda.
 
 [![ci](https://github.com/jaisato/normarag/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/normarag/actions/workflows/ci.yml)
 [![licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
@@ -41,8 +42,8 @@ flowchart LR
     RR --> GEN[LiteLLM<br/>Ollama qwen3:8b por defecto<br/>citas obligatorias]
     GEN --> API
   end
-  EVAL[evals/golden.jsonl<br/>hit@k - MRR - nDCG@10] -.gate CI.-> RET
-  RAGAS[RAGAS bajo demanda<br/>juez configurable] -.eval.yml.-> API
+  EVAL[evals/golden.jsonl<br/>hit@k - MRR - nDCG@10] -.->|gate manual: eval.yml| RET
+  RAGAS[RAGAS opcional<br/>juez configurable] -.->|eval.yml con RAGAS| API
 ```
 
 \* En local los crudos van a `data/raw`; en Docker/producción, al bucket de
@@ -309,7 +310,9 @@ Dos niveles, con dos velocidades:
 1. **Métricas de recuperación puras** (`hit@k`, `MRR`, `nDCG@10`) sobre el
    golden set [`evals/golden.jsonl`](evals/golden.jsonl) (10 preguntas curadas
    con artículos de referencia). Sin juez LLM: deterministas y rápidas, son el
-   **quality gate** de CI. Evaluación a nivel de artículo (`parent_id`).
+   **quality gate** que ejecuta `eval.yml` bajo demanda (el CI de cada PR solo
+   corre el smoke `--self-test`, que no necesita Qdrant). Evaluación a nivel de
+   artículo (`parent_id`).
 
    El golden set tiene **95 preguntas** de 10 normas (Constitución, LPAC,
    LRJSP, ET, LOPDGDD, LCSP, LGT, Código Penal, LJCA y LPRL), etiquetadas por
@@ -377,12 +380,9 @@ consultas compuestas reales en lugar de plantillas. Un fine-tuning que no supera
 al base en la ablation no se despliega; el experimento documentado con su
 resultado negativo también es conocimiento.
 
-Tabla de ablations (a rellenar con el corpus real; el diseño del sistema deja
-cada variante a un flag de configuración):
-
-Se regenera con `python scripts/eval_retrieval.py --ablations` (cada variante es
-un cambio de configuración, no un parche en el código) y `eval.yml` la publica
-como artefacto en cada ejecución:
+Tabla de ablations (cada variante es un flag de configuración, no un parche en
+el código). Se regenera con `python scripts/eval_retrieval.py --ablations` y
+`eval.yml` la publica como artefacto en cada ejecución manual:
 
 Medido sobre 54 preguntas evaluables (más 5 negativas) con las 7 normas del
 golden set indexadas en el formato actual del payload, e5-large + BM25 en CPU y
@@ -509,7 +509,7 @@ en modo degradado sin romper el build.
 | Workflow | Disparador | Qué hace |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | ruff estricto + mypy + pytest con cobertura + smoke de `eval_retrieval.py --self-test` |
-| [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate). La ejecución nocturna está desactivada hasta registrar ese runner |
+| [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` y `eval_generation.py` con umbrales (quality gates) en el runner `[self-hosted, gpu]`. Sin ejecución programada: para tenerla hay que registrar ese runner y reactivar el `schedule` comentado en el workflow |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH nativo → `compose pull && up -d` → smoke `/ready` con reintentos y rollback a la imagen anterior |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |

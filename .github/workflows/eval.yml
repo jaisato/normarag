@@ -5,8 +5,9 @@
 #   - generación: abstención y citas verificadas (determinista) y, opcionalmente,
 #     RAGAS con juez configurable.
 #
-# Corre en el runner self-hosted con GPU (stack local levantado). De momento solo
-# bajo demanda: la ejecución nocturna está desactivada hasta registrar ese runner.
+# Corre en el runner self-hosted con GPU (stack local levantado), solo bajo
+# demanda (workflow_dispatch): no hay ejecución programada hasta registrar ese
+# runner y reactivar el `schedule` comentado más abajo.
 name: eval
 
 # Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
@@ -29,11 +30,11 @@ on:
         description: "Ejecutar además RAGAS (lento, requiere juez)"
         type: boolean
         default: false
-  # Sin ejecución nocturna: aún no hay runner [self-hosted, gpu] registrado y el
-  # job programado esperaba en cola 24 h hasta cancelarse cada noche. Cuando el
-  # runner exista (ver README > CI/CD), reactívala descomentando:
+  # Sin ejecución programada: aún no hay runner [self-hosted, gpu] registrado y
+  # el job esperaba en cola 24 h hasta cancelarse cada noche. Cuando el runner
+  # exista (ver README > CI/CD), reactívala descomentando:
   # schedule:
-  #   - cron: "0 3 * * *"  # nightly 03:00 UTC
+  #   - cron: "0 3 * * *"  # cada noche a las 03:00 UTC
 
 jobs:
   retrieval-gate:
@@ -73,7 +74,7 @@ jobs:
             --min-ndcg "$MIN_NDCG"
 
       # La tabla de ablations deja de ser un ejercicio manual: se regenera en
-      # cada nightly y queda como artefacto para pegar en el README.
+      # cada ejecución y queda como artefacto para pegar en el README.
       - name: Tabla de ablations
         continue-on-error: true
         env:
