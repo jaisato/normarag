@@ -300,8 +300,9 @@ abren a otra interfaz si hace falta. Qdrant **6333**, Postgres **5433**, MinIO
 al worker RQ es una vía de ejecución remota de código, así que los servicios de
 datos no salen de loopback y todos exigen credenciales (`make secrets`).
 Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
-de la imagen) y `FORWARDED_ALLOW_IPS` (proxies de confianza para
-`X-Forwarded-For`), ambas descritas en [Despliegue](#despliegue-a-producción).
+de la imagen), `IMAGE_TAG` (etiqueta de la imagen de GHCR; `latest` si no se
+define) y `FORWARDED_ALLOW_IPS` (proxies de confianza para `X-Forwarded-For`),
+descritas en [Despliegue](#despliegue-a-producción).
 
 ## Evaluación
 
@@ -440,10 +441,30 @@ services:
 ```
 
 Flujo: el tag `v*` publica la imagen en GHCR (`docker.yml`, tras pasar lint y
-tests) y `deploy-vps.yml` hace `compose pull && up -d` por SSH nativo (sin
-acciones de terceros: la clave del VPS es el secreto más sensible) y un smoke
-test contra `/ready` con reintentos; si no da verde, vuelve a la imagen
-anterior.
+tests) y `deploy-vps.yml` invoca el workflow reutilizable
+[`jaisato/.github/deploy-vps`](https://github.com/jaisato/.github), que entra
+por SSH nativo con la huella del servidor fijada (sin acciones de terceros: la
+clave del VPS es el secreto más sensible), hace `compose pull && up -d` de
+`api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` en `/opt/normarag`, consulta
+`/health` con reintentos y, si no responde, vuelve a la imagen anterior. Los
+servicios de datos (Qdrant, Postgres, MinIO, Redis) no se tocan en un
+despliegue; sus imágenes se actualizan a mano.
+
+- **`IMAGE_TAG`**: `compose.yaml` referencia la imagen como
+  `ghcr.io/jaisato/normarag:${IMAGE_TAG:-latest}`, así que el VPS necesita el
+  `compose.yaml` del repositorio (o uno que lea esa variable). El despliegue la
+  exporta solo en su sesión; para operar a mano con la versión desplegada,
+  exporta la misma etiqueta (`IMAGE_TAG=v1.2.0 docker compose up -d`, la que
+  muestra `docker compose ps`) o fíjala en el `.env` del VPS. Sin ella compose
+  vuelve a `:latest` y, si esa etiqueta no está en el VPS, el `build:` (que
+  existe para `make up` en local) intentaría construir la imagen allí.
+- **`/health` y no `/ready`**: `/ready` responde 503 mientras la colección de
+  Qdrant no exista, así que un primer despliegue (antes de ingerir) fallaría
+  siempre y el rollback no tendría a qué volver. La comprobación usa la sonda
+  de vida; el `HEALTHCHECK` de la imagen sí consulta `/ready`, de modo que
+  `docker compose ps` muestra si el servicio puede atender de verdad. Con
+  `NORMARAG_PRELOAD_MODELS=true`, `/health` tampoco responde hasta que los
+  modelos están cargados, y la sonda cubre también ese arranque.
 
 ### Extras de la imagen y cabeceras de proxy
 
@@ -495,23 +516,38 @@ en modo degradado sin romper el build.
 
 ### Secrets de GitHub
 
+Secrets del repositorio (*Settings → Secrets and variables → Actions*); el job
+de despliegue corre en el environment `production`, que GitHub crea en la
+primera ejecución y donde se pueden exigir revisores o limitar las ramas.
+
 | Secret | Usado por | Descripción |
 |---|---|---|
-| `VPS_HOST` | `deploy-vps.yml` | IP/hostname del VPS |
-| `VPS_USER` | `deploy-vps.yml` | Usuario SSH |
-| `VPS_SSH_KEY` | `deploy-vps.yml` | Clave privada SSH (formato PEM) |
-| `VPS_PORT` | `deploy-vps.yml` | Puerto SSH (opcional, 22 por defecto) |
+| `DEPLOY_HOST` | `deploy-vps.yml` | IP/hostname del VPS |
+| `DEPLOY_USER` | `deploy-vps.yml` | Usuario SSH |
+| `DEPLOY_SSH_KEY` | `deploy-vps.yml` | Clave privada OpenSSH sin passphrase |
+| `DEPLOY_HOST_KEY` | `deploy-vps.yml` | Huella del servidor: salida de `ssh-keyscan -t ed25519 <host>` (con otro puerto, `ssh-keyscan -p PUERTO`). Obligatoria: no hay `ssh-keyscan` de respaldo, aceptar la huella en el primer contacto es aceptar la de cualquiera en la ruta |
 | `HF_TOKEN` | `deploy-hf.yml` | Token de escritura de Hugging Face |
 | `GITHUB_TOKEN` | `docker.yml` | Automático (push a GHCR) |
 
+El puerto SSH no es un secreto: es la **variable** de repositorio
+`DEPLOY_SSH_PORT` (opcional, 22 por defecto).
+
 ## CI/CD
+
+El CI de Python y el despliegue al VPS son los workflows reutilizables de
+[`jaisato/.github`](https://github.com/jaisato/.github) (`python-ci` y
+`deploy-vps`, invocados por `@main`); los callers de este repositorio pasan solo
+lo que lo distingue (rutas, umbral de cobertura, imagen, ruta del compose, URL
+de salud). Las acciones de terceros que quedan en los workflows propios van
+ancladas al SHA del commit con la versión en un comentario, y
+[`dependabot.yml`](.github/dependabot.yml) las actualiza cada semana.
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | ruff estricto + mypy + pytest con cobertura + smoke de `eval_retrieval.py --self-test` |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | `python-ci` reutilizable: ruff estricto (`src tests scripts training ui space`), mypy, pytest con cobertura mínima del 70 %, pip-audit informativo y build de validación de la imagen (sin push). Job propio: smoke de `eval_retrieval.py --self-test` |
 | [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` y `eval_generation.py` con umbrales (quality gates) en el runner `[self-hosted, gpu]`. Sin ejecución programada: para tenerla hay que registrar ese runner y reactivar el `schedule` comentado en el workflow |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH nativo → `compose pull && up -d` → smoke `/ready` con reintentos y rollback a la imagen anterior |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag:<tag>` y `:latest` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | `deploy-vps` reutilizable: SSH nativo con huella fijada → `compose pull && up -d` de `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` → `/health` con reintentos y rollback a la imagen anterior |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
 
 ## Puntos de extensión
