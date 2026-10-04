@@ -246,7 +246,9 @@ async def ingest_boe_date(
             except JobTimeoutException:
                 raise
             except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
-                logger.exception("Error procesando %s", item.identificador)
+                # El id y el título del BOE son públicos; el mensaje de la
+                # excepción (SQLAlchemy, Qdrant...) no lo escribe normarag.
+                privacy.log_exception(logger, f"Error procesando {item.identificador}", exc)
                 registry.mark_error(item.identificador, str(exc))
                 report.errors += 1
                 report.error_ids.append(item.identificador)
@@ -359,7 +361,7 @@ async def ingest_boe_documents(
             except JobTimeoutException:
                 raise
             except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
-                logger.exception("Error procesando %s", doc_id)
+                privacy.log_exception(logger, f"Error procesando {doc_id}", exc)
                 registry.mark_error(doc_id, str(exc))
                 report.errors += 1
                 report.error_ids.append(doc_id)
@@ -458,8 +460,11 @@ async def ingest_arxiv_query(
                 report.total_chunks += len(chunks)
             except JobTimeoutException:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Error procesando %s", doc_key)
+            except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
+                # La consulta de arXiv la escribe quien lanza la ingesta.
+                privacy.log_exception(
+                    logger, f"Error procesando {doc_key}", exc, secrets=[query]
+                )
                 registry.mark_error(doc_key, str(exc))
                 report.errors += 1
                 report.error_ids.append(doc_key)

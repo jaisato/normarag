@@ -27,6 +27,7 @@ from typing import Any
 
 from sqlalchemy import create_engine, text
 
+from normarag import privacy
 from normarag.config import Settings
 
 logger = logging.getLogger("normarag.api.readiness")
@@ -146,5 +147,7 @@ class ReadinessProbe:
                 continue
             try:
                 getattr(recurso, cerrar)()
-            except Exception:  # noqa: BLE001 - cerrar no debe romper el apagado
-                logger.debug("Fallo al cerrar el recurso de la sonda", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - cerrar no debe romper el apagado
+                privacy.log_exception(
+                    logger, "Fallo al cerrar el recurso de la sonda", exc, level=logging.DEBUG
+                )

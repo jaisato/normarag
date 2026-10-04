@@ -33,6 +33,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from normarag import privacy
 from normarag.config import Settings
 
 logger = logging.getLogger("normarag.generation.cache")
@@ -55,6 +56,16 @@ def cache_key(question: str, settings: Settings, extras: str = "") -> str:
         (normalizada, settings.llm_model, str(settings.top_k), extras)
     )
     return "normarag:ask:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _cached_texts(question: str, respuesta: dict[str, Any]) -> list[str]:
+    """Los textos de una respuesta cacheada que no pueden salir en un log."""
+    chunks = respuesta.get("chunks") or []
+    return [
+        question,
+        str(respuesta.get("answer", "")),
+        *(str(c.get("texto", "")) for c in chunks if isinstance(c, dict)),
+    ]
 
 
 class AnswerCache:
@@ -128,8 +139,16 @@ class AnswerCache:
             data = json.loads(raw)
             logger.debug("Acierto de caché de respuesta")
             return dict(data)
-        except Exception:
-            logger.warning("Fallo leyendo la caché; se genera sin caché", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - la caché nunca impide responder
+            # El error del cliente de Redis puede repetir la orden (GET clave) y
+            # uno de deserialización, el valor guardado: la traza va saneada.
+            privacy.log_exception(
+                logger,
+                "Fallo leyendo la caché; se genera sin caché",
+                exc,
+                level=logging.WARNING,
+                secrets=[question],
+            )
             return None
 
     def set(self, question: str, respuesta: dict[str, Any], extras: str = "") -> None:
@@ -143,5 +162,13 @@ class AnswerCache:
                 self._settings.answer_cache_ttl_seconds,
                 json.dumps(respuesta, ensure_ascii=False),
             )
-        except Exception:
-            logger.warning("Fallo escribiendo la caché", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - la caché nunca impide responder
+            # El error puede repetir la orden (SETEX clave valor): el valor es la
+            # respuesta, con la pregunta y los fragmentos.
+            privacy.log_exception(
+                logger,
+                "Fallo escribiendo la caché",
+                exc,
+                level=logging.WARNING,
+                secrets=_cached_texts(question, respuesta),
+            )

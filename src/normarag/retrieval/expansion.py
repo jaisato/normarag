@@ -19,6 +19,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from normarag import privacy
 from normarag.config import Settings
 from normarag.retrieval.hybrid import RetrievedChunk
 
@@ -104,10 +105,15 @@ def expand_to_parents(
             orden_padres,
             settings.parent_expansion_scroll_limit,
         )
-    except Exception:
-        logger.warning(
+    except Exception as exc:  # noqa: BLE001 - la expansión nunca impide responder
+        # El error de Qdrant puede repetir el filtro: los ids de los artículos,
+        # que en un documento local llevan el nombre del fichero.
+        privacy.log_exception(
+            logger,
             "No se pudieron recuperar los artículos padre; se usan los fragmentos",
-            exc_info=True,
+            exc,
+            level=logging.WARNING,
+            secrets=[*orden_padres, *{padre.split("#", 1)[0] for padre in orden_padres}],
         )
         return list(chunks)
 

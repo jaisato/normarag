@@ -1499,3 +1499,60 @@ def test_la_api_quita_las_cabeceras_de_cualquier_propagador_configurado(
     servidor = _span(spans, "POST /search")
     assert servidor.parent is None
     assert format(servidor.context.trace_id, "032x") != "0af7651916cd43dd8448eb211c80319c"
+
+
+# --- Lo que no puede salir de la ruta de consulta ----------------------------
+def test_los_avisos_de_la_ruta_de_consulta_no_llevan_el_mensaje_ajeno(
+    logs: InMemoryLogExporter,
+) -> None:
+    """Reranker, expansión a artículos y caché: el error de un backend puede
+    repetir la entrada (consulta, pasajes, ids locales, la respuesta cacheada)."""
+    from normarag.generation.cache import AnswerCache
+    from normarag.retrieval import expansion
+    from normarag.retrieval.rerank import CrossEncoderReranker
+
+    padre = f"{DOC_LOCAL}#art-1"
+    chunks = [
+        RetrievedChunk(
+            id=f"p{i}", score=0.5, payload={"texto": TEXTO_FRAGMENTO, "parent_id": padre}
+        )
+        for i in range(2)
+    ]
+    reranker = CrossEncoderReranker(Settings(_env_file=None, rerank_enabled=True))
+
+    def predict(pares):
+        raise RuntimeError(f"backend rechaza {pares[0]!r}")
+
+    reranker._predict = predict
+    _, reordenado = reranker.rerank(PREGUNTA, chunks, 2)
+    assert reordenado is False
+
+    def scroll(client, coleccion, padres, limite):
+        raise RuntimeError(f"Unexpected Response: 400 filtro {padres}")
+
+    original = expansion._fetch_siblings
+    expansion._fetch_siblings = scroll
+    try:
+        expansion.expand_to_parents(chunks, client=None, settings=Settings(_env_file=None))
+    finally:
+        expansion._fetch_siblings = original
+
+    class RedisQueFalla:
+        def get(self, clave):
+            raise RuntimeError(f"Command GET {clave} {PREGUNTA} failed")
+
+        def setex(self, clave, ttl, valor):
+            raise RuntimeError(f"Command SETEX {clave} {valor} failed")
+
+    cache = AnswerCache(Settings(_env_file=None, answer_cache_enabled=True))
+    cache._redis = lambda: RedisQueFalla()  # type: ignore[method-assign]
+    assert cache.get(PREGUNTA) is None
+    cache.set(PREGUNTA, {"answer": TEXTO_RESPUESTA, "chunks": [{"texto": TEXTO_FRAGMENTO}]})
+
+    texto = logs.text()
+    for mensaje in ("Fallo al puntuar con el reranker", "No se pudieron recuperar los artículos",
+                    "Fallo leyendo la caché", "Fallo escribiendo la caché"):
+        assert mensaje in texto
+    assert texto.count("RuntimeError: <mensaje omitido>") == 4
+    for prohibido in PROHIBIDO:
+        assert prohibido not in texto, f"{prohibido!r} en los logs"

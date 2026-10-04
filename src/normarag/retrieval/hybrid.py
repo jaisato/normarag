@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from normarag import privacy
 from normarag.config import Settings
 from normarag.observability import observe_span
 from normarag.retrieval.filters import RetrievalFilters, build_qdrant_filter
@@ -217,9 +218,16 @@ class HybridRetriever:
         for variante in variantes:
             try:
                 resultados = self._search_single(variante, qdrant_filter, top_k)
-            except Exception:
-                # Una formulación que falla no invalida las demás.
-                logger.warning("Fallo al buscar la formulación alternativa", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - una formulación no invalida las demás
+                # El error de Qdrant o del embebedor puede repetir la consulta
+                # (o la formulación, que sale de ella): la traza va saneada.
+                privacy.log_exception(
+                    logger,
+                    "Fallo al buscar la formulación alternativa",
+                    exc,
+                    level=logging.WARNING,
+                    secrets=[query, variante],
+                )
                 continue
             rankings.append([c.id for c in resultados])
             for chunk in resultados:

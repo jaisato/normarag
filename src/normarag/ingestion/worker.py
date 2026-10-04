@@ -55,8 +55,10 @@ def _record_run(source: str, date_iso: str | None, status: str, **campos: object
         IngestionRegistry(get_settings().postgres_dsn).record_run(
             source, dt.date.fromisoformat(date_iso), status, **campos  # type: ignore[arg-type]
         )
-    except Exception:
-        logger.exception("No se pudo anotar el estado '%s' de la ingesta del %s", status, date_iso)
+    except Exception as exc:  # noqa: BLE001 - el estado no altera el resultado del job
+        privacy.log_exception(
+            logger, f"No se pudo anotar el estado '{status}' de la ingesta del {date_iso}", exc
+        )
 
 
 def ingest_job(

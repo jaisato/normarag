@@ -35,6 +35,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
 
+from normarag import privacy
 from normarag.ingestion.registry import RUN_ENQUEUED, RUN_PROCESSED, RUN_RUNNING, RunState
 
 logger = logging.getLogger("normarag.ingestion.scheduler")
@@ -160,20 +161,23 @@ def run_cycle(
     for fecha in pendientes:
         try:
             job_id = enqueue(fecha.isoformat())
-        except Exception:
-            logger.exception(
-                "No se pudo encolar la ingesta del %s; queda pendiente para el siguiente "
-                "ciclo (la ingesta es idempotente: no se pierde nada)",
-                fecha.isoformat(),
+        except Exception as exc:  # noqa: BLE001 - un día no interrumpe los demás
+            privacy.log_exception(
+                logger,
+                f"No se pudo encolar la ingesta del {fecha.isoformat()}; queda pendiente para "
+                "el siguiente ciclo (la ingesta es idempotente: no se pierde nada)",
+                exc,
             )
             continue
         logger.info("Ingesta del %s encolada (job %s)", fecha.isoformat(), job_id)
         try:
             store.record_run(source, fecha, RUN_ENQUEUED, job_id=str(job_id))
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             # El job ya está en la cola; sin la anotación, el siguiente ciclo
             # podría reencolarlo. Coste: trabajo repetido, no datos perdidos.
-            logger.exception("No se pudo anotar el encolado del %s", fecha.isoformat())
+            privacy.log_exception(
+                logger, f"No se pudo anotar el encolado del {fecha.isoformat()}", exc
+            )
         encoladas.append(fecha)
     return encoladas
 
@@ -222,11 +226,12 @@ def run_forever(
                 backfill_days=backfill_days,
                 requeue_after_seconds=requeue_after_seconds,
             )
-        except Exception:
-            logger.exception(
-                "El ciclo hasta el %s falló (¿registro inaccesible?); se reintenta en el "
-                "siguiente",
-                until.isoformat(),
+        except Exception as exc:  # noqa: BLE001 - el planificador no se cae por un ciclo
+            privacy.log_exception(
+                logger,
+                f"El ciclo hasta el {until.isoformat()} falló (¿registro inaccesible?); se "
+                "reintenta en el siguiente",
+                exc,
             )
 
     if catch_up_on_start:
