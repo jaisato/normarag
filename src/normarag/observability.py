@@ -1,37 +1,156 @@
-"""Observabilidad: métricas Prometheus opcionales sobre hooks estables.
+"""Observabilidad: métricas Prometheus y trazas OpenTelemetry sin contenido.
 
 Los hooks (:func:`trace_event`, :func:`observe_span`) son puntos de enganche que
-el resto del código usa sin saber qué hay detrás. Con el grupo opcional ``obs``
-instalado alimentan métricas Prometheus expuestas en ``/metrics``; sin él siguen
-siendo no-op y solo escriben en el log de DEBUG.
+el resto del código usa sin saber qué hay detrás:
+
+* **Métricas** (grupo opcional ``obs``): histograma de duración por etapa y
+  contadores de eventos, abstenciones y citas, expuestos en ``/metrics``.
+* **Trazas** (grupo opcional ``otel`` y ``NORMARAG_TRACING_ENABLED``): cada
+  :func:`observe_span` es un span ``normarag.<etapa>`` y cada
+  :func:`trace_event`, un evento del span en curso. Sin proveedor configurado,
+  la API de OpenTelemetry los convierte en no-op.
+* Sin nada de lo anterior, los hooks solo escriben en el log de DEBUG.
 
 Lo que se mide está elegido para responder a las preguntas que importan en un
 RAG jurídico y que antes no tenían respuesta en producción:
 
-* ¿cuánto tarda cada etapa (recuperación, generación) y dónde está el cuello?
+* ¿cuánto tarda cada etapa (recuperación, reranking, generación) y dónde está
+  el cuello?
 * ¿con qué frecuencia el sistema se abstiene por falta de evidencia?
 * ¿cuántas de las citas que emite el modelo resisten la verificación?
 
 Esa última es la métrica de calidad del producto: una subida de citas no
 verificadas significa que el modelo está alucinando fuentes.
 
-TODO(jairo): exportar los mismos eventos a Langfuse para trazas por consulta.
+**Privacidad** (:mod:`normarag.privacy`): los atributos pasan por un filtro que
+deja salir números, booleanos, etiquetas controladas (:class:`Label`) e
+identificadores (:class:`Ids`). Un texto (:class:`Content`, o un ``str`` sin
+marcar: se falla del lado seguro) sale como longitud y huella; el texto mismo,
+redactado, solo con ``NORMARAG_TELEMETRY_CAPTURE_CONTENT``. Un error sale como
+su tipo, nunca con su mensaje ni su traza.
+
+TODO(jairo): panel Langfuse. Las trazas ya le llegan por OTLP/HTTP; falta
+mapear los atributos de los spans a su modelo de observaciones.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
-from typing import Any
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any
+
+from opentelemetry import trace
+from opentelemetry.trace import Span, Status, StatusCode
+
+from normarag import __version__, privacy
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
+    from opentelemetry.trace import Tracer, TracerProvider
+
+    from normarag.config import Settings
 
 logger = logging.getLogger("normarag.observability")
 
 _metrics: dict[str, Any] = {}
 _enabled = False
+#: Proveedor de trazas de normarag (lo fija :func:`configure_tracing`, o un
+#: test). Sin él, los spans van al proveedor global: no-op si nadie configuró
+#: el SDK, o el de quien lo hiciera (``opentelemetry-instrument``, p. ej.).
+_tracer_provider: TracerProvider | None = None
+#: Longitud máxima de una etiqueta (nombre del modelo, lista de filtros).
+_LABEL_MAX_CHARS = 120
 
 
+# --- Valores de atributo -----------------------------------------------------
+class Label:
+    """Texto controlado por el código o la configuración: sale tal cual (acotado).
+
+    Para valores que no escribe el usuario ni contiene un documento: el modelo
+    LLM configurado, una fuente de un conjunto cerrado, nombres de campos.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+class Ids:
+    """Identificadores (documento, artículo, punto). Los de documentos locales
+    salen sin el nombre del fichero (ver :func:`normarag.privacy.safe_id`)."""
+
+    __slots__ = ("values",)
+
+    def __init__(self, values: Iterable[object]) -> None:
+        self.values = tuple(str(value) for value in values)
+
+
+class Content:
+    """Texto de usuario o de documento (consulta, respuesta, fragmentos).
+
+    Sale como ``<nombre>.length`` y ``<nombre>.hash`` (una lista, como
+    ``.count`` y ``.lengths``); el texto redactado, solo con la captura activa.
+    """
+
+    __slots__ = ("limit", "value")
+
+    def __init__(self, value: str | Sequence[str] | None, *, limit: int | None = None) -> None:
+        self.value = value
+        self.limit = limit
+
+
+def _content_attributes(key: str, content: Content) -> dict[str, Any]:
+    value = content.value
+    if isinstance(value, list | tuple):
+        attrs = privacy.texts_attributes(
+            [str(item) for item in value], limit=content.limit or privacy.CHUNK_PREVIEW_CHARS
+        )
+    else:
+        # Telemetría que lanza una excepción tumbaría la petición: lo que no
+        # sea texto ni lista se mide como su representación.
+        text = value if value is None or isinstance(value, str) else str(value)
+        attrs = privacy.text_attributes(text, limit=content.limit or privacy.QUERY_PREVIEW_CHARS)
+    return {f"{key}.{name}": item for name, item in attrs.items()}
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, bool | int | float)
+
+
+def safe_attributes(attrs: dict[str, Any]) -> dict[str, Any]:
+    """Atributos ``normarag.<nombre>`` que pueden salir del proceso.
+
+    Números y booleanos (y listas de ellos) salen tal cual; :class:`Label`,
+    acotada; :class:`Ids`, sin nombres de ficheros locales; :class:`Content` y
+    cualquier ``str`` sin marcar, como longitud y huella. El resto se descarta.
+    """
+    safe: dict[str, Any] = {}
+    for name, value in attrs.items():
+        key = f"normarag.{name}"
+        if value is None:
+            continue
+        if _is_number(value):
+            safe[key] = value
+        elif isinstance(value, Label):
+            safe[key] = value.value[:_LABEL_MAX_CHARS]
+        elif isinstance(value, Ids):
+            safe[key] = [privacy.safe_id(item) for item in value.values]
+        elif isinstance(value, Content):
+            safe.update(_content_attributes(key, value))
+        elif isinstance(value, str):
+            safe.update(_content_attributes(key, Content(value)))
+        elif isinstance(value, list | tuple) and all(_is_number(item) for item in value):
+            # Solo listas y tuplas: unos bytes también son una secuencia de
+            # números, y serían el contenido codificado.
+            safe[key] = list(value)
+    return safe
+
+
+# --- Métricas Prometheus -------------------------------------------------------
 def setup_metrics() -> bool:
     """Inicializa las métricas si el grupo ``obs`` está instalado.
 
@@ -78,19 +197,104 @@ def metrics_enabled() -> bool:
     return _enabled
 
 
+# --- Trazas --------------------------------------------------------------------
+def use_tracer_provider(provider: TracerProvider | None) -> None:
+    """Fija el proveedor al que van los spans de normarag (``None``: el global)."""
+    global _tracer_provider
+    _tracer_provider = provider
+
+
+def active_tracer_provider() -> TracerProvider | None:
+    """El proveedor fijado con :func:`use_tracer_provider`, si lo hay."""
+    return _tracer_provider
+
+
+def _tracer() -> Tracer:
+    provider = _tracer_provider or trace.get_tracer_provider()
+    return provider.get_tracer("normarag", __version__)
+
+
+def _mark_error(span: Span, exc: BaseException) -> None:
+    # El tipo es accionable y de cardinalidad baja; el mensaje y la traza
+    # pueden llevar la consulta, un fragmento o la respuesta de un proveedor.
+    if span.is_recording():
+        span.set_attribute("error.type", type(exc).__name__)
+        span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+
+
+class SpanRecorder:
+    """Lo que entrega :func:`observe_span`: atributos con la política de privacidad."""
+
+    __slots__ = ("_span",)
+
+    def __init__(self, span: Span) -> None:
+        self._span = span
+
+    def set(self, **attrs: Any) -> None:
+        """Añade atributos (mismas reglas que :func:`safe_attributes`)."""
+        if self._span.is_recording():
+            self._span.set_attributes(safe_attributes(attrs))
+
+    def fail(self, exc: BaseException) -> None:
+        """Marca el span como fallido por ``exc`` (solo su tipo)."""
+        _mark_error(self._span, exc)
+
+
+@contextmanager
+def observe_span(name: str, *, current: bool = True, **attrs: Any) -> Iterator[SpanRecorder]:
+    """Mide una etapa: span ``normarag.<name>`` e histograma de duración.
+
+    Args:
+        name: etapa (``retrieval``, ``rerank``, ``generation``...). También es la
+            etiqueta ``span`` del histograma, así que debe ser un literal.
+        current: el span pasa a ser el actual (sus hijos cuelgan de él). Con
+            ``False`` no se toca el contexto: es lo que necesita un span que
+            vive dentro de un generador asíncrono, que puede cerrarse en otra
+            tarea que la que lo abrió.
+        attrs: atributos iniciales (reglas de :func:`safe_attributes`).
+    """
+    initial = safe_attributes(attrs)
+    logger.debug("span_start name=%s attrs=%s", name, initial)
+    span = _tracer().start_span(f"normarag.{name}", attributes=initial)
+    activation: AbstractContextManager[object] = (
+        trace.use_span(span, record_exception=False, set_status_on_exception=False)
+        if current
+        else nullcontext()
+    )
+    start = time.perf_counter()
+    try:
+        with activation:
+            try:
+                yield SpanRecorder(span)
+            except Exception as exc:
+                _mark_error(span, exc)
+                raise
+    finally:
+        elapsed = time.perf_counter() - start
+        span.end()
+        logger.debug("span_end name=%s elapsed=%.3fs", name, elapsed)
+        if _enabled:
+            _metrics["span_seconds"].labels(span=name).observe(elapsed)
+
+
 def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
-    """Registra un evento de traza.
+    """Registra un evento del pipeline.
 
     Args:
         kind: tipo de evento (p. ej. ``ask``, ``search``, ``ingest``).
-        payload: metadatos serializables del evento. **No** debe contener texto
-            del usuario: los eventos acaban en logs y métricas.
+        payload: metadatos del evento. Pasan por :func:`safe_attributes`
+            antes de llegar al log y al span: un texto sale como longitud y
+            huella, nunca tal cual.
     """
-    logger.debug("trace_event kind=%s payload=%s", kind, payload)
+    data = payload or {}
+    safe = safe_attributes(data)
+    logger.debug("trace_event kind=%s payload=%s", kind, safe)
+    span = trace.get_current_span()
+    if span.is_recording():
+        span.add_event(f"normarag.{kind}", attributes=safe)
     if not _enabled:
         return
     _metrics["events"].labels(kind=kind).inc()
-    data = payload or {}
     if kind == "ask_no_evidence":
         _metrics["abstentions"].inc()
     if kind == "ask":
@@ -102,18 +306,52 @@ def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
             _metrics["citations"].labels(estado="no_verificada").inc(total - verificadas)
 
 
-@contextmanager
-def observe_span(name: str, **attrs: Any) -> Iterator[None]:
-    """Mide la duración de una etapa y la publica como histograma."""
-    logger.debug("span_start name=%s attrs=%s", name, attrs)
-    start = time.perf_counter()
+# --- Configuración -------------------------------------------------------------
+def configure_privacy(settings: Settings) -> None:
+    """Aplica ``NORMARAG_TELEMETRY_CAPTURE_CONTENT`` a todo el proceso.
+
+    La llaman los puntos de entrada (API, worker, CLI) antes de emitir nada.
+    """
+    privacy.set_capture_content(settings.telemetry_capture_content)
+    if settings.telemetry_capture_content:
+        logger.warning(
+            "NORMARAG_TELEMETRY_CAPTURE_CONTENT=true: trazas y logs llevan el texto de "
+            "consultas, respuestas y fragmentos y las rutas locales, con la PII básica "
+            "redactada. Solo para depurar: no es apto para producción."
+        )
+
+
+def configure_tracing(
+    settings: Settings, *, service_name: str = "normarag-api"
+) -> SdkTracerProvider | None:
+    """Activa la exportación de trazas por OTLP/HTTP si la configuración lo pide.
+
+    Returns:
+        El proveedor creado (quien llama lo cierra al apagar) o ``None`` si las
+        trazas están desactivadas o falta el grupo ``otel``.
+    """
+    if not settings.tracing_enabled:
+        return None
+    if os.getenv("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+        logger.info("Trazas desactivadas por OTEL_SDK_DISABLED=true")
+        return None
     try:
-        yield
-    finally:
-        elapsed = time.perf_counter() - start
-        logger.debug("span_end name=%s elapsed=%.3fs", name, elapsed)
-        if _enabled:
-            _metrics["span_seconds"].labels(span=name).observe(elapsed)
+        # Import perezoso: grupo opcional "otel".
+        from normarag.tracing import build_tracer_provider
+    except ImportError:
+        logger.warning(
+            "Trazas no disponibles (instala el grupo 'otel'); "
+            "NORMARAG_TRACING_ENABLED queda sin efecto"
+        )
+        return None
+    provider = build_tracer_provider(service_name=service_name)
+    use_tracer_provider(provider)
+    # Global solo si nadie lo fijó antes: así otras instrumentaciones que lo
+    # usen exportan por el mismo filtro de privacidad.
+    if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
+        trace.set_tracer_provider(provider)
+    logger.info("Trazas OpenTelemetry activas (OTLP/HTTP, servicio %s)", service_name)
+    return provider
 
 
 def reset() -> None:

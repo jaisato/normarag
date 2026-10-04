@@ -15,16 +15,17 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
+from fastapi.telemetry import TelemetryConfig
 
-from normarag import __version__
+from normarag import __version__, observability, privacy
 from normarag.api import deps, ratelimit
 from normarag.api.deps import (
     GeneratorLike,
@@ -54,10 +55,74 @@ from normarag.generation.cache import AnswerCache
 from normarag.generation.citations import extract_and_verify
 from normarag.generation.grounding import answer_is_abstention, is_grounded
 from normarag.generation.prompts import NO_EVIDENCE_ANSWER
-from normarag.observability import observe_span, setup_metrics, trace_event
+from normarag.observability import Content, Ids, Label, observe_span, setup_metrics, trace_event
 from normarag.retrieval.hybrid import RetrievedChunk
 
+if TYPE_CHECKING:
+    from opentelemetry.trace import TracerProvider
+
 logger = logging.getLogger("normarag.api")
+
+#: Rutas sin trazas: sondas, métricas y documentación (en boe-rag-observability-
+#: starter, OTEL_PYTHON_FASTAPI_EXCLUDED_URLS). Un HEALTHCHECK cada 30 s no es
+#: tráfico que interese ver, y ahogaría las trazas de verdad.
+_UNTRACED_PATHS = frozenset(
+    {"/health", "/ready", "/metrics", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
+)
+
+
+def _untraced(scope: MutableMapping[str, Any]) -> bool:
+    return scope.get("path") in _UNTRACED_PATHS
+
+
+def _telemetry_config(provider: TracerProvider | None) -> TelemetryConfig:
+    """Telemetría nativa de FastAPI (>= 0.142), siempre explícita.
+
+    Por defecto viene activa: traza, mide y registra en cuanto hay un proveedor
+    global de OpenTelemetry y, con ``OTEL_EXPORTER_OTLP_ENDPOINT`` definido y el
+    SDK instalado, se autoconfigura al arrancar: añade sus propios exportadores
+    (que se saltarían el filtro de privacidad de normarag.tracing) y exporta un
+    log por cada excepción no controlada con su mensaje y su traza. Aquí solo
+    traza, con el proveedor de normarag y cuando las trazas están activas: sin
+    ``auto_configure``, sin sus logs y sin métricas OTel (las de la API son las
+    de Prometheus en /metrics). Sus spans no llevan cuerpos, cabeceras ni la IP
+    del cliente.
+    """
+    return TelemetryConfig(
+        tracing=provider is not None,
+        tracer_provider=provider,
+        metrics=False,
+        logs=False,
+        auto_configure=False,
+        exclude=_untraced,
+    )
+
+
+def _filter_names(filters: Any) -> Label | None:
+    """Qué filtros trae la petición (sus nombres, no sus valores: los escribe el usuario)."""
+    if filters is None:
+        return None
+    usados = sorted(k for k, v in filters.model_dump().items() if v is not None)
+    return Label(",".join(usados)) if usados else None
+
+
+def _retrieval_attributes(chunks: Sequence[RetrievedChunk], reranked: bool) -> dict[str, Any]:
+    """Atributos de una recuperación: ids, puntuaciones y tamaños, nunca el texto."""
+    return {
+        "results": len(chunks),
+        "reranked": reranked,
+        "top_score": max((c.score for c in chunks), default=None),
+        "scores": [round(c.score, 4) for c in chunks],
+        "point_ids": Ids(c.id for c in chunks),
+        "doc_ids": Ids(str(c.payload.get("doc_id", "")) for c in chunks),
+        "parent_ids": Ids(str(c.payload.get("parent_id", "")) for c in chunks),
+        "chunks": Content([str(c.payload.get("texto", "")) for c in chunks]),
+    }
+
+
+def _content_of(question: str, chunks: Sequence[RetrievedChunk]) -> list[str]:
+    """Textos que no pueden aparecer en un log de error (ver privacy.log_exception)."""
+    return [question, *(str(c.payload.get("texto", "")) for c in chunks)]
 
 
 def _to_chunk_result(chunk: RetrievedChunk) -> ChunkResult:
@@ -103,6 +168,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Antes de construir nada: en producción, un grupo opcional ausente es un
     # fallo de arranque (ver api/extras.py), no un aviso enterrado en el log.
     ensure_extras(settings)
+    # Antes de emitir nada: qué puede llevar la telemetría (normarag.privacy) y,
+    # si están activas, adónde van las trazas. El proveedor que se cree aquí es
+    # de la app y se cierra (vaciando lo pendiente) en el apagado.
+    observability.configure_privacy(settings)
+    owned_tracer_provider = observability.configure_tracing(settings)
     # Sonda de /ready: motor y cliente compartidos, cerrados en el apagado.
     readiness = ReadinessProbe(settings, ttl_seconds=settings.ready_cache_ttl_seconds)
 
@@ -120,6 +190,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             probe = getattr(app.state, "readiness", readiness)
             await run_in_threadpool(probe.close)
+            if owned_tracer_provider is not None:
+                await run_in_threadpool(owned_tracer_provider.shutdown)
 
     app = FastAPI(
         title="NormaRAG API",
@@ -131,6 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/docs" if settings.docs_enabled else None,
         redoc_url="/redoc" if settings.docs_enabled else None,
         openapi_url="/openapi.json" if settings.docs_enabled else None,
+        telemetry=_telemetry_config(observability.active_tracer_provider()),
     )
     app.state.readiness = readiness
     # Cuota por IP para los endpoints anónimos que disparan inferencia.
@@ -190,9 +263,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> SearchResponse:
         """Búsqueda híbrida: devuelve los chunks más relevantes con sus scores."""
         filters = body.filters.to_retrieval_filters() if body.filters else None
-        chunks, reranked = retriever.search(body.query, top_k=body.top_k, filters=filters)
-        # No se registra la consulta: es contenido del usuario y puede ser
-        # sensible (un ciudadano preguntando por su propia situación jurídica).
+        # La consulta no sale tal cual en ninguna señal: es contenido del usuario
+        # y puede ser sensible (un ciudadano preguntando por su propia situación
+        # jurídica). Solo su longitud y su huella (ver normarag.privacy).
+        with observe_span(
+            "search",
+            query=Content(body.query),
+            top_k=body.top_k,
+            filters=_filter_names(body.filters),
+        ) as span:
+            chunks, reranked = retriever.search(body.query, top_k=body.top_k, filters=filters)
+            span.set(**_retrieval_attributes(chunks, reranked))
         trace_event("search", {"n_results": len(chunks), "reranked": reranked})
         return SearchResponse(
             query=body.query, reranked=reranked, chunks=[_to_chunk_result(c) for c in chunks]
@@ -217,11 +298,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cacheada is not None:
             trace_event("ask_cache_hit", {})
             return AskResponse(**cacheada)
-        with observe_span("retrieval"):
+        with observe_span(
+            "retrieval",
+            query=Content(body.question),
+            top_k=body.top_k,
+            filters=_filter_names(body.filters),
+        ) as span:
             chunks, reranked = retriever.search(
                 body.question, top_k=body.top_k, filters=filters, expand_parents=True
             )
-        if not is_grounded(chunks, settings, reranked=reranked):
+            hay_evidencia = is_grounded(chunks, settings, reranked=reranked)
+            span.set(**_retrieval_attributes(chunks, reranked), evidence=hay_evidencia)
+        if not hay_evidencia:
             trace_event("ask_no_evidence", {"n_results": len(chunks)})
             return AskResponse(
                 answer=NO_EVIDENCE_ANSWER,
@@ -230,8 +318,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 chunks=[_to_chunk_result(c) for c in chunks],
                 model=settings.llm_model,
             )
-        with observe_span("generation"):
+        with observe_span("generation", model=Label(settings.llm_model), streaming=False) as span:
             answer = generator.answer(body.question, chunks)
+            span.set(
+                answer=Content(answer, limit=privacy.ANSWER_PREVIEW_CHARS),
+                empty=not answer.strip(),
+            )
         if not answer.strip():
             # Un modelo que devuelve vacío (presupuesto agotado en razonamiento
             # interno, backend degradado) es un fallo de generación, no una
@@ -293,37 +385,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # sobre 50 candidatos). Ejecutarla aquí, en una corrutina, congelaba el
         # bucle de eventos y con él todo el proceso: ninguna otra petición
         # progresaba mientras tanto.
-        chunks, reranked = await run_in_threadpool(
-            partial(
-                retriever.search,
-                body.question,
-                top_k=body.top_k,
-                filters=filters,
-                expand_parents=True,
+        with observe_span(
+            "retrieval",
+            query=Content(body.question),
+            top_k=body.top_k,
+            filters=_filter_names(body.filters),
+        ) as span:
+            chunks, reranked = await run_in_threadpool(
+                partial(
+                    retriever.search,
+                    body.question,
+                    top_k=body.top_k,
+                    filters=filters,
+                    expand_parents=True,
+                )
             )
-        )
+            hay_evidencia = is_grounded(chunks, settings, reranked=reranked)
+            span.set(**_retrieval_attributes(chunks, reranked), evidence=hay_evidencia)
 
         async def event_stream() -> AsyncIterator[str]:
-            if not is_grounded(chunks, settings, reranked=reranked):
+            if not hay_evidencia:
                 yield _sse({"delta": NO_EVIDENCE_ANSWER})
                 yield _sse({"event": "done", "grounded": False, "citations": []})
                 return
             collected: list[str] = []
-            try:
-                async for token in generator.stream_answer(body.question, chunks):
-                    collected.append(token)
-                    yield _sse({"delta": token})
-            except Exception:
-                # La respuesta ya salió con 200 y las cabeceras están enviadas:
-                # no se puede cambiar el código de estado, solo avisar en banda.
-                logger.exception("Fallo durante el streaming de la respuesta")
-                yield _sse(
-                    {
-                        "event": "error",
-                        "detail": "La generación se interrumpió; la respuesta está incompleta.",
-                    }
+            # current=False: el span vive dentro de un generador asíncrono, que
+            # Starlette puede cerrar desde otra tarea si el cliente se desconecta.
+            with observe_span(
+                "generation", current=False, model=Label(settings.llm_model), streaming=True
+            ) as span:
+                try:
+                    async for token in generator.stream_answer(body.question, chunks):
+                        collected.append(token)
+                        yield _sse({"delta": token})
+                except Exception as exc:
+                    # La respuesta ya salió con 200 y las cabeceras están
+                    # enviadas: no se puede cambiar el código de estado, solo
+                    # avisar en banda. El mensaje de la excepción lo escribe el
+                    # proveedor y puede repetir el prompt: la traza va saneada.
+                    span.fail(exc)
+                    privacy.log_exception(
+                        logger,
+                        "Fallo durante el streaming de la respuesta",
+                        exc,
+                        secrets=[*_content_of(body.question, chunks), "".join(collected)],
+                    )
+                    yield _sse(
+                        {
+                            "event": "error",
+                            "detail": "La generación se interrumpió; la respuesta está incompleta.",
+                        }
+                    )
+                    return
+                span.set(
+                    answer=Content("".join(collected), limit=privacy.ANSWER_PREVIEW_CHARS),
+                    empty=not "".join(collected).strip(),
                 )
-                return
             citations = [
                 {
                     "doc_id": c.doc_id,
@@ -359,7 +476,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dentro de un hilo del threadpool de la API, así que queda restringida a
         desarrollo: en un despliegue con cola disponible hay que usar ``enqueue``.
         """
-        trace_event("admin_ingest", {"source": body.source, "enqueue": body.enqueue})
+        # La fuente es de un conjunto cerrado (boe|arxiv, validado en el esquema);
+        # la consulta de arXiv, en cambio, la escribe quien llama y no sale.
+        trace_event("admin_ingest", {"source": Label(body.source), "enqueue": body.enqueue})
         if body.enqueue:
             job_id = runner.enqueue(body.source, body.date, body.query, body.max_docs)
             return IngestResponse(status="enqueued", job_id=job_id)

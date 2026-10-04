@@ -30,6 +30,7 @@ import logging
 from collections.abc import Callable, Sequence
 
 from normarag.config import Settings
+from normarag.privacy import log_exception
 
 logger = logging.getLogger("normarag.retrieval.expansion_query")
 
@@ -145,12 +146,17 @@ def generate_variants(
     )
     try:
         raw = complete(builder(query, n))
-    except Exception:
+    except Exception as exc:
         # El LLM puede estar caído o lento: buscar con la consulta original es
-        # peor recuperación, pero sigue siendo una respuesta.
-        logger.warning(
+        # peor recuperación, pero sigue siendo una respuesta. El mensaje del
+        # error lo escribe el proveedor y puede repetir el prompt (la consulta):
+        # la traza va saneada.
+        log_exception(
+            logger,
             "No se pudieron generar reformulaciones; se busca con la consulta original",
-            exc_info=True,
+            exc,
+            secrets=[query],
+            level=logging.WARNING,
         )
         return [query]
 

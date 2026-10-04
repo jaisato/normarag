@@ -44,6 +44,18 @@ class Settings(BaseSettings):
     #: Expone /metrics en formato Prometheus (grupo opcional "obs"). Sin la
     #: dependencia instalada, los hooks siguen siendo no-op.
     metrics_enabled: bool = True
+    #: Exporta trazas OpenTelemetry de la API por OTLP/HTTP (grupo opcional
+    #: "otel"). El destino se configura con las variables estándar
+    #: (OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS...). Apagado
+    #: por defecto: sin un colector que las reciba solo serían reintentos de
+    #: exportación en el log.
+    tracing_enabled: bool = False
+    #: Añade a trazas y logs el texto de consultas, respuestas y fragmentos y las
+    #: rutas de los ficheros locales, truncado y con la PII básica redactada
+    #: (emails, teléfonos, DNI/NIE, IBAN). Solo para depurar: NO es apto para
+    #: producción, porque la redacción por patrones no reconoce nombres,
+    #: direcciones ni nada que no tenga una forma fija.
+    telemetry_capture_content: bool = False
     #: Permite ejecutar la ingesta dentro del proceso de la API
     #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
     #: ocupa un hilo del threadpool: solo para desarrollo.
