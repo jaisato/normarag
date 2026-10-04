@@ -192,8 +192,15 @@ docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --sou
 docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --source boe --enqueue
 
 # 4c. Ingerir PDF e imágenes propios (convenios, ordenanzas, escaneos): ver
-#     "Ingesta local y OCR". El volumen /app/data lo comparten api y worker.
-docker compose exec worker mkdir -p /app/data/inbox
+#     "Ingesta local y OCR". Necesita una imagen construida con el grupo "ocr"
+#     (pypdfium2 lee los PDF; tesseract reconoce los escaneos): la imagen por
+#     defecto y la de GHCR no lo llevan. Añade al .env
+#         IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr
+#         NORMARAG_OCR_ENABLED=true          # OCR de escaneos e imágenes
+#     y reconstruye (api, worker y scheduler comparten imagen):
+docker compose up -d --build
+docker compose exec worker python scripts/ocr_smoke.py   # tesseract e idioma, de verdad
+docker compose exec worker mkdir -p /app/data/inbox      # el volumen /app/data es compartido
 docker compose cp ./convenio.pdf worker:/app/data/inbox/
 docker compose exec worker python -m normarag.ingestion.run --source local --path /app/data/inbox
 
@@ -257,14 +264,14 @@ curl -s -X POST http://localhost:8010/admin/ingest \
 
 La fuente `local` ingiere documentos que no están en el BOE (un convenio
 escaneado, una ordenanza en PDF, una resolución fotografiada) por el **mismo
-camino** que el diario: registro idempotente por hash, crudo conservado,
-estructura por artículos cuando la hay, chunking, cabecera contextual, dedup y
-barrido de versiones anteriores. Solo cambia la entrada:
+camino** que el diario: registro idempotente, crudo conservado, estructura por
+artículos cuando la hay, chunking, cabecera contextual, dedup, barrido de
+versiones anteriores y citas verificables en `/ask`. Solo cambia la entrada:
 
 | Formato | Estrategia |
 |---|---|
 | PDF | capa de texto nativa página a página (pypdfium2); las páginas con menos de `OCR_MIN_CHARS_PER_PAGE` letras (escaneos) se rasterizan a `OCR_DPI` y pasan por el OCR |
-| PNG / JPEG / TIFF / BMP / WebP | OCR completo |
+| PNG / JPEG / TIFF / BMP / WebP | OCR completo (un TIFF multipágina, página a página) |
 
 ```bash
 pip install -e ".[ocr]"                                   # pypdfium2 + Pillow (o make install-ocr)
@@ -272,6 +279,11 @@ sudo apt-get install tesseract-ocr tesseract-ocr-spa      # el motor, si se quie
 NORMARAG_OCR_ENABLED=true python -m normarag.ingestion.run --source local --path data/inbox
 # --path es repetible (ficheros sueltos o directorios, recursivo); también --enqueue
 ```
+
+En Docker, la imagen tiene que construirse con `ocr` en `IMAGE_EXTRAS` (paso 4c
+de la [puesta en marcha](#puesta-en-marcha-local-paso-a-paso)); la publicada en
+GHCR no lo lleva (para el VPS, ver
+[Ingesta local con OCR en el VPS](#ingesta-local-con-ocr-en-el-vps)).
 
 Reglas de diseño, heredadas de `boe-rag-legal`:
 
@@ -285,18 +297,94 @@ Reglas de diseño, heredadas de `boe-rag-legal`:
   dice qué instalar (`pip install 'normarag[ocr]'`; código de salida 2 en el
   CLI). Con el OCR apagado, un escaneo no es un error: queda registrado como
   `sin_contenido` y se recupera al activar el OCR y relanzar. Con el OCR activo
-  y sin binario `tesseract`, la ingesta falla **antes** de tocar ningún
-  documento, no una vez por fichero.
+  y sin binario `tesseract` o sin su idioma, la ingesta falla **antes** de tocar
+  ningún documento, y el worker de la imagen (`NORMARAG_REQUIRE_EXTRAS=true`)
+  ni siquiera arranca; la API no lo exige, porque no reconoce documentos.
 - **Motor previsible.** Tesseract como binario del sistema vía `subprocess`
-  (`-l spa --oem 1 --psm 6`, tope de 180 s por página), sin envoltorio Python
-  ni framework de deep learning en la imagen. La suite lo simula: el CI no
-  tiene `tesseract`, y el único test que lo ejecuta de verdad se omite sin él.
+  (`-l spa --oem 1 --psm 6`), sin envoltorio Python ni framework de deep
+  learning en la imagen. La suite lo simula (el CI no tiene `tesseract` y el
+  único test que lo ejecuta de verdad se omite sin él); el job `docker-ocr` de
+  `ci.yml` construye la imagen con `ocr` y pasa `scripts/ocr_smoke.py` con el
+  binario real.
 - **Texto plano estructurado.** `processing/plaintext.py` clasifica cada línea
   con los mismos patrones que el parser del BOE (`TÍTULO`, `CAPÍTULO`,
   `Sección`, `Artículo 14.- Objeto`, disposiciones, anexos) y alimenta el mismo
   walker, así que un escaneo produce la misma jerarquía y los mismos ids de
   chunk (`local:<slug>-<hash>#art-14#c0`). Sin articulado, cada página es la
-  unidad citable (`#pagina-3#c0`).
+  unidad citable (`#pagina-3#c0`). Las palabras partidas a final de línea se
+  unen («admi-/nistrativo») sin romper los compuestos con guion («Real
+  Decreto-ley», «contencioso-administrativo», «político-administrativo»).
+
+**Contenido no fiable y límites.** Un buzón lo puede alimentar cualquiera, así
+que la extracción no se fía del contenido de los ficheros:
+
+- **Al motor solo llegan PNG reescritos por Pillow.** Tesseract trata un fichero
+  que no reconoce como imagen como una lista de rutas de imágenes y las reconoce
+  todas: entregarle los bytes de un `.png` cualquiera permitía leer (e indexar)
+  otras imágenes accesibles para el worker. Cada imagen se abre con Pillow (solo
+  PNG, JPEG, TIFF, BMP y WebP), se mide, se decodifica, se endereza según su
+  EXIF y se reescribe; lo que no se puede abrir queda `rechazado` sin llegar al
+  motor.
+- **Memoria.** Cada página rasterizada o imagen se limita a ~40 Mpx: una página
+  enorme se rasteriza a menos resolución (un PDF de 578 bytes con un MediaBox
+  de 8000 × 8000 pt pedía ~4 GB) y una imagen mayor se rechaza sin
+  decodificarla (un JPEG, en cambio, se decodifica ya reducido). `OCR_DPI` va
+  de 72 a 600 y un fichero de más de `LOCAL_MAX_FILE_MB` se rechaza antes de
+  leerlo. El presupuesto no alcanza a las imágenes incrustadas dentro de un
+  PDF, que pdfium decodifica a su tamaño: esas las acota el límite de memoria
+  del contenedor del worker.
+- **Tiempo.** Como mucho `LOCAL_MAX_PAGES` páginas por documento y
+  `OCR_PAGE_TIMEOUT_SECONDS` por página; una página que agota su tiempo se marca
+  (log y registro) y el documento sigue con las demás. Con `--enqueue` el job
+  tiene una hora (`job_timeout`): si se agota, RQ lo reintenta y retoma lo
+  pendiente (lo terminado se salta). Para lotes grandes de escaneos, mejor el
+  CLI síncrono dentro del worker (`docker compose exec worker ...`), sin ese
+  límite.
+- **Recorrido del buzón.** No entra en directorios ocultos ni sigue enlaces a
+  directorios, ignora los enlaces que apuntan fuera de la raíz y lee cada
+  fichero sin seguir enlaces y sin bloquearse (una FIFO no cuelga al worker).
+
+**Registro, reprocesado e identificadores.**
+
+- **Huella = contenido + configuración de extracción.** El registro guarda (y
+  los puntos de Qdrant llevan como sello) un hash del fichero y de los ajustes
+  que cambian el texto extraído: OCR activo y, con él, motor, idiomas, ppp y
+  mínimo de letras. Activar el OCR o cambiar esos ajustes reprocesa lo que
+  corresponde —un PDF mixto ya `processed` con solo sus páginas de texto
+  recupera las escaneadas— y el barrido retira los fragmentos de la extracción
+  anterior. Con el OCR apagado, idiomas y ppp no cuentan.
+- **Estados.** `processed` (indexado; con un aviso en el registro si alguna
+  página agotó su tiempo de OCR), `sin_contenido` (nada que indexar con la
+  configuración actual), `rechazado` (ilegible, cifrado, no es una imagen o
+  supera un límite; el motivo queda en el registro) y `error` (fallo ajeno al
+  fichero: Qdrant, embeddings, almacén de crudos). Los tres primeros **no se
+  repiten** mientras no cambie la huella, porque repetir el OCR daría lo mismo;
+  `error` sí se reintenta en la siguiente pasada. `--force` los rehace (p. ej.
+  un fichero rechazado tras subir un límite); como el id sale de la ruta
+  relativa a la raíz, relánzalo con la misma `--path` de la ingesta original
+  (para un fichero del primer nivel del buzón vale también el fichero suelto:
+  `--path data/inbox/grande.pdf --force`). Cuando un documento deja de aportar
+  fragmentos, sus puntos anteriores se retiran del índice.
+- **Identificador** `local:<nombre>-<8 hex>`: el hash es el de la ruta
+  **relativa a la raíz** de la ingesta (el directorio de `--path`; para un
+  fichero suelto, su nombre). El mismo buzón da los mismos ids desde el host
+  (`data/inbox`) y desde el contenedor (`/app/data/inbox`), y mover la carpeta
+  entera no duplica nada. Dos raíces con la misma ruta relativa en una misma
+  ejecución son un error (tendrían el mismo id).
+- **Renombrados.** Renombrar o mover un fichero *dentro* de la raíz le da un id
+  nuevo: se indexa como documento nuevo y la versión con el nombre anterior
+  **sigue en el índice**, porque no hay barrido de ficheros desaparecidos. Para
+  retirarla, borra en Qdrant los puntos con su `doc_id` (y su fila del
+  registro). Cambiar el contenido sin cambiar la ruta, en cambio, sustituye la
+  versión anterior.
+- **Nombres que no son UTF-8** (p. ej. Latin-1 de un escáner antiguo) no tumban
+  el lote: el id sale de sus bytes y el título lleva `�` en lo ilegible.
+
+**Citas.** Los documentos locales se citan con su identificador,
+`[local:convenio-colectivo-1a2b3c4d, art. 14]` o, sin articulado,
+`[local:informe-9f8e7d6c, pág. 3]`. Se verifican contra los fragmentos
+recuperados igual que las del BOE (así `/ask` puede marcarlas `grounded`) y
+salen sin `url_oficial`.
 
 Los documentos locales se indexan con `fuente=local` y `tipo_norma=documento`
 (filtrables en `/search` y `/ask`). La fuente **no se expone en
@@ -351,11 +439,14 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_INGEST_SCHEDULE_ENABLED` / `HOUR` / `MINUTE` | `true` / `6` / `0` | Planificador de la ingesta diaria (deshabilitado, el proceso queda en espera) |
 | `NORMARAG_INGEST_BACKFILL_DAYS` | `7` | Días hacia atrás que cada ciclo revisa y encola si el registro no los da por ingeridos |
 | `NORMARAG_INGEST_REQUEUE_AFTER_HOURS` | `6` | Horas tras las que un día encolado sin resultado se vuelve a encolar |
-| `NORMARAG_OCR_ENABLED` | `false` | OCR de PDF escaneados e imágenes en `--source local` (grupo `ocr` + binario `tesseract`) |
+| `NORMARAG_OCR_ENABLED` | `false` | OCR de PDF escaneados e imágenes en `--source local` (grupo `ocr` + binario `tesseract`; lo comprueba el worker al arrancar) |
 | `NORMARAG_OCR_ENGINE` | `tesseract` | Motor OCR (solo Tesseract, binario del sistema) |
-| `NORMARAG_OCR_LANGUAGES` | `spa` | Idiomas de Tesseract (`spa+eng`...); cada uno exige `tesseract-ocr-<idioma>` |
-| `NORMARAG_OCR_DPI` | `220` | Resolución del rasterizado de las páginas que van al OCR |
-| `NORMARAG_OCR_MIN_CHARS_PER_PAGE` | `80` | Letras mínimas de la capa de texto de una página; por debajo pasa por el OCR |
+| `NORMARAG_OCR_LANGUAGES` | `spa` | Idiomas de Tesseract (`spa+eng`...); cada uno exige `tesseract-ocr-<idioma>`. Se valida el formato (va como argumento al binario) |
+| `NORMARAG_OCR_DPI` | `220` | Resolución del rasterizado de las páginas que van al OCR (72-600; cada página, como mucho ~40 Mpx) |
+| `NORMARAG_OCR_MIN_CHARS_PER_PAGE` | `80` | Letras mínimas de la capa de texto de una página; por debajo pasa por el OCR (0-10 000) |
+| `NORMARAG_OCR_PAGE_TIMEOUT_SECONDS` | `180` | Tiempo máximo del OCR de una página; la que lo agota se marca y el documento sigue |
+| `NORMARAG_LOCAL_MAX_FILE_MB` | `100` | Tamaño máximo de un fichero local, comprobado antes de leerlo (si no, `rechazado`) |
+| `NORMARAG_LOCAL_MAX_PAGES` | `1000` | Páginas máximas de un documento local, PDF o TIFF (si no, `rechazado`) |
 | `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (`eval.yml` bajo demanda) |
 
 Puertos del host: **todos** se publican en `127.0.0.1` por defecto, incluidos
@@ -564,6 +655,37 @@ desplegado; mientras tanto, usa el comando de arriba. Para volver a propósito a
 una versión anterior, `IMAGE_TAG=v1.2.0 docker compose up -d` en el VPS: el
 workflow no despliega un tag anterior al último publicado.
 
+#### Ingesta local con OCR en el VPS
+
+La imagen que publica `docker.yml` (la que despliega `deploy-vps.yml`) **no
+trae OCR**: se construye sin `ocr` en `EXTRAS`, así que no lleva pypdfium2 ni
+tesseract. Con esa imagen no pongas `NORMARAG_OCR_ENABLED=true` en el `.env`
+del VPS: el worker no arrancaría (`NORMARAG_REQUIRE_EXTRAS=true`). Para ingerir
+documentos locales allí, construye la variante con OCR de la **misma versión**
+que está desplegada y úsala solo para esa ingesta, sin tocar los servicios en
+marcha:
+
+```bash
+# Con el repositorio en la versión desplegada (en el VPS o en otra máquina):
+git checkout v1.2.0
+docker build --build-arg EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr \
+  -t ghcr.io/jaisato/normarag:v1.2.0-ocr .
+# (si se construyó fuera: docker save ghcr.io/jaisato/normarag:v1.2.0-ocr | ssh vps docker load)
+
+# En el VPS: los ficheros al volumen de datos y una ingesta puntual con esa imagen.
+cd /opt/normarag
+docker compose exec worker mkdir -p /app/data/inbox
+docker compose cp ./convenio.pdf worker:/app/data/inbox/
+IMAGE_TAG=v1.2.0-ocr NORMARAG_OCR_ENABLED=true docker compose run --rm --no-deps worker \
+  python -m normarag.ingestion.run --source local --path /app/data/inbox
+```
+
+`IMAGE_TAG` y `NORMARAG_OCR_ENABLED` solo valen para ese `run`: el contenedor
+puntual comparte red, volúmenes y registro con el stack, y el worker y la API en
+marcha siguen con la imagen desplegada (que tampoco cambia el siguiente
+despliegue). Si la ingesta local va a ser habitual, lo propio es publicar esa
+variante en la release y desplegarla en lugar de la estándar.
+
 ### Extras de la imagen y cabeceras de proxy
 
 La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank`** (valor
@@ -577,15 +699,20 @@ y nadie lo notó, porque cada grupo ausente degrada en silencio:
 | `ratelimit` | `slowapi` | `/search` y `/ask` anónimos **sin cuota** |
 | `obs` | `prometheus-client` | sin `/metrics` |
 | `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
-| `ocr` *(no incluido por defecto)* | pypdfium2 + Pillow **y** los paquetes `tesseract-ocr` + `tesseract-ocr-spa` (~110 MB; el `Dockerfile` los instala solo si `ocr` está en `EXTRAS`) | la ingesta del BOE no cambia; `--source local` falla con el paquete a instalar |
+| `ocr` *(no incluido por defecto ni en la imagen de GHCR)* | pypdfium2 + Pillow **y** los paquetes `tesseract-ocr` + `tesseract-ocr-spa` (~110 MB; el `Dockerfile` los instala solo si `ocr` está en `EXTRAS`) | la ingesta del BOE no cambia; `--source local` falla con el paquete a instalar |
 
 Por eso la imagen lleva **`NORMARAG_REQUIRE_EXTRAS=true`**: si la configuración
 da por activa una capacidad (`RATE_LIMIT_ENABLED`, `METRICS_ENABLED`,
-`RERANK_ENABLED`, `OCR_ENABLED`, el backend de embeddings) y su grupo no está
-instalado, la API **no arranca** y el mensaje lista lo que falta. En desarrollo
-(`false`) se conserva la degradación elegante. Para una imagen con OCR:
-`IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr` en el `.env` (o el mismo
-valor en `--build-arg EXTRAS=...`) y `NORMARAG_OCR_ENABLED=true`.
+`RERANK_ENABLED`, el backend de embeddings) y su grupo no está instalado, la
+API **no arranca** y el mensaje lista lo que falta. Con `OCR_ENABLED` el que no
+arranca es el **worker**, que es quien reconoce documentos, y comprueba además
+el binario y sus idiomas (`tesseract --list-langs`); la API no lo exige. En
+desarrollo (`false`) se conserva la degradación elegante. Para una imagen con
+OCR: `IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr` en el `.env` (o el mismo
+valor en `--build-arg EXTRAS=...`; los espacios entre grupos se toleran) y
+`NORMARAG_OCR_ENABLED=true`, que compose pasa a los contenedores (no leen el
+`.env` del host). `docker compose exec worker python scripts/ocr_smoke.py`
+comprueba la imagen con el binario de verdad.
 
 Dos ajustes de red que antes estaban fijos en la imagen:
 
@@ -712,7 +839,7 @@ normarag/
 ├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
 ├── ui/app.py                 # Gradio contra la API
 ├── space/                    # demo standalone para HF Spaces
-├── tests/                    # 350+ tests sin red/GPU/binarios (fixtures XML/JSON reales, OCR simulado)
+├── tests/                    # 420+ tests sin red/GPU/binarios (fixtures XML/JSON reales, OCR simulado)
 ├── docs/adr/                 # 3 ADRs (RRF, embeddings, almacenamiento híbrido)
 └── .github/workflows/        # ci, eval, docker, deploy-vps, deploy-hf
 ```
