@@ -89,13 +89,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.source == "local" and not args.paths:
         parser.error("--source local requiere al menos un --path")
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
-    )
     from normarag.config import get_settings
-    from normarag.observability import configure_privacy
+    from normarag.observability import configure_logging, configure_privacy
 
+    # Los logs, a stderr; la salida estándar es para el informe del comando.
+    configure_logging(logging.DEBUG if args.verbose else logging.INFO)
     # Qué pueden llevar los logs (NORMARAG_TELEMETRY_CAPTURE_CONTENT). El
     # informe que se imprime al final es la salida del comando, no un log: sí
     # lleva los ids completos.

@@ -308,12 +308,48 @@ def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
 
 # --- Configuración -------------------------------------------------------------
 #: Bibliotecas que escriben en INFO la URL de cada petición (con su query) y en
-#: DEBUG lo que envían. Nunca por debajo de WARNING, con o sin captura: su log
-#: no pasa por la redacción de PII.
-_HTTP_CLIENT_LOGGERS = ("httpx", "httpcore")
+#: DEBUG lo que envían: httpx y httpcore, y LiteLLM, que en DEBUG escribe el
+#: cuerpo de cada petición al proveedor (el prompt, con la consulta y los
+#: fragmentos). Nunca por debajo de WARNING, con o sin captura: su log no pasa
+#: por la redacción de PII.
+_QUIET_LOGGERS = ("httpx", "httpcore", "LiteLLM", "LiteLLM Router", "LiteLLM Proxy")
 #: Loggers de RQ: el del worker registra cada job que revienta con sus
 #: argumentos en ``extra`` (rutas del buzón, consulta de arXiv).
 _RQ_LOGGERS = ("rq.worker", "rq.job", "rq.queue", "rq.registry", "rq.scheduler")
+#: Formato de los logs de los procesos de normarag (API, worker, planificador, CLI).
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s :: %(message)s"
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """Logs del proceso a la salida de error (stderr), con nivel, logger y mensaje.
+
+    Es ``logging.basicConfig``: no hace nada si el logger raíz ya tiene
+    handlers (un ``--log-config`` de uvicorn, un test o quien use normarag como
+    biblioteca mandan). La salida estándar queda para lo que imprime el CLI.
+    """
+    logging.basicConfig(level=level, format=LOG_FORMAT)
+
+
+class UvicornAccessQueryFilter(logging.Filter):
+    """Quita la query de la ruta en el access log de uvicorn.
+
+    uvicorn escribe ``IP - "MÉTODO RUTA?QUERY HTTP/1.1" ESTADO``. La API no usa
+    query strings, pero un cliente puede mandar una con lo que quiera. La IP y
+    la ruta se quedan (ver README > Observabilidad y privacidad, límites).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            path, separator, _query = args[2].partition("?")
+            if separator:
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
+def _add_filter_once(target: logging.Logger, kind: type[logging.Filter]) -> None:
+    if not any(isinstance(existing, kind) for existing in target.filters):
+        target.addFilter(kind())
 
 
 class RqJobArgumentsFilter(logging.Filter):
@@ -333,22 +369,21 @@ class RqJobArgumentsFilter(logging.Filter):
 
 def _apply_logging_policy() -> None:
     """Lo que la telemetría de terceros puede escribir en los logs del proceso."""
-    for name in _HTTP_CLIENT_LOGGERS:
+    for name in _QUIET_LOGGERS:
         library_logger = logging.getLogger(name)
         if library_logger.level == logging.NOTSET or library_logger.level < logging.WARNING:
             library_logger.setLevel(logging.WARNING)
     for name in _RQ_LOGGERS:
-        rq_logger = logging.getLogger(name)
-        if not any(isinstance(f, RqJobArgumentsFilter) for f in rq_logger.filters):
-            rq_logger.addFilter(RqJobArgumentsFilter())
+        _add_filter_once(logging.getLogger(name), RqJobArgumentsFilter)
+    _add_filter_once(logging.getLogger("uvicorn.access"), UvicornAccessQueryFilter)
 
 
 def configure_privacy(settings: Settings) -> None:
     """Aplica la política de privacidad de la telemetría a todo el proceso.
 
     ``NORMARAG_TELEMETRY_CAPTURE_CONTENT`` y lo que pueden escribir en los logs
-    las bibliotecas de terceros (httpx, RQ). La llaman los puntos de entrada
-    (API, worker, planificador y CLI) antes de emitir nada.
+    las bibliotecas de terceros (httpx, RQ, el access log de uvicorn). La llaman
+    los puntos de entrada (API, worker, planificador y CLI) antes de emitir nada.
     """
     _apply_logging_policy()
     privacy.set_capture_content(settings.telemetry_capture_content)

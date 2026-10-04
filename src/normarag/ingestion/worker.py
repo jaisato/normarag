@@ -216,11 +216,9 @@ def main() -> None:
     from rq import Queue, Worker
 
     from normarag.config import get_settings
-    from normarag.observability import configure_privacy
+    from normarag.observability import configure_logging, configure_privacy
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
-    )
+    configure_logging()
     settings = get_settings()
     # Antes del primer job: RQ hace fork por job y el hijo hereda la política.
     configure_privacy(settings)

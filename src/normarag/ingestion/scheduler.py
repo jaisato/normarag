@@ -273,11 +273,12 @@ def idle_forever(
 def main() -> None:
     """Punto de entrada del servicio de planificación."""
     from normarag.config import get_settings
+    from normarag.observability import configure_logging, configure_privacy
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
-    )
+    configure_logging()
     settings = get_settings()
+    # La misma política que el resto de procesos (captura, logs de terceros).
+    configure_privacy(settings)
     if not settings.ingest_schedule_enabled:
         idle_forever()
         return

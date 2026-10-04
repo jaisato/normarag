@@ -22,9 +22,9 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from fastapi.telemetry import TelemetryConfig
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from normarag import __version__, observability, privacy
 from normarag.api import deps, ratelimit
@@ -105,6 +105,47 @@ class NormaRagApi(FastAPI):
                     ],
                 }
         await super().__call__(scope, receive, send)
+
+
+class SanitizedErrorsMiddleware:
+    """Registra saneada una excepción no controlada y responde 500, sin propagarla.
+
+    Starlette la vuelve a lanzar después de responder para que la registre el
+    servidor, y uvicorn escribía entonces la traza original, mensaje incluido:
+    el de un proveedor LLM puede repetir el prompt y el de Qdrant, un filtro de
+    la petición. Aquí se registra con :func:`normarag.privacy.log_exception` y
+    no sale de la aplicación. La respuesta es la misma que la de Starlette
+    (``500 Internal Server Error``); si ya había empezado, se corta.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracking_send)
+        except Exception as exc:  # noqa: BLE001 - es justo lo que no puede llegar a uvicorn
+            route = getattr(scope.get("route"), "path", None)
+            privacy.log_exception(
+                logger,
+                f"Excepción no controlada en {scope.get('method', '?')} {route or '(sin ruta)'}",
+                exc,
+            )
+            if not started:
+                await PlainTextResponse("Internal Server Error", status_code=500)(
+                    scope, receive, send
+                )
 
 
 def _telemetry_config(provider: TracerProvider | None) -> TelemetryConfig:
@@ -196,6 +237,9 @@ _describe_check_error = describe_check_error
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Crea la aplicación (factory: facilita tests con dependency_overrides)."""
+    # uvicorn configura sus loggers, no el raíz: sin esto, los de normarag solo
+    # salían desde WARNING y sin nivel ni logger (el handler de último recurso).
+    observability.configure_logging()
     settings = settings or get_settings()
     # Antes de construir nada: en producción, un grupo opcional ausente es un
     # fallo de arranque (ver api/extras.py), no un aviso enterrado en el log.
@@ -240,6 +284,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.readiness = readiness
     # Cuota por IP para los endpoints anónimos que disparan inferencia.
     ratelimit.install(app, settings)
+    # El último añadido envuelve a los demás middlewares de la aplicación.
+    app.add_middleware(SanitizedErrorsMiddleware)
     # Caché exacta de respuestas de /ask (no aplica al streaming).
     answer_cache = AnswerCache(settings)
 
@@ -350,12 +396,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 chunks=[_to_chunk_result(c) for c in chunks],
                 model=settings.llm_model,
             )
+        fallo: Exception | None = None
         with observe_span("generation", model=Label(settings.llm_model), streaming=False) as span:
-            answer = generator.answer(body.question, chunks)
-            span.set(
-                answer=Content(answer, limit=privacy.ANSWER_PREVIEW_CHARS),
-                empty=not answer.strip(),
-            )
+            try:
+                answer = generator.answer(body.question, chunks)
+            except Exception as exc:  # noqa: BLE001 - se registra saneado y es un 500
+                # El mensaje lo escribe el proveedor y puede repetir el prompt:
+                # sin capturarla aquí, uvicorn registraba la traza original.
+                span.fail(exc)
+                privacy.log_exception(
+                    logger,
+                    "Fallo al generar la respuesta",
+                    exc,
+                    secrets=_content_of(body.question, chunks),
+                )
+                fallo = exc
+            else:
+                span.set(
+                    answer=Content(answer, limit=privacy.ANSWER_PREVIEW_CHARS),
+                    empty=not answer.strip(),
+                )
+        if fallo is not None:
+            # Fuera del span, que ya lleva el tipo del fallo (no el de la HTTPException).
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="No se pudo generar la respuesta; reintenta la consulta.",
+            ) from None
         if not answer.strip():
             # Un modelo que devuelve vacío (presupuesto agotado en razonamiento
             # interno, backend degradado) es un fallo de generación, no una

@@ -21,6 +21,7 @@ import sys
 import textwrap
 import traceback
 from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -458,17 +459,73 @@ def test_un_error_que_repite_el_prompt_escapado_no_llega_al_log_de_la_reformulac
         assert prohibido not in logs.text(), f"{prohibido!r} en el log"
 
 
-def test_un_fallo_del_llm_en_ask_no_lleva_el_prompt_a_los_spans(
+@contextmanager
+def _uvicorn(app) -> Iterator[str]:
+    """La aplicación servida por un uvicorn de verdad, en un hilo: lo que registra
+    el servidor (``uvicorn.error``, ``uvicorn.access``) no lo ve un TestClient."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    # Sin log_config: uvicorn no toca la configuración de logging del proceso y
+    # sus loggers propagan al raíz, donde escucha el fixture ``logs``.
+    config = uvicorn.Config(app, log_config=None, http="h11", ws="none", lifespan="on")
+    server = uvicorn.Server(config)
+    hilo = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    hilo.start()
+    limite = time.monotonic() + 20
+    while not server.started:
+        assert hilo.is_alive() and time.monotonic() < limite, "uvicorn no arrancó"
+        time.sleep(0.01)
+    try:
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        hilo.join(20)
+        sock.close()
+
+
+def test_un_fallo_no_controlado_no_llega_al_log_de_uvicorn(
     spans: InMemorySpanExporter, logs: InMemoryLogExporter
 ) -> None:
-    fallo = RuntimeError(f"proveedor caído; prompt: {PREGUNTA}")
-    with _cliente(captura=False, generador=FakeGenerator(fallo)) as client:
-        assert client.post("/ask", json={"question": PREGUNTA}).status_code == 500
+    """uvicorn escribía la traza original (mensaje incluido) de una excepción que
+    saliera de la aplicación: un fallo del proveedor LLM en ``/ask`` (que repite el
+    prompt) o cualquier otro, como Qdrant caído en ``/search``. Y el access log,
+    la ruta con su query."""
+    import httpx
+
+    class RecuperadorQueFalla:
+        def search(self, query, *, top_k=None, filters=None, expand_parents=False):
+            raise RuntimeError(f"Qdrant no responde; filtro: {query}")
+
+    fallo = RuntimeError(f"proveedor caído; prompt: {PREGUNTA} || {TEXTO_FRAGMENTO}")
+    cliente = _cliente(captura=False, generador=FakeGenerator(fallo))
+    with _uvicorn(cliente.app) as url:
+        # Una conexión por petición: el servidor cierra la de una petición que falla.
+        ask = httpx.post(f"{url}/ask", json={"question": PREGUNTA}, timeout=30)
+        cliente.app.dependency_overrides[get_retriever] = lambda: RecuperadorQueFalla()
+        search = httpx.post(f"{url}/search", json={"query": PREGUNTA}, timeout=30)
+        httpx.get(f"{url}/health?q={CONSULTA}", timeout=30)
+
+    texto = logs.text()
+    assert "Exception in ASGI application" not in texto, "nada sale de la aplicación"
+    assert (ask.status_code, search.status_code) == (500, 500)
+    assert ask.json() == {"detail": "No se pudo generar la respuesta; reintenta la consulta."}
+    assert search.text == "Internal Server Error", "la misma respuesta que la de Starlette"
+    assert "Fallo al generar la respuesta" in texto
+    assert "Excepción no controlada en POST /search" in texto
+    assert texto.count("RuntimeError: <mensaje omitido>") == 2, "las dos trazas, saneadas"
+    assert re.search(r'"GET /health HTTP/1\.1" 200', texto), "el access log, sin la query"
+    for prohibido in PROHIBIDO:
+        assert prohibido not in texto, f"{prohibido!r} en los logs"
+        assert prohibido not in _exportado(spans), f"{prohibido!r} en los spans"
     assert _span(spans, "normarag.generation").attributes["error.type"] == "RuntimeError"
     assert _span(spans, "POST /ask").status.status_code is StatusCode.ERROR
-    for prohibido in PROHIBIDO:
-        assert prohibido not in _exportado(spans)
-        assert prohibido not in logs.text()
+    assert _span(spans, "normarag.search").attributes["error.type"] == "RuntimeError"
 
 
 def test_la_telemetria_nativa_de_fastapi_queda_bajo_control() -> None:
@@ -762,7 +819,7 @@ def log_del_worker() -> Iterator[RegistrosDelWorker]:
     nuevo: httpx y RQ como vienen de fábrica, sin la política de normarag."""
     import httpcore  # noqa: F401 - registra su logger
 
-    tocados = ("httpx", "httpcore", *observability._RQ_LOGGERS)
+    tocados = (*observability._QUIET_LOGGERS, *observability._RQ_LOGGERS)
     antes = {n: (logging.getLogger(n).level, list(logging.getLogger(n).filters)) for n in tocados}
     for nombre in tocados:
         logging.getLogger(nombre).setLevel(logging.NOTSET)
@@ -778,6 +835,31 @@ def log_del_worker() -> Iterator[RegistrosDelWorker]:
     for nombre, (level, filtros) in antes.items():
         logging.getLogger(nombre).setLevel(level)
         logging.getLogger(nombre).filters[:] = filtros
+
+
+def test_configure_privacy_fija_la_politica_de_logs_de_terceros(
+    log_del_worker: RegistrosDelWorker,
+) -> None:
+    """httpx, httpcore y LiteLLM (que en DEBUG escribe el prompt) nunca por debajo
+    de WARNING; los filtros de RQ y del access log de uvicorn, una sola vez."""
+    for _ in range(2):
+        observability.configure_privacy(Settings(_env_file=None))
+    for nombre in observability._QUIET_LOGGERS:
+        assert logging.getLogger(nombre).level == logging.WARNING, nombre
+    for nombre in observability._RQ_LOGGERS:
+        filtros = logging.getLogger(nombre).filters
+        assert [type(f) for f in filtros].count(observability.RqJobArgumentsFilter) == 1
+    acceso = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("203.0.113.7:5000", "GET", f"/health?q={CONSULTA}", "1.1", 200),
+        None,
+    )
+    assert logging.getLogger("uvicorn.access").filter(acceso)
+    assert acceso.getMessage() == '203.0.113.7:5000 - "GET /health HTTP/1.1" 200'
 
 
 def test_la_consulta_de_arxiv_no_sale_en_los_logs_del_worker(
