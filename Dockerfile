@@ -37,9 +37,12 @@ RUN mkdir -p /deps/src/normarag \
     && pip install --no-cache-dir --prefix=/install . \
     # Driver Postgres: fuera de las deps core mínimas a propósito (ver README).
     && pip install --no-cache-dir --prefix=/install "psycopg[binary]>=3.1" \
-    && if [ -n "$EXTRAS" ]; then \
+    # Sin espacios: "embed-cpu, ocr" vale lo mismo que "embed-cpu,ocr" aquí y
+    # en la etapa runtime, que decide con este mismo valor si instala tesseract.
+    && extras="$(printf '%s' "$EXTRAS" | tr -d '[:space:]')" \
+    && if [ -n "$extras" ]; then \
          pip install --no-cache-dir --prefix=/install \
-           ${TORCH_INDEX_URL:+--extra-index-url "$TORCH_INDEX_URL"} ".[${EXTRAS}]"; \
+           ${TORCH_INDEX_URL:+--extra-index-url "$TORCH_INDEX_URL"} ".[${extras}]"; \
        fi
 
 # Capa 2 — el código real, con sus dependencias ya resueltas arriba.
@@ -58,13 +61,17 @@ LABEL org.opencontainers.image.source="https://github.com/jaisato/normarag" \
 ARG EXTRAS="embed-cpu,ratelimit,obs,rerank"
 
 # curl para el HEALTHCHECK. Tesseract (motor OCR de la ingesta local, con el
-# idioma español) solo cuando el grupo "ocr" está en EXTRAS: son ~110 MB de
-# binario, modelos de idioma y librerías de imagen que la ingesta del BOE no
-# usa. El mismo EXTRAS instala arriba pypdfium2 + Pillow, así que un único
-# valor (IMAGE_EXTRAS en compose) activa las dos mitades del OCR.
-RUN apt-get update \
+# idioma español; tesseract-ocr trae además eng y osd como dependencias) solo
+# cuando el grupo "ocr" está en EXTRAS: son ~110 MB de binario, modelos de
+# idioma y librerías de imagen que la ingesta del BOE no usa. El mismo EXTRAS
+# instala arriba pypdfium2 + Pillow, así que un único valor (IMAGE_EXTRAS en
+# compose) activa las dos mitades del OCR. Los espacios se quitan antes de
+# comparar, como en el builder: con "rerank, ocr" el case no casaba y la imagen
+# salía con pypdfium2 pero sin tesseract.
+RUN extras="$(printf '%s' "$EXTRAS" | tr -d '[:space:]')" \
+    && apt-get update \
     && apt-get install -y --no-install-recommends curl \
-    && case ",${EXTRAS}," in \
+    && case ",${extras}," in \
          *,ocr,*) apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-spa ;; \
        esac \
     && rm -rf /var/lib/apt/lists/*

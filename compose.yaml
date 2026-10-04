@@ -30,6 +30,17 @@ x-app-env: &app-env
   NORMARAG_LLM_MODEL: ${NORMARAG_LLM_MODEL:-ollama/qwen3:8b}
   NORMARAG_ADMIN_API_KEY: ${NORMARAG_ADMIN_API_KEY:?define NORMARAG_ADMIN_API_KEY (ejecuta "make secrets")}
   NORMARAG_DATA_DIR: /app/data
+  # Ingesta local y OCR (--source local). Los contenedores no leen el .env del
+  # host: lo que no se pase aquí no llega al worker. NORMARAG_OCR_ENABLED=true
+  # exige una imagen construida con "ocr" en IMAGE_EXTRAS (la de GHCR no lo
+  # lleva): el worker no arranca si falta tesseract o su idioma.
+  NORMARAG_OCR_ENABLED: ${NORMARAG_OCR_ENABLED:-false}
+  NORMARAG_OCR_LANGUAGES: ${NORMARAG_OCR_LANGUAGES:-spa}
+  NORMARAG_OCR_DPI: ${NORMARAG_OCR_DPI:-220}
+  NORMARAG_OCR_MIN_CHARS_PER_PAGE: ${NORMARAG_OCR_MIN_CHARS_PER_PAGE:-80}
+  NORMARAG_OCR_PAGE_TIMEOUT_SECONDS: ${NORMARAG_OCR_PAGE_TIMEOUT_SECONDS:-180}
+  NORMARAG_LOCAL_MAX_FILE_MB: ${NORMARAG_LOCAL_MAX_FILE_MB:-100}
+  NORMARAG_LOCAL_MAX_PAGES: ${NORMARAG_LOCAL_MAX_PAGES:-1000}
 
 services:
   qdrant:
