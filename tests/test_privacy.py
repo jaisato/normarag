@@ -64,6 +64,11 @@ def captura() -> None:
         ("tel. 612.345.678", "[TELEFONO]", "345.678"),
         ("+34 612.345.678", "[TELEFONO]", "345.678"),
         ("Teléfono: 912.345.678", "[TELEFONO]", "345.678"),
+        # IBAN con puntos y teléfono con el primer grupo entre paréntesis.
+        ("IBAN ES91.2100.0418.4502.0005.1332", "[IBAN]", "0418.4502"),
+        ("es91.2100.0418.45.0200051332", "[IBAN]", "0200051332"),
+        ("llamad al +34 (612) 345 678", "[TELEFONO]", "345 678"),
+        ("o al 0034 (912) 34 56 78", "[TELEFONO]", "34 56 78"),
     ],
 )
 def test_redacta_la_pii_basica(texto: str, marcador: str, dato: str) -> None:
@@ -87,6 +92,9 @@ def test_redacta_la_pii_basica(texto: str, marcador: str, dato: str) -> None:
         # Veinte cifras cuyos dígitos de control no cuadran no son una cuenta.
         "los ejercicios 2021 2022 2023 2024 2025",
         "el expediente 12345678901234567890",
+        # Paréntesis y puntos sin el prefijo +34 no son un teléfono ni un IBAN.
+        "artículo 612 (612) 345 678 del texto refundido",
+        "un importe de 1.234.567.890.123 euros",
     ],
 )
 def test_no_redacta_referencias_normativas_ni_importes(texto: str) -> None:
@@ -441,12 +449,62 @@ def test_error_type_como_la_telemetria_de_fastapi() -> None:
 def test_log_exception_no_usa_exc_info(caplog: pytest.LogCaptureFixture) -> None:
     """Con ``exc_info`` el formateador imprimiría el mensaje original."""
     log = logging.getLogger("normarag.test")
+    secreto = MENSAJE  # en un dato, no en la línea de código del marco
     try:
-        raise RuntimeError("SECRETO_CENTINELA")
+        raise RuntimeError(secreto)
     except RuntimeError as exc:
         with caplog.at_level(logging.ERROR, logger="normarag.test"):
-            privacy.log_exception(log, "Fallo", exc, secrets=["SECRETO_CENTINELA"])
+            privacy.log_exception(log, "Fallo", exc, secrets=[secreto])
     [registro] = caplog.records
     assert registro.exc_info is None
     assert "Fallo" in caplog.text and "RuntimeError" in caplog.text
-    assert "SECRETO_CENTINELA" not in caplog.text
+    assert secreto not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("texto", "sobrerredactado"),
+    [
+        # Lo que la redacción se lleva de más (README > Observabilidad y privacidad).
+        ("expediente 612345678", "expediente [TELEFONO]"),
+        ("importe 700000000 euros", "importe [TELEFONO] euros"),
+        ("ISBN 978-84-340-2345-6", "ISBN 978-[TELEFONO]-6"),
+        # Un importe con «y» o «a» detrás cuando la letra es justo la de control.
+        ("pagó 4.000.005 y luego", "pagó [DNI] luego"),
+    ],
+)
+def test_lo_que_se_sobrerredacta_esta_documentado(texto: str, sobrerredactado: str) -> None:
+    """Falsos positivos conocidos: el README los enumera. Si alguno deja de
+    redactarse, hay que quitarlo de allí."""
+    assert privacy.redact_pii(texto) == sobrerredactado
+    assert privacy._DNI_LETTERS[4000005 % 23] == "Y"
+
+
+def test_scrub_no_toca_los_marcos_ni_parte_de_una_palabra() -> None:
+    """Con la consulta «rag», los marcos salían como ``norma[retirado]/...``: además
+    de desfigurar la traza, delataba qué se había consultado. Los marcos son rutas
+    y líneas de código; un texto corto solo se retira como palabra entera."""
+    try:
+        privacy.fingerprint(None)  # type: ignore[arg-type] - falla en un marco de normarag
+    except AttributeError as exc:
+        texto = privacy.exception_text(exc, secrets=["rag", "text", "fingerprint"])
+    assert f"normarag{os.sep}privacy.py" in texto and "in fingerprint" in texto
+    assert "text.split()" in texto, "la línea de código, intacta"
+    assert privacy.REMOVED not in texto
+
+    class ErrorPropio(privacy.SafeMessageError):
+        pass
+
+    mensaje = "la consulta rag no vale; normarag, paragraph y drag quedan"
+    texto = privacy.exception_text(_lanzar(ErrorPropio(mensaje)), secrets=["rag"])
+    assert texto.endswith(
+        "ErrorPropio: la consulta [retirado] no vale; normarag, paragraph y drag quedan"
+    )
+    # Un texto largo se sigue retirando aunque vaya pegado a otro.
+    largo = "CENTINELA_CONSULTA_LARGA"
+    texto = privacy.exception_text(_lanzar(ErrorPropio(f"x{largo}y")), secrets=[largo])
+    assert texto.endswith("ErrorPropio: x[retirado]y")
+
+
+def test_scrub_ignora_los_textos_de_menos_de_tres_caracteres() -> None:
+    assert privacy.scrub("ab a abc", ["ab", "a", ""]) == "ab a abc"
+    assert privacy.scrub("abc xabc", ["abc"]) == "[retirado] xabc"

@@ -81,6 +81,17 @@ def _keyed_hex(data: bytes, chars: int) -> str:
     return hmac.new(_hash_key, data, hashlib.sha256).hexdigest()[:chars]
 
 
+def keyed_digest(data: bytes) -> str:
+    """HMAC-SHA256 completo (64 hex) con la clave de las huellas.
+
+    Para claves internas derivadas de un texto del usuario que no deben poder
+    confirmarse por diccionario: la de la caché de respuestas en Redis
+    (:func:`normarag.generation.cache.cache_key`). Cambiar la clave las cambia
+    todas.
+    """
+    return hmac.new(_hash_key, data, hashlib.sha256).hexdigest()
+
+
 def set_capture_content(enabled: bool) -> None:
     """Activa o desactiva la captura de contenido para todo el proceso.
 
@@ -138,8 +149,8 @@ _PII_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]
     # al principio de una tirada de caracteres válidos (sin backtracking cuadrático).
     (re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}"), "[EMAIL]"),
     # IBAN español (ES + 22 cifras) en cualquier caja, agrupado como sea: de 4 en
-    # 4, como la cuenta (ES91 2100 0418 45 0200051332) o con «ES 91».
-    (re.compile(r"\bES[ -]?\d{2}(?:[ -]?\d){20}\b", re.IGNORECASE), "[IBAN]"),
+    # 4, como la cuenta (ES91 2100 0418 45 0200051332), con «ES 91» o con puntos.
+    (re.compile(r"\bES[ .-]?\d{2}(?:[ .-]?\d){20}\b", re.IGNORECASE), "[IBAN]"),
     # IBAN de otros países: el estándar los escribe en mayúsculas, y exigirlas
     # evita confundir "ab12 para cada" con un IBAN.
     (re.compile(r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?\b"), "[IBAN]"),
@@ -166,9 +177,13 @@ _PII_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]
     ),
     # Teléfono con puntos: solo detrás del prefijo o de «tel.», «teléfono»,
     # «móvil», «fijo» o «fax». Sin ese contexto, «612.345.678» son los millares
-    # de un importe.
+    # de un importe. Detrás del prefijo, también con el primer grupo entre
+    # paréntesis («+34 (612) 345 678»).
     (
-        re.compile(r"(?<![\w+])(?:\(?\+34\)?|0034)[ .-]?[6789](?:[ .-]?\d){8}(?!\w)"),
+        re.compile(
+            r"(?<![\w+])(?:\(?\+34\)?|0034)[ .-]?"
+            r"(?:\([6789]\d{2}\)|[6789](?:[ .-]?\d){2})(?:[ .-]?\d){6}(?!\w)"
+        ),
         "[TELEFONO]",
     ),
     (
@@ -388,31 +403,34 @@ def _message_line(exc: BaseException) -> str:
     return f"{error_type(exc)}: {message}" if message else error_type(exc)
 
 
-def _exception_block(exc: BaseException, depth: int) -> str:
+def _exception_block(exc: BaseException, depth: int, variants: _Variants) -> str:
     lines: list[str] = []
     if exc.__traceback__ is not None:
         lines.append("Traceback (most recent call last):\n")
         lines.extend(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
-    lines.append(_message_line(exc) + "\n")
+    # Solo la línea del mensaje pasa por la retirada de textos conocidos y la
+    # redacción: los marcos son rutas y líneas de código, no datos del usuario.
+    lines.append(redact_pii(_scrub_variants(_message_line(exc), variants)) + "\n")
     if isinstance(exc, BaseExceptionGroup):
         for number, sub in enumerate(exc.exceptions, 1):
             if depth >= _MAX_GROUP_DEPTH:
                 lines.append(f"  | ... {len(exc.exceptions) - number + 1} excepción(es) más\n")
                 break
             lines.append(f"  +-- {number} ----\n")
-            nested = _sanitized_traceback(sub, depth + 1)
+            nested = _sanitized_traceback(sub, depth + 1, variants)
             lines.extend(f"  | {line}\n" for line in nested.splitlines())
     return "".join(lines)
 
 
-def _sanitized_traceback(exc: BaseException, depth: int = 0) -> str:
+def _sanitized_traceback(exc: BaseException, depth: int = 0, variants: _Variants = ()) -> str:
     """Como ``traceback.format_exception``, sin mensajes: tipos, marcos y errno.
 
     Sigue la cadena (``__cause__`` y ``__context__`` salvo que se haya
     suprimido con ``from None``) y la escribe en el mismo orden que Python, de
     la primera excepción a la última. Los marcos son código (fichero, línea,
-    función y la línea de código), no datos; no se incluyen las variables
-    locales ni las notas de las excepciones (``add_note``).
+    función y la línea de código), no datos: salen tal cual; no se incluyen las
+    variables locales ni las notas de las excepciones (``add_note``). De las
+    líneas de mensaje se retiran los textos conocidos (``variants``).
     """
     chain: list[tuple[BaseException, str]] = []
     seen: set[int] = set()
@@ -429,7 +447,7 @@ def _sanitized_traceback(exc: BaseException, depth: int = 0) -> str:
             current = None
     parts: list[str] = []
     for item, link_to_next in reversed(chain):
-        parts.append(_exception_block(item, depth))
+        parts.append(_exception_block(item, depth, variants))
         if link_to_next:
             parts.append(link_to_next)
     return "".join(parts)
@@ -466,19 +484,46 @@ def secret_variants(secret: str) -> set[str]:
     return variants
 
 
-def scrub(text: str, secrets: Iterable[str]) -> str:
-    """Retira de ``text`` cada aparición de los textos conocidos y de sus variantes."""
-    variants = {
-        variant
-        for secret in secrets
-        if secret and len(secret) >= 3
-        for variant in secret_variants(secret)
-        if len(variant) >= 3
-    }
+#: Un texto conocido más corto que esto solo se retira como palabra entera: la
+#: consulta «rag» no puede convertir «normarag» en «norma[retirado]» (y delatar
+#: así lo que se consultó). Por debajo de 3 caracteres, no se retira.
+_SHORT_SECRET_CHARS = 8
+#: Las variantes de los textos conocidos, de la más larga a la más corta, y si
+#: se retiran solo como palabra entera.
+_Variants = Sequence[tuple[str, bool]]
+
+
+def _secret_variants(secrets: Iterable[str]) -> _Variants:
+    whole_word: dict[str, bool] = {}
+    for secret in secrets:
+        if not secret or len(secret) < 3:
+            continue
+        short = len(secret) < _SHORT_SECRET_CHARS
+        for variant in secret_variants(secret):
+            if len(variant) >= 3:
+                # Si un texto largo da la misma variante, gana la retirada sin límites.
+                whole_word[variant] = whole_word.get(variant, True) and short
     # Los más largos primero: una ruta contiene su nombre de fichero.
-    for variant in sorted(variants, key=len, reverse=True):
-        text = text.replace(variant, REMOVED)
+    return sorted(whole_word.items(), key=lambda item: len(item[0]), reverse=True)
+
+
+def _scrub_variants(text: str, variants: _Variants) -> str:
+    for variant, whole_word in variants:
+        if whole_word:
+            text = re.sub(rf"(?<!\w){re.escape(variant)}(?!\w)", REMOVED, text)
+        else:
+            text = text.replace(variant, REMOVED)
     return text
+
+
+def scrub(text: str, secrets: Iterable[str]) -> str:
+    """Retira de ``text`` cada aparición de los textos conocidos y de sus variantes.
+
+    Los de menos de 8 caracteres, solo como palabra entera; los de menos de 3,
+    nunca (retirarlos de dentro de otras palabras desfigura el texto y deja ver
+    qué se buscaba).
+    """
+    return _scrub_variants(text, _secret_variants(secrets))
 
 
 def exception_text(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
@@ -492,11 +537,12 @@ def exception_text(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
     (de un ``OSError``, su errno; de un :class:`SafeMessageError`, su mensaje).
     Además se retiran los textos conocidos (``secrets``: la consulta, los
     fragmentos, la ruta) en todas sus formas escapadas y se redacta la PII
-    básica. Con la captura activa, la traza completa con la PII redactada.
+    básica de las líneas de mensaje; los marcos (rutas y líneas de código) salen
+    tal cual. Con la captura activa, la traza completa con la PII redactada.
     """
     if _capture_content:
         return redact_pii("".join(traceback.format_exception(exc)).rstrip())
-    return redact_pii(scrub(_sanitized_traceback(exc).rstrip(), secrets))
+    return _sanitized_traceback(exc, variants=_secret_variants(secrets)).rstrip()
 
 
 def log_exception(
