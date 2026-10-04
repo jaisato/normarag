@@ -4,19 +4,26 @@ Flujo BOE (idempotente): sumario del día -> por cada documento nuevo o
 modificado: descargar XML, guardar crudo, parsear, chunking estructural,
 enriquecimiento contextual, dedup y upsert en Qdrant. El estado vive en el
 registro (Postgres/SQLite) para que relanzar no duplique trabajo.
+
+Los ficheros locales (``--source local``: PDF e imágenes, con OCR opcional
+para los escaneados) recorren el mismo camino desde el crudo en adelante.
 """
 
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import logging
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from normarag.config import Settings
 from normarag.ingestion.arxiv import ArxivClient
 from normarag.ingestion.boe import BoeClient, BoeSummaryItem, iter_summary_items
+from normarag.ingestion.local import SOURCE as LOCAL_SOURCE
+from normarag.ingestion.local import discover_local_files
 from normarag.ingestion.registry import IngestionRegistry
 from normarag.ingestion.storage import build_raw_store
 from normarag.processing.chunker import Chunk, chunk_document
@@ -26,7 +33,14 @@ from normarag.processing.contextual import (
     header_reserve_for,
 )
 from normarag.processing.dedup import content_hash, deduplicate_chunks
+from normarag.processing.ocr import (
+    PDF_SUFFIXES,
+    build_ocr_engine,
+    extract_document_text,
+    require_pdf_support,
+)
 from normarag.processing.parser import parse_boe_document
+from normarag.processing.plaintext import parse_plain_text
 
 logger = logging.getLogger("normarag.ingestion.pipeline")
 
@@ -420,6 +434,130 @@ async def ingest_arxiv_query(
     return report
 
 
+def ingest_local_files(
+    paths: Iterable[str | Path],
+    settings: Settings,
+    *,
+    skip_index: bool = False,
+    force: bool = False,
+    recursive: bool = True,
+) -> IngestReport:
+    """Ingesta PDF e imágenes locales (ficheros sueltos o directorios).
+
+    Cada página aporta su capa de texto; las que no la tienen (escaneos) pasan
+    por el OCR si ``NORMARAG_OCR_ENABLED`` está activo, y quedan vacías si no.
+    El texto resultante se estructura por artículos cuando los hay (mismos
+    patrones que el XML del BOE) o por páginas, y de ahí en adelante el camino
+    es el de cualquier otra fuente: registro, crudo, chunking, cabecera
+    contextual, dedup, upsert y barrido de versiones anteriores.
+
+    Es síncrona a propósito: no hay red, y el OCR es CPU puro.
+
+    Raises:
+        OcrUnavailableError: si falta el grupo ``ocr`` (y hay PDF que leer) o
+            el OCR está activo y no hay binario. Se comprueba **antes** del
+            bucle: un fallo por documento habría dejado el registro lleno de
+            errores idénticos.
+    """
+    report = IngestReport(source=LOCAL_SOURCE)
+    files = discover_local_files(paths, recursive=recursive)
+    logger.info("Ingesta local: %d fichero(s) admitido(s)", len(files))
+    if not files:
+        return report
+
+    if any(f.suffix in PDF_SUFFIXES for f in files):
+        require_pdf_support()
+    engine = build_ocr_engine(settings)
+
+    registry = IngestionRegistry(settings.postgres_dsn)
+    raw_store = build_raw_store(settings)
+    indexer = None if skip_index else _build_indexer(settings)
+
+    for local_file in files:
+        doc_id = local_file.doc_id
+        try:
+            content = local_file.path.read_bytes()
+            sha = hashlib.sha256(content).hexdigest()
+            if not force and not registry.should_process(doc_id, sha):
+                report.skipped += 1
+                continue
+            registry.register_pending(
+                doc_id, source=LOCAL_SOURCE, sha256=sha, title=local_file.path.name
+            )
+            raw_store.save(LOCAL_SOURCE, local_file.raw_id, content, suffix=local_file.suffix)
+
+            extracted = extract_document_text(
+                content,
+                suffix=local_file.suffix,
+                engine=engine,
+                dpi=settings.ocr_dpi,
+                min_chars_per_page=settings.ocr_min_chars_per_page,
+            )
+            if not extracted.text.strip():
+                reason = (
+                    "sin texto reconocible"
+                    if engine is not None
+                    else "sin capa de texto y OCR desactivado (NORMARAG_OCR_ENABLED=false)"
+                )
+                logger.warning("%s (%s): %s", doc_id, local_file.path.name, reason)
+                registry.mark_no_content(doc_id, reason)
+                report.empty += 1
+                report.empty_ids.append(doc_id)
+                continue
+
+            doc = parse_plain_text(
+                extracted.page_texts, doc_id=doc_id, titulo=local_file.path.stem
+            )
+            chunks = chunk_document(
+                doc,
+                min_chars=settings.chunk_min_chars,
+                max_chars=settings.chunk_max_chars,
+                header_reserve=header_reserve_for(doc),
+            )
+            chunks = enrich_chunks(chunks, doc)
+            chunks, _ = deduplicate_chunks(chunks)
+            if not chunks:
+                registry.mark_no_content(doc_id, "texto sin fragmentos indexables")
+                report.empty += 1
+                report.empty_ids.append(doc_id)
+                continue
+
+            if indexer is not None:
+                indexer.index_chunks(
+                    chunks,
+                    fuente=LOCAL_SOURCE,
+                    tipo_norma="documento",
+                    rango=doc.rango,
+                    titulo_norma=doc.titulo,
+                    fecha_publicacion=doc.fecha_publicacion,
+                    url_oficial=doc.url_oficial,
+                    doc_sha256=sha,
+                )
+                indexer.purge_stale_points(doc.doc_id, sha)
+                registry.mark_processed(doc_id)
+            else:
+                registry.mark_parsed(doc_id)
+            logger.info(
+                "%s (%s): %d página(s), %d por OCR, %d artículo(s), %d fragmentos",
+                doc_id,
+                local_file.path.name,
+                len(extracted.pages),
+                extracted.ocr_pages,
+                len(doc.articles),
+                len(chunks),
+            )
+            report.processed += 1
+            report.total_chunks += len(chunks)
+        except Exception as exc:  # noqa: BLE001 - un fichero no debe tumbar el lote
+            logger.exception("Error procesando %s (%s)", doc_id, local_file.path)
+            registry.mark_error(doc_id, str(exc))
+            report.errors += 1
+            report.error_ids.append(doc_id)
+
+    logger.info("Ingesta local terminada: %s", report.as_dict())
+    return report
+
+
 def run_ingest_sync(
     source: str,
     date_iso: str | None = None,
@@ -431,13 +569,15 @@ def run_ingest_sync(
     doc_ids: Iterable[str] | None = None,
     force: bool = False,
     consolidated: bool = False,
+    paths: Iterable[str] | None = None,
     settings: Settings | None = None,
 ) -> dict[str, object]:
     """Punto de entrada síncrono (CLI, jobs RQ y BackgroundTasks de FastAPI).
 
     Con ``doc_ids`` se ingieren esos documentos por identificador y se ignora la
     fecha: es la vía para traer normas de referencia que no están en ningún
-    sumario reciente.
+    sumario reciente. Con ``source="local"``, ``paths`` son los ficheros o
+    directorios (PDF e imágenes) a ingerir.
     """
     settings = settings or Settings()
     if source == "boe":
@@ -473,6 +613,11 @@ def run_ingest_sync(
                 force=force,
             )
         )
+    elif source == LOCAL_SOURCE:
+        rutas = [p for p in (paths or []) if str(p).strip()]
+        if not rutas:
+            raise ValueError("La fuente 'local' necesita al menos una ruta (--path)")
+        report = ingest_local_files(rutas, settings, skip_index=skip_index, force=force)
     else:
-        raise ValueError(f"Fuente no soportada: {source!r} (usa 'boe' o 'arxiv')")
+        raise ValueError(f"Fuente no soportada: {source!r} (usa 'boe', 'arxiv' o 'local')")
     return report.as_dict()

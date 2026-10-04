@@ -53,9 +53,20 @@ LABEL org.opencontainers.image.source="https://github.com/jaisato/normarag" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.description="NormaRAG: RAG normativo con Qdrant híbrido y RAGAS"
 
-# curl para el HEALTHCHECK.
+# Mismo ARG que en el builder (un ARG no cruza etapas): decide si se instala
+# el binario de Tesseract.
+ARG EXTRAS="embed-cpu,ratelimit,obs,rerank"
+
+# curl para el HEALTHCHECK. Tesseract (motor OCR de la ingesta local, con el
+# idioma español) solo cuando el grupo "ocr" está en EXTRAS: son ~110 MB de
+# binario, modelos de idioma y librerías de imagen que la ingesta del BOE no
+# usa. El mismo EXTRAS instala arriba pypdfium2 + Pillow, así que un único
+# valor (IMAGE_EXTRAS en compose) activa las dos mitades del OCR.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
+    && case ",${EXTRAS}," in \
+         *,ocr,*) apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-spa ;; \
+       esac \
     && rm -rf /var/lib/apt/lists/*
 
 # Usuario no-root.

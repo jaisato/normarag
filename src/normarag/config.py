@@ -235,6 +235,30 @@ class Settings(BaseSettings):
     ingest_requeue_after_hours: int = 6
     arxiv_base_url: str = "https://export.arxiv.org/api/query"
 
+    # --- OCR (ingesta local de PDF escaneados e imágenes) ---------------------
+    #: Reconoce el texto de las páginas sin capa de texto (escaneos) y de las
+    #: imágenes en ``--source local``. Apagado por defecto: exige el grupo
+    #: opcional ``ocr`` (pypdfium2 + Pillow) y el binario ``tesseract`` con su
+    #: paquete de idioma. Con OCR apagado, los PDF con capa de texto se
+    #: ingieren igual y una página escaneada queda vacía (``no_content`` si lo
+    #: está el documento entero): la ingesta no se cae por una capacidad que
+    #: nadie activó.
+    ocr_enabled: bool = False
+    #: Motor de reconocimiento. Solo Tesseract (binario del sistema, vía
+    #: subprocess): previsible, en CPU y sin arrastrar un framework de deep
+    #: learning a la imagen. Un segundo motor añade aquí su valor.
+    ocr_engine: Literal["tesseract"] = "tesseract"
+    #: Idiomas de Tesseract (``spa``, ``spa+eng``...). Cada uno exige su
+    #: paquete ``tesseract-ocr-<idioma>``.
+    ocr_languages: str = "spa"
+    #: Resolución a la que se rasteriza cada página antes del OCR. 200-300 es
+    #: el rango útil: por encima crece la RAM y el tiempo sin ganar precisión.
+    ocr_dpi: int = 220
+    #: Letras mínimas de la capa de texto de una página para darla por válida.
+    #: Por debajo (un escaneo con solo la cabecera impresa o el número de
+    #: página como texto) la página se rasteriza y pasa por el OCR.
+    ocr_min_chars_per_page: int = 80
+
     # --- Evaluación ---------------------------------------------------------
     #: Juez LLM para RAGAS (vía LiteLLM); vacío => usar llm_model.
     judge_model: str = ""

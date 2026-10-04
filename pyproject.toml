@@ -41,6 +41,21 @@ dev = [
     "respx>=0.21",
     "ruff>=0.5",
     "mypy>=1.10",
+    # Lo mismo que el grupo "ocr": los tests de la ingesta local leen PDF de
+    # verdad (capa de texto y rasterizado); el motor OCR sí va simulado, para
+    # que la suite no necesite el binario tesseract.
+    "pypdfium2>=4.30",
+    "pillow>=10.0",
+]
+# Ingesta local de PDF e imágenes con OCR opcional: pypdfium2 (lectura de la
+# capa de texto y rasterizado; licencia permisiva, a diferencia de PyMuPDF) y
+# Pillow (codifica la página a PNG). El motor es el binario tesseract del
+# sistema (tesseract-ocr + tesseract-ocr-spa), que pip no instala. Importación
+# perezosa: sin el grupo, la ingesta del BOE no cambia y la local falla con
+# un mensaje que dice qué instalar.
+ocr = [
+    "pypdfium2>=4.30",
+    "pillow>=10.0",
 ]
 # Reranker cross-encoder. Separado de embed-gpu porque funciona también en CPU;
 # arrastra torch, así que no entra en la instalación de desarrollo por defecto.
