@@ -20,10 +20,65 @@ on:
     workflows: [docker]
     types: [completed]
 
+# Un despliegue cada vez: con dos tags seguidos, el segundo espera a que termine
+# el primero en lugar de cruzarse con él en el VPS (pull, up y rollback a la
+# vez), y si se acumulan varios solo queda en cola el último. El orden lo cierra
+# el job `version`: un tag cuya imagen termina después que la de un tag
+# posterior ya no se despliega. El grupo no puede llamarse como el del job del
+# reutilizable (deploy-vps-<environment>): el llamado y el que llama se
+# bloquearían mutuamente.
+concurrency:
+  group: deploy-vps-normarag
+  cancel-in-progress: false
+
 jobs:
+  version:
+    name: Comprobar que es la última versión publicada
+    # Solo si docker.yml terminó bien (un build fallido no despliega nada) y lo
+    # disparó un push a ESTE repositorio, es decir, un tag v*. workflow_run
+    # también se dispara cuando termina un workflow llamado `docker` en una PR
+    # desde un fork (con el código del fork y con los secretos de aquí): si el
+    # repositorio se hace público, cualquiera podría provocar un despliegue.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    # Leer las ejecuciones de docker.yml de un repositorio privado.
+    permissions:
+      actions: read
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
+    steps:
+      # Si otro tag publicado después ya terminó su imagen, ese tag se despliega
+      # (o ya se desplegó) y este llegaría tarde: desplegarlo devolvería el VPS a
+      # una versión anterior. El orden es el de los push (fecha de creación de
+      # la ejecución de docker.yml), no el de los números de versión.
+      - name: ¿Hay una imagen posterior ya publicada?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          CREATED_AT: ${{ github.event.workflow_run.created_at }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          posteriores=$(
+            gh api "repos/$REPO/actions/workflows/docker.yml/runs?event=push&status=success&per_page=100" \
+              | jq -r --arg created "$CREATED_AT" --argjson id "$RUN_ID" \
+                  '[.workflow_runs[] | select(.id != $id and .created_at > $created) | .head_branch] | join(" ")'
+          )
+          if [ -n "$posteriores" ]; then
+            echo "::notice::No se despliega $TAG: ya hay imagen de un tag posterior ($posteriores)"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
   deploy:
-    # Solo si docker.yml terminó bien: un build fallido no despliega nada.
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    needs: version
+    if: needs.version.outputs.deploy == 'true'
     # El reutilizable no hace checkout ni usa el token: ningún permiso.
     permissions: {}
     uses: jaisato/.github/.github/workflows/deploy-vps.yml@main
@@ -43,9 +98,16 @@ jobs:
       # colección de Qdrant, así que un primer despliegue (antes de ingerir)
       # fallaría siempre y el rollback no tendría a qué volver. El HEALTHCHECK
       # de la imagen sí consulta /ready: `docker compose ps` muestra si el
-      # servicio puede atender de verdad. Con NORMARAG_PRELOAD_MODELS=true,
-      # /health tampoco responde hasta que los modelos están cargados.
+      # servicio puede atender de verdad. Lo que /health NO cubre (ver README):
+      # una versión que no alcanza Qdrant o Postgres pasa la comprobación, y el
+      # worker y el planificador no se comprueban.
       health-url: http://localhost:8010/health
+      # 60 × 5 s = 5 min. Con NORMARAG_PRELOAD_MODELS=true, /health no responde
+      # hasta tener los modelos cargados, y con la caché de modelos vacía (VPS
+      # nuevo, volumen borrado) descargarlos supera los 2,5 min de 30 intentos:
+      # el rollback revertiría un despliegue válido.
+      health-retries: 60
+      health-interval: 5
       ssh-port: ${{ vars.DEPLOY_SSH_PORT || '22' }}
       environment: production
     secrets:
