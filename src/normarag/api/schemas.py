@@ -146,6 +146,11 @@ class IngestRequest(BaseModel):
     max_docs: int | None = Field(default=None, ge=1, le=500)
     enqueue: bool = Field(default=False, description="Encolar en RQ en vez de ejecutar en proceso")
 
+    # Una fecha mal escrita se aceptaba con 202 y reventaba después, ya en el job
+    # (``date.fromisoformat``): RQ lo reintentaba tres veces durante 20 minutos
+    # para acabar igual. Aquí es un 422 inmediato.
+    _valida_fecha = field_validator("date")(_validate_iso_date)
+
 
 class IngestResponse(BaseModel):
     """Respuesta de POST /admin/ingest (202 Accepted)."""
