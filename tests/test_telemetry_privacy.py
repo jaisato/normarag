@@ -1086,3 +1086,416 @@ def test_content_de_una_lista_de_fragmentos(spans: InMemorySpanExporter) -> None
     assert span.attributes["normarag.chunks.count"] == 2
     [vista, _] = span.attributes["normarag.chunks.previews"]
     assert vista.startswith(FRAGMENTO) and "[EMAIL]" in vista
+
+
+# --- Bibliotecas de terceros en DEBUG (SDK de OpenAI, botocore) -------------
+@contextmanager
+def _servidor_local(responder) -> Iterator[str]:
+    """Un servidor HTTP en 127.0.0.1 (sin red): ``responder(método, ruta, cuerpo)``
+    devuelve ``(estado, tipo, cuerpo)``."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Manejador(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _responder(self) -> None:
+            largo = int(self.headers.get("content-length") or 0)
+            cuerpo = self.rfile.read(largo) if largo else b""
+            estado, tipo, salida = responder(self.command, self.path, cuerpo)
+            self.send_response(estado)
+            self.send_header("content-type", tipo)
+            self.send_header("content-length", str(len(salida)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(salida)
+
+        do_GET = do_POST = do_PUT = do_HEAD = _responder
+
+        def log_message(self, *args) -> None:
+            pass
+
+    servidor = ThreadingHTTPServer(("127.0.0.1", 0), Manejador)
+    hilo = threading.Thread(target=servidor.serve_forever, daemon=True)
+    hilo.start()
+    try:
+        yield f"http://127.0.0.1:{servidor.server_port}"
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+@pytest.fixture()
+def bibliotecas_en_debug() -> Iterator[None]:
+    """Deja como estaban los niveles y filtros de los loggers de terceros que el
+    test pone en DEBUG (como hacen el SDK de OpenAI y LiteLLM al importarse)."""
+    nombres = (*observability._QUIET_LOGGERS, "httpcore.http11", "openai._base_client")
+    antes = {n: (logging.getLogger(n).level, list(logging.getLogger(n).filters)) for n in nombres}
+    yield
+    for nombre, (nivel, filtros) in antes.items():
+        logging.getLogger(nombre).setLevel(nivel)
+        logging.getLogger(nombre).filters[:] = filtros
+
+
+def _en_debug_tras_importar(*nombres: str) -> None:
+    """Lo que hace el SDK de OpenAI al importarse con ``OPENAI_LOG=debug`` (y
+    LiteLLM con ``LITELLM_LOG``) después de que normarag haya fijado los niveles."""
+    for nombre in nombres:
+        logging.getLogger(nombre).setLevel(logging.DEBUG)
+
+
+@contextmanager
+def _testigo(*loggers: str) -> Iterator[InMemoryLogExporter]:
+    """Un handler sin filtros en los loggers de la biblioteca: lo que escribiría sin
+    la política de normarag (que el test no sea vacuo)."""
+    testigo = InMemoryLogExporter()
+    for nombre in loggers:
+        logging.getLogger(nombre).addHandler(testigo)
+    try:
+        yield testigo
+    finally:
+        for nombre in loggers:
+            logging.getLogger(nombre).removeHandler(testigo)
+
+
+@pytest.mark.usefixtures("bibliotecas_en_debug")
+def test_en_debug_el_sdk_de_openai_no_escribe_el_prompt(logs: InMemoryLogExporter) -> None:
+    """``--verbose`` pone el raíz en DEBUG y el SDK de OpenAI reajusta su nivel al
+    importarse (``OPENAI_LOG=debug``), después de ``configure_privacy``: escribía
+    cada petición con el prompt (consulta y fragmentos)."""
+    openai = pytest.importorskip("openai")
+    respuesta = json.dumps(
+        {
+            "id": "x",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "ok"},
+                 "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    ).encode()
+    observability.configure_logging(logging.DEBUG)  # como run.py --verbose
+    observability.configure_privacy(Settings(_env_file=None))
+    _en_debug_tras_importar("openai", "httpx", "httpcore")
+
+    with (
+        _servidor_local(lambda *_: (200, "application/json", respuesta)) as url,
+        _testigo("openai", "httpx", "httpcore") as testigo,
+    ):
+        cliente = openai.OpenAI(api_key="sk-prueba", base_url=f"{url}/v1", max_retries=0)
+        completado = cliente.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": f"{TEXTO_FRAGMENTO}\n\n{PREGUNTA}"}],
+        )
+        cliente.close()
+
+    assert completado.choices[0].message.content == "ok"
+    assert CONSULTA in testigo.text(), "sin la política, el SDK escribe el prompt en DEBUG"
+    texto = logs.text()
+    for prohibido in PROHIBIDO:
+        assert prohibido not in texto, f"{prohibido!r} en los logs"
+    assert not [linea for linea in logs.lines if " openai" in linea or " httpx" in linea]
+
+
+@pytest.mark.usefixtures("bibliotecas_en_debug")
+def test_en_debug_botocore_y_urllib3_no_escriben_la_clave_del_crudo(
+    tmp_path: Path, logs: InMemoryLogExporter
+) -> None:
+    """Con el almacén de crudos en MinIO/S3, la clave del objeto es
+    ``raw/local/<slug del nombre>.pdf``: botocore y urllib3 la escriben en DEBUG."""
+    pytest.importorskip("boto3")
+    from normarag.ingestion.storage import build_raw_store
+
+    raw_id = local_doc_id("Nomina CENTINELA_S3 Ana.pdf").removeprefix("local:")
+    observability.configure_logging(logging.DEBUG)
+    with _servidor_local(lambda *_: (200, "application/xml", b"")) as url:
+        settings = Settings(
+            _env_file=None,
+            raw_store_backend="minio",
+            minio_endpoint=url,
+            minio_access_key="clave",
+            minio_secret_key="secreto",
+            data_dir=tmp_path,
+        )
+        observability.configure_privacy(settings)
+        _en_debug_tras_importar("botocore", "boto3", "s3transfer", "urllib3")
+        with _testigo("botocore", "urllib3") as testigo:
+            build_raw_store(settings).save("local", raw_id, b"%PDF-1.4", suffix=".pdf")
+
+    assert raw_id in testigo.text(), "sin la política, botocore escribe la clave en DEBUG"
+    assert raw_id not in logs.text() and "centinela" not in logs.text().lower()
+    assert not [linea for linea in logs.lines if "botocore" in linea or "urllib3" in linea]
+
+
+def test_la_politica_de_terceros_va_en_los_handlers_y_deja_pasar_los_avisos(
+    logs: InMemoryLogExporter,
+) -> None:
+    """El filtro decide por el logger y el nivel, no por el nivel que tenga el logger:
+    descarta lo de las bibliotecas por debajo de WARNING (también de sus loggers
+    hijos) y deja sus avisos y todo lo de normarag."""
+    observability.configure_logging()
+    raiz = logging.getLogger()
+    assert all(
+        any(isinstance(f, observability.ThirdPartyLogFilter) for f in h.filters)
+        for h in raiz.handlers
+    ), "en todos los handlers del raíz"
+    filtro = observability.ThirdPartyLogFilter()
+
+    def pasa(nombre: str, nivel: int) -> bool:
+        return filtro.filter(logging.LogRecord(nombre, nivel, __file__, 1, "x", None, None))
+
+    for nombre in ("openai._base_client", "botocore.endpoint", "urllib3.connectionpool",
+                   "httpcore.http11", "LiteLLM", "anthropic._base_client", "s3transfer.tasks"):
+        assert not pasa(nombre, logging.DEBUG) and not pasa(nombre, logging.INFO), nombre
+        assert pasa(nombre, logging.WARNING), nombre
+    for nombre in ("normarag.api", "openaix", "rq.worker", "uvicorn.error"):
+        assert pasa(nombre, logging.DEBUG), nombre
+
+
+# --- Avisos, hilos, asyncio y arranque ----------------------------------------
+def test_los_avisos_de_python_van_al_log_sin_su_mensaje(logs: InMemoryLogExporter) -> None:
+    """Un aviso lo escribe quien avisa, y una biblioteca puede incluir la consulta."""
+    import warnings
+
+    observability.configure_logging()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.warn(f"aviso de la biblioteca con {PREGUNTA}", UserWarning, stacklevel=1)
+    texto = logs.text()
+    assert re.search(r"WARNING py\.warnings :: .+test_telemetry_privacy\.py:\d+: UserWarning: "
+                     r"<mensaje omitido>", texto), texto
+    for prohibido in PROHIBIDO:
+        assert prohibido not in texto
+
+
+def test_con_captura_los_avisos_salen_redactados(logs: InMemoryLogExporter) -> None:
+    import warnings
+
+    privacy.set_capture_content(True)
+    observability.configure_logging()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.warn(f"aviso con {PREGUNTA}", UserWarning, stacklevel=1)
+    assert CONSULTA in logs.text() and PII["[DNI]"] not in logs.text()
+
+
+def test_un_hilo_que_revienta_sale_saneado(logs: InMemoryLogExporter) -> None:
+    import threading
+
+    observability.configure_logging()
+
+    def revienta() -> None:
+        raise RuntimeError(f"hilo con {PREGUNTA}")
+
+    hilo = threading.Thread(target=revienta, name="hilo-de-prueba")
+    hilo.start()
+    hilo.join()
+    texto = logs.text()
+    assert "Excepción no controlada en el hilo hilo-de-prueba" in texto
+    assert "RuntimeError: <mensaje omitido>" in texto and "in revienta" in texto
+    for prohibido in PROHIBIDO:
+        assert prohibido not in texto
+
+
+def test_una_excepcion_que_termina_el_proceso_sale_saneada(logs: InMemoryLogExporter) -> None:
+    """``sys.excepthook``: lo que Python escribiría en stderr al salir."""
+    observability.configure_logging()
+    try:
+        raise PermissionError(13, "Permission denied", f"/buzon/{CONSULTA}.pdf")
+    except PermissionError as exc:
+        sys.excepthook(type(exc), exc, exc.__traceback__)
+    texto = logs.text()
+    assert "Excepción no controlada; el proceso termina" in texto
+    assert "PermissionError: [Errno 13] Permission denied" in texto
+    assert CONSULTA not in texto
+
+
+def test_el_cli_que_aborta_no_saca_el_mensaje(tmp_path: Path) -> None:
+    """En un proceso de verdad: una excepción que aborta la ingesta llegaba a stderr
+    con su mensaje (la ruta de un OSError, por ejemplo)."""
+    script = textwrap.dedent(
+        """
+        import sys
+        from normarag.ingestion import pipeline, run
+
+        def revienta(*args, **kwargs):
+            raise OSError(5, f"fallo leyendo {sys.argv[1]}")
+
+        pipeline.run_ingest_sync = revienta
+        sys.exit(run.main(["--source", "local", "--path", sys.argv[1]]))
+        """
+    )
+    ruta = str(tmp_path / f"{CONSULTA} Nomina Ana.pdf")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NORMARAG_", "OTEL_"))}
+    env["NORMARAG_POSTGRES_DSN"] = f"sqlite:///{tmp_path / 'r.db'}"
+    result = subprocess.run(
+        [sys.executable, "-c", script, ruta],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Excepción no controlada; el proceso termina" in result.stderr
+    assert "OSError: [Errno 5]" in result.stderr
+    assert CONSULTA not in result.stderr + result.stdout and "Nomina" not in result.stderr
+
+
+def test_el_lifespan_sanea_los_errores_del_bucle_de_eventos(logs: InMemoryLogExporter) -> None:
+    """El manejador de asyncio escribe el repr de la tarea o del futuro que falla
+    sin que nadie recoja su excepción, mensaje incluido."""
+    import asyncio
+
+    cliente = _cliente(captura=False)
+    instalados: list[object] = []
+
+    async def tarea_perdida() -> dict[str, bool]:
+        bucle = asyncio.get_running_loop()
+        instalados.append(bucle.get_exception_handler())
+        fallo = RuntimeError(f"tarea con {PREGUNTA}")
+        futuro = bucle.create_future()
+        futuro.set_exception(fallo)
+        futuro.exception()  # recogida: el aviso es el que se fuerza aquí
+        bucle.call_exception_handler(
+            {"message": "Task exception was never retrieved", "exception": fallo,
+             "future": futuro}
+        )
+        bucle.call_exception_handler({"message": f"Exception in callback f({CONSULTA!r})"})
+        return {"ok": True}
+
+    cliente.app.add_api_route("/tarea-perdida", tarea_perdida)
+    with cliente:
+        assert cliente.get("/tarea-perdida").json() == {"ok": True}
+    assert instalados == [observability.asyncio_exception_handler]
+    texto = logs.text()
+    assert "asyncio: Task exception was never retrieved" in texto
+    assert "RuntimeError: <mensaje omitido>" in texto
+    assert "asyncio: error en el bucle de eventos" in texto, "el callback con su repr, no"
+    for prohibido in PROHIBIDO:
+        assert prohibido not in texto
+
+
+def test_un_fallo_al_arrancar_llega_a_uvicorn_sin_su_mensaje(
+    monkeypatch: pytest.MonkeyPatch, logs: InMemoryLogExporter
+) -> None:
+    """uvicorn registra la traza de lo que sale del lifespan: la ruta de un modelo
+    que no se puede leer, p. ej."""
+    from normarag.api import deps
+
+    ruta = f"/modelos/{CONSULTA}/modelo.bin"
+
+    def revienta(settings: Settings) -> None:
+        raise OSError(2, "No such file or directory", ruta)
+
+    monkeypatch.setattr(deps, "preload_models", revienta)
+    app = create_app(Settings(_env_file=None, preload_models=True, rate_limit_enabled=False))
+    with pytest.raises(RuntimeError) as fallo, TestClient(app):
+        pass
+    assert str(fallo.value) == "fallo al arrancar: FileNotFoundError"
+    assert fallo.value.__cause__ is None and fallo.value.__suppress_context__
+    assert CONSULTA not in "".join(traceback.format_exception(fallo.value))
+    texto = logs.text()
+    assert "Fallo al arrancar la API" in texto
+    assert "FileNotFoundError: [Errno 2] No such file or directory" in texto
+    assert CONSULTA not in texto
+
+
+def test_el_handshake_websocket_no_saca_la_query(logs: InMemoryLogExporter) -> None:
+    """``uvicorn.error`` escribe ``IP - "WebSocket RUTA?QUERY" 403``. La imagen
+    arranca uvicorn con ``--ws none``; el filtro cubre un uvicorn sin la opción."""
+    observability.configure_privacy(Settings(_env_file=None))
+    registro = logging.LogRecord(
+        "uvicorn.error",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "WebSocket %s" %d',
+        ("203.0.113.7:5000", f"/ws?q={CONSULTA}", 403),
+        None,
+    )
+    assert logging.getLogger("uvicorn.error").filter(registro)
+    assert registro.getMessage() == '203.0.113.7:5000 - "WebSocket /ws" 403'
+
+
+def test_la_imagen_y_compose_arrancan_uvicorn_sin_websocket() -> None:
+    raiz = Path(__file__).resolve().parent.parent
+    cmd = (raiz / "Dockerfile").read_text(encoding="utf-8").split("\nCMD ", 1)[1]
+    assert '"--ws", "none"' in cmd
+    assert re.search(r"^\s+UVICORN_WS: none$", (raiz / "compose.yaml").read_text(), re.M)
+
+
+def test_el_span_de_servidor_lleva_el_tipo_del_fallo_no_controlado(
+    spans: InMemorySpanExporter,
+) -> None:
+    """Con SanitizedErrorsMiddleware la excepción no llega a la telemetría de
+    FastAPI, que ponía ``error.type="500"``."""
+
+    class RecuperadorQueFalla:
+        def search(self, query, *, top_k=None, filters=None, expand_parents=False):
+            raise json.JSONDecodeError(f"Qdrant: {query}", "", 0)
+
+    cliente = _cliente(captura=False)
+    cliente.app.dependency_overrides[get_retriever] = lambda: RecuperadorQueFalla()
+    with cliente:
+        assert cliente.post("/search", json={"query": PREGUNTA}).status_code == 500
+    servidor = _span(spans, "POST /search")
+    assert servidor.attributes["error.type"] == "json.decoder.JSONDecodeError"
+    assert servidor.status.status_code is StatusCode.ERROR
+    assert _span(spans, "normarag.search").attributes["error.type"] == (
+        "json.decoder.JSONDecodeError"
+    )
+    assert CONSULTA not in _exportado(spans)
+
+
+def test_la_api_quita_las_cabeceras_de_cualquier_propagador_configurado(
+    spans: InMemorySpanExporter,
+) -> None:
+    """Con ``OTEL_PROPAGATORS=b3`` (o cualquier otro), el contexto llega en otras
+    cabeceras: se quitan las que declare el propagador global."""
+    from opentelemetry import context as otel_context
+    from opentelemetry import propagate
+    from opentelemetry.propagators.textmap import TextMapPropagator
+
+    class PropagadorPropio(TextMapPropagator):
+        vistas: list[str] = []
+
+        def extract(self, carrier, context=None, getter=None):
+            contexto = context if context is not None else otel_context.get_current()
+            valor = (getter.get(carrier, "x-cliente-traza") if getter else None) or []
+            if valor:
+                self.vistas.append(valor[0])
+                remoto = SpanContext(
+                    trace_id=int(valor[0], 16), span_id=1, is_remote=True,
+                    trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                )
+                return set_span_in_context(NonRecordingSpan(remoto), contexto)
+            return contexto
+
+        def inject(self, carrier, context=None, setter=None) -> None:
+            pass
+
+        @property
+        def fields(self) -> set[str]:
+            return {"X-Cliente-Traza"}
+
+    anterior = propagate.get_global_textmap()
+    propagate.set_global_textmap(PropagadorPropio())
+    try:
+        with _cliente(captura=False) as client:
+            respuesta = client.post(
+                "/search",
+                json={"query": "plazo para recurrir"},
+                headers={"x-cliente-traza": "0af7651916cd43dd8448eb211c80319c"},
+            )
+    finally:
+        propagate.set_global_textmap(anterior)
+    assert respuesta.status_code == 200
+    assert PropagadorPropio.vistas == [], "la cabecera no llega a la telemetría"
+    servidor = _span(spans, "POST /search")
+    assert servidor.parent is None
+    assert format(servidor.context.trace_id, "032x") != "0af7651916cd43dd8448eb211c80319c"

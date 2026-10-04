@@ -8,11 +8,13 @@ Endpoints:
 * ``POST /ask/stream``    — ídem en streaming SSE.
 * ``POST /admin/ingest``  — dispara/encola una ingesta (protegido por API key).
 
-Arranque local: ``uvicorn normarag.api.app:app --port 8010``.
+Arranque local: ``uvicorn normarag.api.app:app --port 8010 --ws none`` (la API no
+usa WebSocket: sin ``--ws none``, uvicorn acepta el handshake y lo registra).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, MutableMapping, Sequence
@@ -24,6 +26,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, s
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from fastapi.telemetry import TelemetryConfig
+from opentelemetry import propagate, trace
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from normarag import __version__, observability, privacy
@@ -80,6 +83,17 @@ def _untraced(scope: MutableMapping[str, Any]) -> bool:
 _TRACE_CONTEXT_HEADERS = frozenset({b"traceparent", b"tracestate", b"baggage"})
 
 
+def _trace_context_headers() -> frozenset[bytes]:
+    """Las cabeceras de las que se extrae el contexto de traza: las W3C y las de
+    cualquier propagador configurado (``OTEL_PROPAGATORS=b3,jaeger``...), que es
+    con lo que lee la petición la telemetría de FastAPI."""
+    try:
+        fields = propagate.get_global_textmap().fields
+    except Exception:  # noqa: BLE001 - un propagador roto no puede tumbar la petición
+        fields = set()
+    return _TRACE_CONTEXT_HEADERS | {field.lower().encode("latin-1") for field in fields}
+
+
 class NormaRagApi(FastAPI):
     """La aplicación FastAPI, que descarta el contexto de traza que manda el cliente.
 
@@ -87,7 +101,8 @@ class NormaRagApi(FastAPI):
     cualquier middleware, así que se quita aquí, al entrar: con ``traceparent``
     el cliente elegía el ``trace_id`` de la petición y, con el indicador de
     muestreo a ``00``, suprimía todos sus spans; ``tracestate`` y ``baggage``
-    viajaban con ellos. Cada petición es una traza raíz con un ``trace_id`` del
+    viajaban con ellos. Lo mismo con las de los propagadores que se configuren
+    (B3, Jaeger...). Cada petición es una traza raíz con un ``trace_id`` del
     proceso. Para no reenviarlas tampoco a otros servicios, el proxy puede
     quitarlas antes (README > Observabilidad y privacidad).
     """
@@ -95,16 +110,38 @@ class NormaRagApi(FastAPI):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
             headers = scope.get("headers") or []
-            if any(name.lower() in _TRACE_CONTEXT_HEADERS for name, _ in headers):
+            trace_headers = _trace_context_headers()
+            if any(name.lower() in trace_headers for name, _ in headers):
                 scope = {
                     **scope,
                     "headers": [
                         (name, value)
                         for name, value in headers
-                        if name.lower() not in _TRACE_CONTEXT_HEADERS
+                        if name.lower() not in trace_headers
                     ],
                 }
         await super().__call__(scope, receive, send)
+
+
+def _record_server_error(scope: Scope, exc: Exception) -> None:
+    """El tipo de ``exc`` en el span de servidor, en lugar de ``error.type="500"``.
+
+    La telemetría nativa de FastAPI calcula ``error.type`` al terminar la
+    respuesta con las excepciones que ha visto pasar, y esta no llega a verla
+    (no sale de :class:`SanitizedErrorsMiddleware`): se le entrega con su
+    propio registro de excepciones, que solo guarda la excepción (los logs de
+    esa telemetría están apagados, ver ``_telemetry_config``). El atributo se
+    pone además en el span en curso, para otras instrumentaciones.
+    """
+    trace.get_current_span().set_attribute("error.type", privacy.error_type(exc))
+    try:
+        from fastapi.telemetry._asgi import _exception as register_exception
+
+        register_exception(scope=scope, exc=exc)
+    except Exception:  # noqa: BLE001 # pragma: no cover - otra versión de FastAPI
+        # Es una función interna: si cambia, el span vuelve a decir "500", pero
+        # la respuesta de error no puede romperse por la telemetría.
+        pass
 
 
 class SanitizedErrorsMiddleware:
@@ -115,7 +152,8 @@ class SanitizedErrorsMiddleware:
     el de un proveedor LLM puede repetir el prompt y el de Qdrant, un filtro de
     la petición. Aquí se registra con :func:`normarag.privacy.log_exception` y
     no sale de la aplicación. La respuesta es la misma que la de Starlette
-    (``500 Internal Server Error``); si ya había empezado, se corta.
+    (``500 Internal Server Error``); si ya había empezado, se corta. El span de
+    servidor lleva el tipo de la excepción en ``error.type``, no ``"500"``.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -142,6 +180,7 @@ class SanitizedErrorsMiddleware:
                 f"Excepción no controlada en {scope.get('method', '?')} {route or '(sin ruta)'}",
                 exc,
             )
+            _record_server_error(scope, exc)
             if not started:
                 await PlainTextResponse("Internal Server Error", status_code=500)(
                     scope, receive, send
@@ -252,8 +291,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Sonda de /ready: motor y cliente compartidos, cerrados en el apagado.
     readiness = ReadinessProbe(settings, ttl_seconds=settings.ready_cache_ttl_seconds)
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def startup() -> None:
         if settings.preload_models:
             # En un hilo: la carga es síncrona y larga, y aunque aún no hay
             # tráfico, no conviene bloquear el bucle de eventos del arranque.
@@ -261,6 +299,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with observe_span("preload_models"):
                 await run_in_threadpool(deps.preload_models, settings)
             logger.info("Modelos precargados")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # El manejador por defecto de asyncio escribe el repr de la tarea que
+        # falla sin que nadie recoja su excepción, mensaje incluido.
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(observability.asyncio_exception_handler)
+        try:
+            await startup()
+        except Exception as exc:
+            # uvicorn registra la traza de lo que salga de aquí, mensaje incluido
+            # (la ruta de un modelo que no se puede leer, p. ej.): sale saneada
+            # y uvicorn solo ve el tipo.
+            privacy.log_exception(logger, "Fallo al arrancar la API", exc)
+            loop.set_exception_handler(previous_handler)
+            raise RuntimeError(f"fallo al arrancar: {privacy.error_type(exc)}") from None
         try:
             yield
         finally:
@@ -268,6 +323,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await run_in_threadpool(probe.close)
             if owned_tracer_provider is not None:
                 await run_in_threadpool(owned_tracer_provider.shutdown)
+            loop.set_exception_handler(previous_handler)
 
     app = NormaRagApi(
         title="NormaRAG API",

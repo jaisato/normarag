@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
+import sys
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
@@ -104,7 +107,10 @@ def entorno_aislado(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     La política de privacidad de la telemetría (captura de contenido y clave de
     las huellas) y el proveedor de trazas también son de proceso: un test que
-    los activa no puede dejarlos activos para el siguiente.
+    los activa no puede dejarlos activos para el siguiente. Lo mismo lo que
+    instala ``observability.configure_logging`` (la API, el worker y el CLI la
+    llaman): los ganchos de excepciones, los avisos de Python al log y el filtro
+    de los handlers del raíz (los de pytest duran toda la sesión).
     """
     from normarag import observability, privacy
     from normarag.api import ratelimit
@@ -115,6 +121,7 @@ def entorno_aislado(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         if name.startswith("NORMARAG_"):
             monkeypatch.delenv(name, raising=False)
 
+    hooks = (sys.excepthook, threading.excepthook)
     get_settings.cache_clear()
     reset_singletons()
     ratelimit.reset()
@@ -128,6 +135,12 @@ def entorno_aislado(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     privacy.set_capture_content(False)
     privacy.set_hash_key(None)
     observability.use_tracer_provider(None)
+    sys.excepthook, threading.excepthook = hooks
+    logging.captureWarnings(False)
+    propio = observability.ThirdPartyLogFilter
+    for handler in logging.getLogger().handlers:
+        for added in [f for f in handler.filters if isinstance(f, propio)]:
+            handler.removeFilter(added)
 
 
 @pytest.fixture(scope="session")

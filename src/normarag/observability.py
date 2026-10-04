@@ -37,9 +37,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import sys
+import threading
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import trace
@@ -310,12 +314,30 @@ def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
 
 
 # --- Configuración -------------------------------------------------------------
-#: Bibliotecas que escriben en INFO la URL de cada petición (con su query) y en
-#: DEBUG lo que envían: httpx y httpcore, y LiteLLM, que en DEBUG escribe el
-#: cuerpo de cada petición al proveedor (el prompt, con la consulta y los
-#: fragmentos). Nunca por debajo de WARNING, con o sin captura: su log no pasa
-#: por la redacción de PII.
-_QUIET_LOGGERS = ("httpx", "httpcore", "LiteLLM", "LiteLLM Router", "LiteLLM Proxy")
+#: Bibliotecas que, por debajo de WARNING, escriben lo que envían o adónde:
+#: httpx y httpcore (la URL de cada petición, con su query); LiteLLM y los SDK
+#: de OpenAI y Anthropic (en DEBUG, el cuerpo de cada petición al proveedor: el
+#: prompt, con la consulta y los fragmentos), y botocore, boto3, s3transfer y
+#: urllib3 (la clave de cada objeto del almacén de crudos, que en la ingesta
+#: local es ``raw/local/<slug del nombre>.pdf``). Lo que registran por debajo de
+#: WARNING no sale nunca, con o sin captura: no pasa por la redacción de PII.
+#: Se descarta entero, no se resume en logger y nivel: esa línea no ayuda a
+#: depurar, y un formateador que vuelque los atributos del registro (``args``,
+#: ``extra``) sacaría igualmente el contenido. Ver :class:`ThirdPartyLogFilter`.
+_QUIET_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "LiteLLM",
+    "LiteLLM Router",
+    "LiteLLM Proxy",
+    "openai",
+    "anthropic",
+    "botocore",
+    "boto3",
+    "s3transfer",
+    "urllib3",
+)
+_QUIET_PREFIXES = tuple(f"{name}." for name in _QUIET_LOGGERS)
 #: Loggers de RQ: el del worker registra cada job que revienta con sus
 #: argumentos en ``extra`` (rutas del buzón, consulta de arXiv).
 _RQ_LOGGERS = ("rq.worker", "rq.job", "rq.queue", "rq.registry", "rq.scheduler")
@@ -323,14 +345,159 @@ _RQ_LOGGERS = ("rq.worker", "rq.job", "rq.queue", "rq.registry", "rq.scheduler")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s :: %(message)s"
 
 
-def configure_logging(level: int = logging.INFO) -> None:
-    """Logs del proceso a la salida de error (stderr), con nivel, logger y mensaje.
+def _is_quiet(name: str) -> bool:
+    return name in _QUIET_LOGGERS or name.startswith(_QUIET_PREFIXES)
 
-    Es ``logging.basicConfig``: no hace nada si el logger raíz ya tiene
-    handlers (un ``--log-config`` de uvicorn, un test o quien use normarag como
-    biblioteca mandan). La salida estándar queda para lo que imprime el CLI.
+
+class ThirdPartyLogFilter(logging.Filter):
+    """Descarta lo que registran por debajo de WARNING las bibliotecas de
+    :data:`_QUIET_LOGGERS` (y sus loggers hijos: ``openai._base_client``,
+    ``botocore.endpoint``, ``urllib3.connectionpool``...).
+
+    Subirles el nivel no basta: el SDK de OpenAI (``OPENAI_LOG``) y LiteLLM
+    (``LITELLM_LOG``) lo reajustan al importarse, y LiteLLM se importa de forma
+    perezosa, después de configurar la privacidad. Este filtro va en los
+    handlers del logger raíz (:func:`configure_logging`), por donde pasan todos
+    los registros que propagan, y en los propios loggers de esas bibliotecas,
+    para los handlers que traigan (LiteLLM añade el suyo): el nivel que fijen o
+    un raíz en DEBUG (``--verbose``) ya no cambian lo que sale.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or not _is_quiet(record.name)
+
+
+#: La cabecera de un aviso de Python tal como lo escribe ``warnings.formatwarning``:
+#: ``fichero:línea: Categoría: mensaje`` (y, en otra línea, la línea de código).
+_WARNING_HEAD = re.compile(r"(?P<where>.+?:\d+): (?P<category>[A-Za-z_]\w*): ", re.DOTALL)
+
+
+class WarningsPrivacyFilter(logging.Filter):
+    """Los avisos de Python (``warnings``) en el log, sin su mensaje.
+
+    Con ``logging.captureWarnings`` llegan al logger ``py.warnings`` ya
+    formateados, y el mensaje lo escribe quien avisa: una biblioteca puede
+    incluir la consulta, un fragmento o una ruta. Sale dónde (fichero y línea de
+    código) y la categoría; el mensaje, solo con la captura activa y con la PII
+    básica redactada.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = record.getMessage()
+        if privacy.capture_content_enabled():
+            record.msg = privacy.redact_pii(text)
+        else:
+            match = _WARNING_HEAD.match(text)
+            record.msg = (
+                f"{match['where']}: {match['category']}: {privacy.OMITTED_MESSAGE}"
+                if match
+                else f"Aviso de Python: {privacy.OMITTED_MESSAGE}"
+            )
+        record.args = ()
+        return True
+
+
+def _exception_from(
+    exc_type: type[BaseException], exc: BaseException | None, tb: TracebackType | None
+) -> BaseException:
+    error = exc if exc is not None else exc_type()
+    if error.__traceback__ is None and tb is not None:
+        error = error.with_traceback(tb)
+    return error
+
+
+def _sys_excepthook(
+    exc_type: type[BaseException], exc: BaseException | None, tb: TracebackType | None
+) -> None:
+    """``sys.excepthook``: la excepción que termina el proceso, con la traza saneada.
+
+    La de Python escribe en stderr la traza original, mensaje incluido (la ruta
+    de un ``OSError``, el prompt que repite un proveedor). Una interrupción
+    (Ctrl+C) sale como siempre: no lleva mensaje.
+    """
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc if exc is not None else exc_type(), tb)
+        return
+    privacy.log_exception(
+        logger,
+        "Excepción no controlada; el proceso termina",
+        _exception_from(exc_type, exc, tb),
+    )
+
+
+def _threading_excepthook(args: threading.ExceptHookArgs) -> None:
+    """``threading.excepthook``: la excepción que termina un hilo, saneada."""
+    if issubclass(args.exc_type, SystemExit):
+        return  # como el de Python: un hilo que sale con SystemExit no es un error
+    thread = args.thread.name if args.thread is not None else "?"
+    privacy.log_exception(
+        logger,
+        f"Excepción no controlada en el hilo {thread}",
+        _exception_from(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+def install_exception_hooks() -> None:
+    """Sustituye ``sys.excepthook`` y ``threading.excepthook`` por los saneados.
+
+    Lo hace :func:`configure_logging` en todos los procesos de normarag: el CLI
+    (una excepción que aborta la ingesta), el worker y el planificador, y la
+    API (un hilo que lance una biblioteca).
+    """
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _threading_excepthook
+
+
+#: Un mensaje de asyncio que es texto fijo («Task exception was never
+#: retrieved»), sin el ``repr`` de una tarea o de un callback con sus argumentos.
+_PLAIN_ASYNCIO_MESSAGE = re.compile(r"[A-Za-z][A-Za-z ,.!'-]*")
+
+
+def asyncio_exception_handler(loop: object, context: dict[str, Any]) -> None:
+    """Manejador de errores del bucle de eventos (lo instala el lifespan de la API).
+
+    El de asyncio escribe el contexto con ``repr``: la tarea o el futuro que
+    falló (con el ``repr`` de su excepción, mensaje incluido) y el callback con
+    sus argumentos. Aquí sale el mensaje de asyncio si es texto fijo, y la traza
+    saneada de la excepción.
+    """
+    message = str(context.get("message") or "")
+    if privacy.capture_content_enabled():
+        message = privacy.redact_pii(message)
+    elif not _PLAIN_ASYNCIO_MESSAGE.fullmatch(message):
+        message = "error en el bucle de eventos"
+    exc = context.get("exception")
+    if isinstance(exc, BaseException):
+        privacy.log_exception(logger, f"asyncio: {message}", exc)
+    else:
+        logger.error("asyncio: %s", message)
+
+
+def _add_filter_once(target: logging.Filterer, kind: type[logging.Filter]) -> None:
+    if not any(isinstance(existing, kind) for existing in target.filters):
+        target.addFilter(kind())
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """Logs del proceso a la salida de error (stderr) y lo que nunca pueden llevar.
+
+    El formato (nivel, logger y mensaje) es ``logging.basicConfig``: no hace
+    nada si el logger raíz ya tiene handlers (un ``--log-config`` de uvicorn, un
+    test o quien use normarag como biblioteca mandan). La salida estándar queda
+    para lo que imprime el CLI. Lo de privacidad se aplica siempre:
+
+    * :class:`ThirdPartyLogFilter` en los handlers del raíz;
+    * los avisos de Python, al log (``logging.captureWarnings``) y sin su
+      mensaje (:class:`WarningsPrivacyFilter`);
+    * los ganchos de excepciones no controladas, con la traza saneada
+      (:func:`install_exception_hooks`).
     """
     logging.basicConfig(level=level, format=LOG_FORMAT)
+    for handler in logging.getLogger().handlers:
+        _add_filter_once(handler, ThirdPartyLogFilter)
+    _add_filter_once(logging.getLogger("py.warnings"), WarningsPrivacyFilter)
+    logging.captureWarnings(True)
+    install_exception_hooks()
 
 
 class UvicornAccessQueryFilter(logging.Filter):
@@ -350,9 +517,27 @@ class UvicornAccessQueryFilter(logging.Filter):
         return True
 
 
-def _add_filter_once(target: logging.Logger, kind: type[logging.Filter]) -> None:
-    if not any(isinstance(existing, kind) for existing in target.filters):
-        target.addFilter(kind())
+class UvicornWebSocketQueryFilter(logging.Filter):
+    """Quita la query de la ruta en las líneas de handshake WebSocket de uvicorn.
+
+    ``uvicorn.error`` escribe ``IP - "WebSocket RUTA?QUERY" ESTADO``. La API no
+    usa WebSocket y la imagen arranca uvicorn con ``--ws none`` (sin handshake
+    no hay línea); esto cubre un uvicorn arrancado sin esa opción.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if (
+            isinstance(record.msg, str)
+            and record.msg.startswith('%s - "WebSocket %s"')
+            and isinstance(args, tuple)
+            and len(args) >= 2
+            and isinstance(args[1], str)
+        ):
+            path, separator, _query = args[1].partition("?")
+            if separator:
+                record.args = (args[0], path, *args[2:])
+        return True
 
 
 class RqJobArgumentsFilter(logging.Filter):
@@ -371,31 +556,43 @@ class RqJobArgumentsFilter(logging.Filter):
 
 
 def _apply_logging_policy() -> None:
-    """Lo que la telemetría de terceros puede escribir en los logs del proceso."""
+    """Lo que la telemetría de terceros puede escribir en los logs del proceso.
+
+    El nivel es la primera barrera (evita construir registros que se van a
+    descartar); el filtro, la que no depende de él (:class:`ThirdPartyLogFilter`).
+    """
     for name in _QUIET_LOGGERS:
         library_logger = logging.getLogger(name)
         if library_logger.level < logging.WARNING:  # NOTSET (0) incluido
             library_logger.setLevel(logging.WARNING)
+        _add_filter_once(library_logger, ThirdPartyLogFilter)
+    for handler in logging.getLogger().handlers:
+        _add_filter_once(handler, ThirdPartyLogFilter)
     for name in _RQ_LOGGERS:
         _add_filter_once(logging.getLogger(name), RqJobArgumentsFilter)
     _add_filter_once(logging.getLogger("uvicorn.access"), UvicornAccessQueryFilter)
+    _add_filter_once(logging.getLogger("uvicorn.error"), UvicornWebSocketQueryFilter)
+    _add_filter_once(logging.getLogger("py.warnings"), WarningsPrivacyFilter)
 
 
 def configure_privacy(settings: Settings) -> None:
     """Aplica la política de privacidad de la telemetría a todo el proceso.
 
-    ``NORMARAG_TELEMETRY_CAPTURE_CONTENT`` y lo que pueden escribir en los logs
-    las bibliotecas de terceros (httpx, RQ, el access log de uvicorn). La llaman
-    los puntos de entrada (API, worker, planificador y CLI) antes de emitir nada.
+    ``NORMARAG_TELEMETRY_CAPTURE_CONTENT``, la clave de las huellas y lo que
+    pueden escribir en los logs las bibliotecas de terceros (httpx, los SDK de
+    los proveedores LLM y de S3, RQ, uvicorn). La llaman los puntos de entrada
+    (API, worker, planificador y CLI) después de :func:`configure_logging` y
+    antes de emitir nada.
     """
     _apply_logging_policy()
     privacy.set_hash_key(settings.telemetry_hash_key or None)
     if not privacy.hash_key_configured():
         logger.warning(
-            "NORMARAG_TELEMETRY_HASH_KEY no está definida: las huellas de las consultas "
-            "y los seudónimos de ids y rutas (local:<hex>, ruta:<hex>) usan una clave "
-            "aleatoria de este proceso y no casan con los de otros procesos ni tras un "
-            "reinicio. 'make secrets' la añade al .env (openssl rand -hex 32)."
+            "NORMARAG_TELEMETRY_HASH_KEY no está definida: las huellas de las consultas, "
+            "los seudónimos de ids y rutas (local:<hex>, ruta:<hex>) y las claves de la "
+            "caché de respuestas usan una clave aleatoria de este proceso y no casan con "
+            "los de otros procesos ni tras un reinicio. 'make secrets' la añade al .env "
+            "(openssl rand -hex 32)."
         )
     privacy.set_capture_content(settings.telemetry_capture_content)
     if settings.telemetry_capture_content:

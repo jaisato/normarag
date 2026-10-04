@@ -119,5 +119,8 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
 # --proxy-headers es necesario detrás de Traefik para que la IP del cliente
 # llegue correcta (la usa la limitación de tasa); de qué proxies se acepta la
 # cabecera lo decide FORWARDED_ALLOW_IPS (arriba), no un "*" fijo aquí.
+# --ws none: la API no usa WebSocket, y con el soporte activo uvicorn acepta el
+# handshake de cualquier ruta y escribe en su log la ruta con la query
+# ("WebSocket /ws?q=..." 403).
 CMD ["uvicorn", "normarag.api.app:app", \
-     "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+     "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--ws", "none"]
