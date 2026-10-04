@@ -165,6 +165,9 @@ services:
       NORMARAG_TRACING_ENABLED: ${NORMARAG_TRACING_ENABLED:-false}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4318}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      # Access log de uvicorn: IP del cliente y ruta de cada petición (sin la
+      # query, que quita la API). "false" lo apaga (README > Observabilidad).
+      UVICORN_ACCESS_LOG: ${UVICORN_ACCESS_LOG:-true}
     # Solo loopback por defecto: Traefik (en la misma red Docker) llega al
     # puerto 8000 del contenedor sin pasar por aquí, y el smoke test del
     # despliegue usa localhost. API_BIND=0.0.0.0 lo abre si de verdad hace falta.

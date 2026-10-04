@@ -132,7 +132,8 @@ Otras decisiones de diseño relevantes:
   no-op.
 - **Telemetría sin contenido**: métricas, trazas y logs no llevan el texto de
   las consultas, las respuestas ni los fragmentos, ni rutas o nombres de
-  ficheros locales; solo longitudes, huellas, ids, puntuaciones y latencias.
+  ficheros locales; solo longitudes, huellas con clave (HMAC), ids, puntuaciones
+  y latencias.
   Para depurar, `NORMARAG_TELEMETRY_CAPTURE_CONTENT` añade el texto con la PII
   básica redactada (ver [Observabilidad y privacidad](#observabilidad-y-privacidad)).
 - **Driver Postgres fuera de las deps core**: la lista mínima no incluye
@@ -407,7 +408,7 @@ Tres señales, cada una opcional, con la misma regla de privacidad:
 |---|---|---|
 | Métricas Prometheus (`/metrics`) | `normarag_span_seconds{span}` (duración por etapa: `search`, `retrieval`, `candidates`, `rerank`, `parent_expansion`, `generation`, `preload_models`), `normarag_events_total{kind}`, `normarag_abstentions_total` y `normarag_citations_total{estado}` | grupo `obs` y `NORMARAG_METRICS_ENABLED` (activos en la imagen) |
 | Trazas OpenTelemetry (OTLP/HTTP) | un span de servidor por petición (telemetría nativa de FastAPI; sin `/health`, `/ready`, `/metrics` ni la documentación) y, dentro, `normarag.search` o `normarag.retrieval` (con `candidates`, `rerank` y `parent_expansion` como hijos) y `normarag.generation`; los eventos del pipeline (`ask`, `ask_no_evidence`...) van como eventos del span | grupo `otel`, `NORMARAG_TRACING_ENABLED=true` y un destino OTLP |
-| Logs | API, worker y CLI, por la salida estándar | siempre |
+| Logs | API, worker, planificador y CLI, por la salida de error (stderr) desde INFO, con el formato `fecha NIVEL logger :: mensaje` (la salida estándar del CLI es para su informe) | siempre |
 
 **Lo que sale por defecto.** Ninguna señal lleva el texto de las consultas, de
 las respuestas ni de los fragmentos, ni rutas, nombres o títulos de los
@@ -417,30 +418,53 @@ se llama `clientes/Ana García/nómina.pdf`. Sale esto:
 
 | Dato | Cómo sale |
 |---|---|
-| Consulta y respuesta | longitud y huella: `normarag.query.length`, `normarag.query.hash` (sha256 del texto normalizado, truncado a 16 hex) |
+| Consulta y respuesta | longitud y huella: `normarag.query.length`, `normarag.query.hash` (HMAC-SHA256 del texto normalizado con la clave del despliegue, truncado a 16 hex) |
 | Fragmentos recuperados | cuántos y cuánto mide cada uno, sus puntuaciones y sus ids (punto, documento y artículo) |
-| Id de un documento local | sin el nombre del fichero: `local:1a2b3c4d` (el hash de su ruta relativa, que lo localiza en el registro) |
-| Ruta local (logs de la ingesta) | `ruta:<8 hex>`, el sha256 de la ruta tal como se escribió (`printf %s RUTA \| sha256sum \| cut -c1-8`) |
+| Id de un documento local | sin el nombre del fichero: un seudónimo, `local:<12 hex>` (el HMAC de su id con la clave del despliegue; artículos y fragmentos conservan su sufijo, `#art-14#c0`) |
+| Ruta local (logs de la ingesta) | `ruta:<12 hex>`, el HMAC de la ruta normalizada como `pathlib` (sin barra final, barras dobles ni componentes `.`) tal como la ve el proceso: absoluta y resuelta para los ficheros del buzón; la raíz, como se pasó en `--path` |
 | Filtros de `/search` y `/ask` | sus nombres (`fuente,fecha_desde`), no sus valores |
-| Consulta de una ingesta de arXiv | longitud y huella en el log; la descripción del job de RQ (que el worker escribe en su log) solo dice que la lleva, igual que de las rutas de una ingesta local dice cuántas son |
-| Errores | en los spans, solo el tipo (`error.type`); en los logs, la traza completa, pero sin los textos conocidos (la consulta, los fragmentos, la ruta del fichero) y con la PII básica redactada. El mensaje de un `OSError` lleva la ruta, el de SQLAlchemy sus parámetros (el registro los oculta con `hide_parameters`) y el de un proveedor LLM puede repetir el prompt |
+| Consulta de una ingesta de arXiv | viaja a arXiv en el cuerpo de un POST, no en la URL (que registran httpx y cualquier proxy); en el log, longitud y huella. La descripción del job de RQ solo dice que la lleva, igual que de las rutas de una ingesta local dice cuántas son, y los argumentos del job se quitan de los registros de RQ |
+| Errores | en los spans, solo el tipo (`error.type`, con el formato de FastAPI: `RuntimeError`, `httpx.ConnectError`); en los logs, la traza con los tipos y los marcos y, en lugar del mensaje, `<mensaje omitido>` (de un `OSError`, su errno y el texto del sistema, sin la ruta). El mensaje no lo escribe normarag: el de un `OSError` lleva la ruta con `repr` (escapada, si tiene comillas o no es UTF-8), el de SQLAlchemy sus parámetros (el registro los oculta con `hide_parameters`) y el de un proveedor LLM puede repetir el prompt como `repr` o JSON. Además se retiran los textos conocidos (la consulta, los fragmentos, la ruta) también escapados y se redacta la PII básica. Lo que sale de un job de RQ que revienta es `IngestJobError` con solo el tipo, y ninguna excepción no controlada de la API llega a uvicorn: se registra saneada y la respuesta es un 500 |
 
-La huella permite correlacionar las repeticiones de una pregunta, pero no la
-anonimiza: la de una consulta corta se puede confirmar por diccionario. Es un
-dato seudónimo, no anónimo.
+**Huellas y seudónimos con clave.** Son un HMAC-SHA256 con
+`NORMARAG_TELEMETRY_HASH_KEY`, la misma en la API, el worker, el planificador y
+el CLI para que casen: `make secrets` la genera (y la añade a un `.env` que no
+la tenga); en el VPS, añádela a su `.env`. Sin la clave no se puede confirmar
+por diccionario de qué consulta o de qué fichero sale una huella (con un sha256
+sin clave, la de `despido de <nombre>` o la del id de `Nómina <nombre>.pdf` se
+calculaban en un momento); quien tiene la clave sí puede, así que sigue siendo
+un dato seudónimo, no anónimo. Sin ella, cada proceso usa una aleatoria, lo
+avisa al arrancar y sus huellas no casan con las de otro proceso ni tras un
+reinicio. Para ir de un log al dato, con la clave en el entorno (en los
+contenedores ya está):
+
+```bash
+# El documento del registro detrás de un local:<hex> de un log (id completo y estado)
+docker compose exec worker python -m normarag.privacy buscar local:3f9a1c2b7d4e
+# El seudónimo de una ruta, de un id o la huella de una consulta
+docker compose exec worker python -m normarag.privacy ruta /app/data/inbox/clientes/x.pdf
+docker compose exec api python -m normarag.privacy huella "¿Plazo para recurrir?"
+# Sin Python, el de una ruta (los 12 primeros caracteres):
+printf %s /app/data/inbox/clientes/x.pdf | openssl dgst -sha256 -hmac "$NORMARAG_TELEMETRY_HASH_KEY"
+```
 
 **Captura de contenido, solo para depurar.**
 `NORMARAG_TELEMETRY_CAPTURE_CONTENT=true` añade a trazas y logs el texto
 truncado (`normarag.query.text`, `normarag.answer.text`,
-`normarag.chunks.previews`), los ids locales completos y las rutas, con la PII
-básica redactada: emails, teléfonos, DNI/NIE e IBAN pasan a `[EMAIL]`,
-`[TELEFONO]`, `[DNI]`, `[NIE]` e `[IBAN]`. **No es apta para producción**: la
-redacción es por patrones y no reconoce nombres, direcciones, datos de salud ni
-nada que no tenga una forma fija. La API, el worker y el CLI avisan en el log
-al arrancar con ella.
+`normarag.chunks.previews`), los ids locales completos, las rutas y los
+mensajes de las excepciones, con la PII básica redactada: emails, teléfonos,
+DNI/NIE, IBAN y cuentas pasan a `[EMAIL]`, `[TELEFONO]`, `[DNI]`, `[NIE]`,
+`[IBAN]` y `[CUENTA]`. Un teléfono con puntos solo se reconoce detrás del
+prefijo o de «tel.», «teléfono», «móvil», «fijo» o «fax» (sin ese contexto,
+«612.345.678» son los millares de un importe); un DNI con la letra separada
+por un espacio, si es la de control; una cuenta de 20 cifras sin «ES», si
+cuadran sus dígitos de control. **No es apta para producción**: la redacción es
+por patrones y no reconoce nombres, direcciones, datos de salud ni nada que no
+tenga una forma fija (tampoco un email escrito como `ana(at)example.com`). La
+API, el worker, el planificador y el CLI avisan en el log al arrancar con ella.
 
-**Activar las trazas.** Solo las exporta la API (el worker y el CLI aplican la
-misma política a sus logs):
+**Activar las trazas.** Solo las exporta la API (el worker, el planificador y
+el CLI aplican la misma política a sus logs):
 
 ```bash
 # .env (compose pasa estas variables a la API); reconstruye la imagen con "otel"
@@ -451,25 +475,54 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20...     # si el destino pide cr
 ```
 
 Las `OTEL_*` son las variables estándar de OpenTelemetry y las lee el SDK:
-`OTEL_SERVICE_NAME` (por defecto `normarag-api`), `OTEL_RESOURCE_ATTRIBUTES`,
-`OTEL_TRACES_SAMPLER` y `OTEL_SDK_DISABLED` funcionan como en cualquier otro
-servicio (compose solo pasa las dos de arriba; el resto, en un
-`compose.override.yaml`). El protocolo es OTLP/HTTP y no gRPC: no arrastra
+`OTEL_SERVICE_NAME` y `OTEL_RESOURCE_ATTRIBUTES` mandan sobre los valores por
+defecto (`service.name=normarag-api`, `service.namespace=normarag` y
+`service.version`), y `OTEL_TRACES_SAMPLER` y `OTEL_SDK_DISABLED` funcionan como
+en cualquier otro servicio (compose solo pasa las dos de arriba; el resto, en
+un `compose.override.yaml`). El protocolo es OTLP/HTTP y no gRPC: no arrastra
 `grpcio` y es el único que aceptan algunos destinos. El muestreo por defecto es
 `parentbased_always_on`: si el colector hace muestreo de cola, necesita recibir
 todas las trazas para decidir cuáles guarda. Con `NORMARAG_REQUIRE_EXTRAS=true`
 (la imagen), activar las trazas sin el grupo `otel` es un fallo de arranque.
 
+**Contexto de traza del cliente.** La API descarta las cabeceras `traceparent`,
+`tracestate` y `baggage` de la petición antes de que las lea la telemetría de
+FastAPI: cada petición empieza su propia traza, con un `trace_id` del proceso.
+Con ellas, un cliente elegía el `trace_id` de su petición, suprimía todos sus
+spans con el indicador de muestreo `-00` y colaba texto en `tracestate` y
+`baggage`, que viajan con la traza. La contrapartida: los spans de la API no
+cuelgan de los de un proxy que trace. Para que tampoco lleguen a otros
+servicios detrás de Traefik, quítalas en su router (un valor vacío quita la
+cabecera):
+
+```yaml
+# compose.override.yaml en el VPS, junto a las etiquetas de Despliegue
+services:
+  api:
+    labels:
+      - traefik.http.middlewares.sin-contexto-de-traza.headers.customrequestheaders.traceparent=
+      - traefik.http.middlewares.sin-contexto-de-traza.headers.customrequestheaders.tracestate=
+      - traefik.http.middlewares.sin-contexto-de-traza.headers.customrequestheaders.baggage=
+      - traefik.http.routers.normarag.middlewares=sin-contexto-de-traza
+```
+
 **Dos barreras.** La primera está en los propios spans: `observe_span` solo deja
 salir números, etiquetas controladas e identificadores, y un texto que no se
 haya marcado como seguro sale como longitud y huella; un error sale como su
 tipo. La segunda es un filtro delante del exportador (`normarag/tracing.py`)
-que quita lo que añada cualquier otra instrumentación: la query y la URL
-completa, cuerpos y cabeceras HTTP, la IP y el navegador del cliente, SQL,
-prompts y completions `gen_ai.*`, y el mensaje y la traza de las excepciones.
-En `boe-rag-observability-starter`, de donde viene este diseño, la segunda
-barrera es el OpenTelemetry Collector; aquí no hay Collector, así que va dentro
-del proceso.
+con una lista blanca: de lo que no es `normarag.*` solo salen la plantilla de
+la ruta (`http.route`), el método normalizado, el estado HTTP, `url.scheme`, la
+versión del protocolo, `error.type`, `exception.type`, el nombre de la función
+(`code.function.name`) y `service.*`; de los eventos, los del pipeline y el de
+una excepción (sin su mensaje ni su traza); y los contextos (el del span, el de
+su padre y los de sus enlaces) salen sin `tracestate`. Nada más de lo que añada
+cualquier otra instrumentación: ni la ruta real (`url.path`) ni la query, ni el
+host (`server.address`, la cabecera Host), ni el método tal como llegó, ni
+cuerpos o cabeceras HTTP, la IP o el navegador del cliente, SQL, ni prompts y
+respuestas de instrumentaciones de LLM (`gen_ai.*`, `input.value` y
+`output.value`, `traceloop.*`, `langfuse.*`). En `boe-rag-observability-starter`,
+de donde viene este diseño, la segunda barrera es el OpenTelemetry Collector;
+aquí no hay Collector, así que va dentro del proceso.
 
 **La telemetría nativa de FastAPI.** Desde la versión 0.142, FastAPI trae
 trazas, métricas y logs de OpenTelemetry activos por defecto (actúan en cuanto
@@ -478,21 +531,31 @@ el SDK instalado, monta al arrancar sus propios exportadores, que se saltarían
 el filtro, y exporta un log por cada excepción no controlada, con su mensaje y
 su traza. La API la configura de forma explícita: solo trazas, con el proveedor
 de normarag y cuando están activas; sin autoconfiguración, sin sus logs y sin
-métricas OTel (las de la API son las de Prometheus).
+métricas OTel (las de la API son las de Prometheus). Si ya hay un proveedor
+global del SDK (el de `opentelemetry-instrument`, p. ej.), normarag exporta por
+el suyo y avisa al arrancar: lo que otras instrumentaciones exporten por el
+global no pasa por el filtro.
 
 **Límites conocidos.**
 
-- El access log de uvicorn lleva la IP del cliente (no el cuerpo de la petición).
-- Una excepción no controlada en `/ask` (un fallo del proveedor LLM fuera del
-  streaming) la registra uvicorn con su traza original, mensaje incluido; en
-  `/ask/stream` y en la ingesta, el log va saneado.
-- Un error de uso que aborta una ingesta (`--path` inexistente, formato no
-  admitido) nombra la ruta: es la respuesta al operador que la escribió; con
-  `--enqueue`, RQ la escribe en el log del worker al fallar el job.
+- El access log de uvicorn lleva la IP del cliente y la ruta de cada petición
+  (sin la query: un filtro la quita); una ruta que no existe sale tal como la
+  escribió el cliente. `UVICORN_ACCESS_LOG=false` (compose la pasa a la API)
+  lo desactiva.
+- Al superar la cuota, slowapi registra en WARNING la IP del cliente
+  (`ratelimit 30 per 1 minute (IP) exceeded at endpoint: ...`).
+- Un error de uso que aborta una ingesta desde el CLI (`--path` inexistente,
+  formato no admitido) nombra la ruta: es la respuesta al operador que la
+  escribió. Con `--enqueue`, el log del worker lleva la traza saneada y RQ solo
+  ve `IngestJobError` con el tipo.
 - El registro de ingesta guarda el nombre de cada fichero local y el detalle
   completo de sus errores: es almacenamiento con acceso restringido, no
   telemetría. Lo mismo el informe que imprime el CLI, que es la salida del
   comando y lleva los ids completos.
+- El filtro del exportador no toca los nombres de los spans: los de FastAPI
+  son el método y la plantilla de la ruta (nunca la ruta real); los de una
+  instrumentación que se añada, los suyos. El resource (`service.*`,
+  `OTEL_RESOURCE_ATTRIBUTES`) es configuración del operador y sale tal cual.
 
 ## Configuración
 
@@ -507,6 +570,7 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_METRICS_ENABLED` | `true` | Expone `/metrics` en formato Prometheus (grupo `obs`) |
 | `NORMARAG_TRACING_ENABLED` | `false` | Exporta trazas OpenTelemetry de la API por OTLP/HTTP (grupo `otel`; destino en `OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `NORMARAG_TELEMETRY_CAPTURE_CONTENT` | `false` | Trazas y logs con el texto de consultas, respuestas y fragmentos y las rutas locales, con la PII básica redactada. **Solo para depurar, no apta para producción** ([Observabilidad y privacidad](#observabilidad-y-privacidad)) |
+| `NORMARAG_TELEMETRY_HASH_KEY` | *(vacía)* | Clave del HMAC de las huellas y los seudónimos de la telemetría (`local:<hex>`, `ruta:<hex>`), la misma en todos los servicios; `make secrets` la genera. Vacía, una aleatoria por proceso (con aviso) |
 | `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
 | `NORMARAG_REQUIRE_EXTRAS` | `false` (`true` en la imagen) | Falla el arranque si falta un grupo opcional que la configuración da por activo |
 | `NORMARAG_PRELOAD_MODELS` | `false` | Carga embeddings y reranker en el arranque, no en la primera petición |
@@ -561,7 +625,8 @@ Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
 de la imagen), `IMAGE_TAG` (etiqueta de la imagen de GHCR; `latest` si no se
 define) y `FORWARDED_ALLOW_IPS` (proxies de confianza para `X-Forwarded-For`),
 descritas en [Despliegue](#despliegue-a-producción), y `OTEL_EXPORTER_OTLP_ENDPOINT`
-y `OTEL_EXPORTER_OTLP_HEADERS` (destino de las trazas), descritas en
+y `OTEL_EXPORTER_OTLP_HEADERS` (destino de las trazas) y `UVICORN_ACCESS_LOG`
+(`false` apaga el access log de la API), descritas en
 [Observabilidad y privacidad](#observabilidad-y-privacidad).
 
 ## Evaluación
