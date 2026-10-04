@@ -14,7 +14,7 @@ ella no se pueden confirmar por diccionario (¿es esta la huella de «despido de
 cada proceso usa una aleatoria y sus huellas no casan con las de otro.
 
 ``NORMARAG_TELEMETRY_CAPTURE_CONTENT=true`` añade esos textos, truncados y
-con la PII básica redactada (emails, teléfonos, DNI/NIE, IBAN), para depurar.
+con la PII básica redactada (emails, teléfonos, DNI/NIE, IBAN, cuentas), para depurar.
 **No es apto para producción**: la redacción es por patrones y no reconoce
 nombres, direcciones, datos de salud ni nada que no tenga una forma fija.
 

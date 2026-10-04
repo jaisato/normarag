@@ -374,7 +374,7 @@ def _apply_logging_policy() -> None:
     """Lo que la telemetría de terceros puede escribir en los logs del proceso."""
     for name in _QUIET_LOGGERS:
         library_logger = logging.getLogger(name)
-        if library_logger.level == logging.NOTSET or library_logger.level < logging.WARNING:
+        if library_logger.level < logging.WARNING:  # NOTSET (0) incluido
             library_logger.setLevel(logging.WARNING)
     for name in _RQ_LOGGERS:
         _add_filter_once(logging.getLogger(name), RqJobArgumentsFilter)
