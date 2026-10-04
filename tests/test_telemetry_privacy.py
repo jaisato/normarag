@@ -1,0 +1,616 @@
+"""Privacidad de la telemetría: lo que sale en spans, logs y métricas.
+
+Porta la idea de ``tests/test_telemetry_privacy.py`` de
+boe-rag-observability-starter: exportadores en memoria y centinelas en la
+consulta, los fragmentos, la respuesta y las rutas de los ficheros locales.
+
+* Modo por defecto: ningún centinela ni dato personal aparece en nada de lo
+  exportado; sí la longitud y la huella, los ids, las puntuaciones.
+* Con ``NORMARAG_TELEMETRY_CAPTURE_CONTENT``: el texto aparece, con la PII
+  básica redactada.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("opentelemetry.sdk")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import StatusCode  # noqa: E402
+
+from normarag import observability, privacy  # noqa: E402
+from normarag.api import app as app_module  # noqa: E402
+from normarag.api.app import create_app  # noqa: E402
+from normarag.api.deps import get_generator, get_retriever  # noqa: E402
+from normarag.config import Settings, get_settings  # noqa: E402
+from normarag.ingestion import pipeline  # noqa: E402
+from normarag.ingestion.local import local_doc_id  # noqa: E402
+from normarag.observability import Content, observe_span  # noqa: E402
+from normarag.retrieval.hybrid import RetrievedChunk  # noqa: E402
+from normarag.tracing import PrivacySpanExporter, build_tracer_provider  # noqa: E402
+
+CONSULTA = "CENTINELA_CONSULTA"
+FRAGMENTO = "CENTINELA_FRAGMENTO"
+RESPUESTA = "CENTINELA_RESPUESTA"
+PII = {
+    "[EMAIL]": "ana.garcia@example.com",
+    "[DNI]": "12345678Z",
+    "[TELEFONO]": "612 345 678",
+    "[IBAN]": "ES91 2100 0418 4502 0005 1332",
+}
+PREGUNTA = (
+    f"{CONSULTA}: me han despedido. Mi DNI es {PII['[DNI]']}, escribidme a "
+    f"{PII['[EMAIL]']} o llamad al {PII['[TELEFONO]']}. ¿Me devolverán lo "
+    f"cobrado en {PII['[IBAN]']}?"
+)
+#: Un documento local cuyo nombre es un dato personal: el id lleva su slug.
+DOC_LOCAL = local_doc_id("clientes/Nomina Ana Garcia.pdf")
+SLUG = "nomina-ana-garcia"
+TEXTO_FRAGMENTO = f"{FRAGMENTO} Artículo 56. Despido improcedente. Contacto: {PII['[EMAIL]']}"
+TEXTO_RESPUESTA = f"{RESPUESTA} Corresponde una indemnización [{DOC_LOCAL}, art. 56]."
+#: Nada de esto puede aparecer con la captura apagada.
+PROHIBIDO = [CONSULTA, FRAGMENTO, RESPUESTA, SLUG, *PII.values()]
+
+
+def _chunk() -> RetrievedChunk:
+    return RetrievedChunk(
+        id="11111111-1111-5111-8111-111111111111",
+        score=0.87,
+        payload={
+            "texto": TEXTO_FRAGMENTO,
+            "doc_id": DOC_LOCAL,
+            "parent_id": f"{DOC_LOCAL}#art-56",
+            "articulo": "Artículo 56",
+            "titulo_norma": "Nomina Ana Garcia",
+            "fuente": "local",
+        },
+    )
+
+
+class FakeRetriever:
+    def search(self, query, *, top_k=None, filters=None, expand_parents=False):
+        return [_chunk()], True
+
+
+class FakeGenerator:
+    def __init__(self, fallo: BaseException | None = None) -> None:
+        self.fallo = fallo
+
+    def answer(self, question, chunks) -> str:
+        if self.fallo is not None:
+            raise self.fallo
+        return TEXTO_RESPUESTA
+
+    async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+        yield TEXTO_RESPUESTA[:20]
+        if self.fallo is not None:
+            raise self.fallo
+        yield TEXTO_RESPUESTA[20:]
+
+
+class InMemoryLogExporter(logging.Handler):
+    """Exportador de logs en memoria: cada registro tal como saldría formateado
+    (mensaje y, si la hay, la traza de la excepción)."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.setFormatter(logging.Formatter("%(levelname)s %(name)s :: %(message)s"))
+        self.lines: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(self.format(record))
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+@pytest.fixture()
+def spans() -> Iterator[InMemorySpanExporter]:
+    """Spans de normarag (y de FastAPI) exportados a memoria por el filtro de privacidad."""
+    exporter = InMemorySpanExporter()
+    provider = build_tracer_provider(service_name="normarag-test", exporter=exporter, batch=False)
+    observability.use_tracer_provider(provider)
+    yield exporter
+    provider.shutdown()
+
+
+@pytest.fixture()
+def logs() -> Iterator[InMemoryLogExporter]:
+    """Todos los logs del proceso, desde DEBUG."""
+    exporter = InMemoryLogExporter()
+    root = logging.getLogger()
+    nivel = root.level
+    root.addHandler(exporter)
+    root.setLevel(logging.DEBUG)
+    yield exporter
+    root.removeHandler(exporter)
+    root.setLevel(nivel)
+
+
+def _exportado(spans: InMemorySpanExporter) -> str:
+    return "\n".join(span.to_json() for span in spans.get_finished_spans())
+
+
+def _metricas() -> str:
+    from prometheus_client import REGISTRY, generate_latest
+
+    return generate_latest(REGISTRY).decode()
+
+
+def _spans(spans: InMemorySpanExporter, nombre: str) -> list:
+    encontrados = [s for s in spans.get_finished_spans() if s.name == nombre]
+    assert encontrados, f"no se exportó {nombre}: {[s.name for s in spans.get_finished_spans()]}"
+    return encontrados
+
+
+def _span(spans: InMemorySpanExporter, nombre: str):
+    return _spans(spans, nombre)[-1]
+
+
+def _cliente(*, captura: bool, generador: FakeGenerator | None = None) -> TestClient:
+    settings = Settings(
+        _env_file=None,
+        min_score_threshold=0.0,
+        answer_cache_enabled=False,
+        rate_limit_enabled=False,
+        telemetry_capture_content=captura,
+    )
+    app = create_app(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: generador or FakeGenerator()
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _consultar_todo(client: TestClient) -> None:
+    with client:
+        assert client.post("/search", json={"query": PREGUNTA, "top_k": 5}).status_code == 200
+        respuesta = client.post("/ask", json={"question": PREGUNTA, "filters": {"fuente": "local"}})
+        assert respuesta.status_code == 200
+        stream = client.post("/ask/stream", json={"question": PREGUNTA})
+        assert '"event": "done"' in stream.text
+
+
+def test_por_defecto_ni_spans_ni_logs_ni_metricas_llevan_contenido(
+    spans: InMemorySpanExporter, logs: InMemoryLogExporter
+) -> None:
+    _consultar_todo(_cliente(captura=False))
+
+    exportado = _exportado(spans)
+    for prohibido in PROHIBIDO:
+        assert prohibido not in exportado, f"{prohibido!r} en los spans"
+        assert prohibido not in logs.text(), f"{prohibido!r} en los logs"
+        assert prohibido not in _metricas(), f"{prohibido!r} en /metrics"
+
+    # Lo que sí sale: longitud, huella, ids (el local sin su nombre) y puntuaciones.
+    ask, stream = _spans(spans, "normarag.retrieval")
+    for recuperacion in (ask, stream):
+        attrs = recuperacion.attributes
+        assert attrs["normarag.query.length"] == len(PREGUNTA)
+        assert attrs["normarag.query.hash"] == privacy.fingerprint(PREGUNTA)
+        assert attrs["normarag.doc_ids"] == ("local:" + DOC_LOCAL.rsplit("-", 1)[1],)
+        assert attrs["normarag.parent_ids"] == (privacy.safe_id(DOC_LOCAL) + "#art-56",)
+        assert attrs["normarag.scores"] == (0.87,)
+        assert attrs["normarag.chunks.lengths"] == (len(TEXTO_FRAGMENTO),)
+        assert attrs["normarag.evidence"] is True
+    assert ask.attributes["normarag.filters"] == "fuente", "el nombre del filtro, no su valor"
+    assert "normarag.filters" not in stream.attributes
+    for generacion in _spans(spans, "normarag.generation"):
+        assert generacion.attributes["normarag.answer.length"] == len(TEXTO_RESPUESTA)
+    assert _span(spans, "normarag.search").attributes["normarag.top_k"] == 5
+    assert not [
+        clave
+        for span in spans.get_finished_spans()
+        for clave in span.attributes
+        if clave.endswith((".text", ".previews"))
+    ]
+    # La telemetría nativa de FastAPI traza la petición con el proveedor de normarag.
+    assert _span(spans, "POST /ask").attributes["http.route"] == "/ask"
+
+
+def test_con_captura_el_contenido_aparece_redactado(
+    spans: InMemorySpanExporter, logs: InMemoryLogExporter
+) -> None:
+    _consultar_todo(_cliente(captura=True))
+
+    exportado = _exportado(spans)
+    # Es contenido de verdad: la consulta, el fragmento y la respuesta...
+    for centinela in (CONSULTA, FRAGMENTO, RESPUESTA):
+        assert centinela in exportado
+    # ...pero con la PII básica sustituida por su marcador.
+    for marcador, dato in PII.items():
+        assert dato not in exportado, f"{dato!r} sin redactar"
+        assert marcador in exportado
+    texto = _span(spans, "normarag.retrieval").attributes["normarag.query.text"]
+    assert texto.startswith(f"{CONSULTA}: me han despedido. Mi DNI es [DNI]")
+    assert "NORMARAG_TELEMETRY_CAPTURE_CONTENT=true" in logs.text()
+    assert "no es apto para producción" in logs.text()
+
+
+@pytest.mark.parametrize("current", [True, False])
+@pytest.mark.parametrize("captura", [False, True])
+def test_un_error_sale_como_su_tipo_sin_mensaje_ni_traza(
+    spans: InMemorySpanExporter, current: bool, captura: bool
+) -> None:
+    """El test del proyecto origen: ni el mensaje ni la traza entran en el span."""
+    privacy.set_capture_content(captura)
+    with pytest.raises(RuntimeError), observe_span("generation", current=current):
+        raise RuntimeError(f"CONFIDENTIAL_PROMPT_SENTINEL {PREGUNTA}")
+    [span] = spans.get_finished_spans()
+    assert span.attributes["error.type"] == "RuntimeError"
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "RuntimeError"
+    assert not span.events
+    assert "CONFIDENTIAL_PROMPT_SENTINEL" not in span.to_json()
+
+
+def test_un_str_sin_marcar_sale_como_contenido(spans: InMemorySpanExporter) -> None:
+    """Fallar del lado seguro: quien pase un texto sin Content no lo filtra."""
+    with observe_span("search", query=PREGUNTA, top_k=3) as span:
+        span.set(
+            respuesta=TEXTO_RESPUESTA,
+            lista=["no", "sale"],
+            objeto=object(),
+            crudo=CONSULTA.encode(),  # unos bytes también son "números"
+            numeros=(1, 2.5),
+            mixto=Content([CONSULTA, None, 7]),
+        )
+    [exportado] = spans.get_finished_spans()
+    assert exportado.attributes["normarag.query.length"] == len(PREGUNTA)
+    assert exportado.attributes["normarag.respuesta.length"] == len(TEXTO_RESPUESTA)
+    assert exportado.attributes["normarag.numeros"] == (1, 2.5)
+    assert exportado.attributes["normarag.mixto.lengths"] == (len(CONSULTA), 4, 1)
+    for descartado in ("lista", "objeto", "crudo"):
+        assert f"normarag.{descartado}" not in exportado.attributes
+    for prohibido in PROHIBIDO:
+        assert prohibido not in exportado.to_json()
+
+
+@pytest.mark.parametrize("captura", [False, True])
+def test_el_filtro_limpia_los_spans_de_otras_instrumentaciones(captura: bool) -> None:
+    """La segunda barrera: lo que añada otra instrumentación (o un span abierto
+    con los valores por defecto del SDK, que sí registran la excepción)."""
+    privacy.set_capture_content(captura)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(PrivacySpanExporter(exporter)))
+    tracer = provider.get_tracer("otra.instrumentacion")
+    with pytest.raises(RuntimeError), tracer.start_as_current_span("POST /ask") as span:
+        span.set_attributes(
+            {
+                "url.query": f"q={CONSULTA}",
+                "url.full": f"http://api/ask?q={CONSULTA}",
+                "client.address": "203.0.113.7",
+                "user_agent.original": "Mozilla/5.0",
+                "http.request.header.authorization": "Bearer secreto",
+                "gen_ai.prompt.0.content": PREGUNTA,
+                "normarag.query.text": PREGUNTA,
+                "http.route": "/ask",
+            }
+        )
+        raise RuntimeError(f"{CONSULTA} {PII['[DNI]']}")
+    [limpio] = exporter.get_finished_spans()
+    attrs = dict(limpio.attributes)
+    assert attrs.pop("http.route") == "/ask"
+    texto_capturado = attrs.pop("normarag.query.text", None)
+    assert attrs == {}, "el resto no sale nunca"
+    [evento] = limpio.events
+    assert evento.attributes["exception.type"] == "RuntimeError"
+    if captura:
+        assert texto_capturado is not None and PII["[DNI]"] not in texto_capturado
+        assert "[DNI]" in evento.attributes["exception.message"]
+        assert limpio.status.description == f"RuntimeError: {CONSULTA} [DNI]"
+    else:
+        assert texto_capturado is None
+        assert "exception.message" not in evento.attributes
+        assert "exception.stacktrace" not in evento.attributes
+        assert limpio.status.description == "RuntimeError"
+        assert CONSULTA not in limpio.to_json()
+    provider.shutdown()
+
+
+def test_un_fallo_del_llm_en_streaming_no_lleva_el_prompt_al_log(
+    spans: InMemorySpanExporter, logs: InMemoryLogExporter
+) -> None:
+    """El mensaje de un error del proveedor puede repetir el prompt."""
+    fallo = RuntimeError(f"proveedor caído; prompt: {PREGUNTA} || {TEXTO_FRAGMENTO}")
+    with _cliente(captura=False, generador=FakeGenerator(fallo)) as client:
+        stream = client.post("/ask/stream", json={"question": PREGUNTA})
+    assert '"event": "error"' in stream.text
+    assert "Fallo durante el streaming de la respuesta" in logs.text()
+    assert "RuntimeError: proveedor caído; prompt:" in logs.text(), "la traza se conserva"
+    for prohibido in PROHIBIDO:
+        assert prohibido not in logs.text()
+        assert prohibido not in _exportado(spans)
+    assert _span(spans, "normarag.generation").attributes["error.type"] == "RuntimeError"
+
+
+def test_un_fallo_del_llm_en_ask_no_lleva_el_prompt_a_los_spans(
+    spans: InMemorySpanExporter, logs: InMemoryLogExporter
+) -> None:
+    fallo = RuntimeError(f"proveedor caído; prompt: {PREGUNTA}")
+    with _cliente(captura=False, generador=FakeGenerator(fallo)) as client:
+        assert client.post("/ask", json={"question": PREGUNTA}).status_code == 500
+    assert _span(spans, "normarag.generation").attributes["error.type"] == "RuntimeError"
+    assert _span(spans, "POST /ask").status.status_code is StatusCode.ERROR
+    for prohibido in PROHIBIDO:
+        assert prohibido not in _exportado(spans)
+        assert prohibido not in logs.text()
+
+
+def test_la_telemetria_nativa_de_fastapi_queda_bajo_control() -> None:
+    """Sin auto_configure ni logs: FastAPI no puede montar exportadores propios
+    (que se saltarían el filtro) ni exportar excepciones con su mensaje."""
+    apagada = app_module._telemetry_config(None)
+    assert apagada["tracing"] is False
+    proveedor = TracerProvider()
+    for config in (apagada, app_module._telemetry_config(proveedor)):
+        assert config["auto_configure"] is False
+        assert config["logs"] is False
+        assert config["metrics"] is False
+        assert config["exclude"] is not None
+        assert config["exclude"]({"type": "http", "path": "/health"})
+        assert not config["exclude"]({"type": "http", "path": "/ask"})
+    assert app_module._telemetry_config(proveedor)["tracer_provider"] is proveedor
+
+
+def test_sin_el_grupo_otel_las_trazas_quedan_apagadas_con_un_aviso(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setitem(sys.modules, "normarag.tracing", None)
+    settings = Settings(_env_file=None, tracing_enabled=True)
+    with caplog.at_level(logging.WARNING, logger="normarag.observability"):
+        assert observability.configure_tracing(settings) is None
+    assert "instala el grupo 'otel'" in caplog.text
+    assert observability.active_tracer_provider() is None
+
+
+def test_otel_sdk_disabled_manda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    assert observability.configure_tracing(Settings(_env_file=None, tracing_enabled=True)) is None
+
+
+# --- Ingesta local -----------------------------------------------------------
+RUTA = "CENTINELA_RUTA"
+DOCUMENTO = "CENTINELA_DOCUMENTO"
+NOMBRES = {
+    "valido": f"Nomina Ana Garcia {PII['[DNI]']}.pdf",
+    "corrupto": f"Despido {PII['[EMAIL]']}.pdf",
+    "ilegible": f"Contrato {PII['[TELEFONO]']}.pdf",
+}
+
+
+def _buzon(tmp_path: Path, pdf_builder) -> Path:
+    raiz = tmp_path / f"Expedientes {RUTA}"
+    raiz.mkdir()
+    lineas = [
+        "Artículo 1.- Objeto",
+        f"{DOCUMENTO}: nómina de Ana García, DNI {PII['[DNI]']}, IBAN {PII['[IBAN]']}.",
+        "Artículo 2.- Salario",
+        "El salario base mensual es el que figura en la tabla del anexo.",
+    ]
+    (raiz / NOMBRES["valido"]).write_bytes(pdf_builder([lineas]))
+    (raiz / NOMBRES["corrupto"]).write_bytes(b"%PDF-1.4 esto no es un PDF")
+    (raiz / NOMBRES["ilegible"]).write_bytes(pdf_builder([lineas]))
+    fuera = tmp_path / f"fuera {RUTA}.pdf"
+    fuera.write_bytes(pdf_builder([lineas]))
+    (raiz / f"enlace {RUTA}.pdf").symlink_to(fuera)
+    return raiz
+
+
+def _ingerir(tmp_path: Path, raiz: Path, monkeypatch: pytest.MonkeyPatch, *, captura: bool):
+    settings = Settings(
+        _env_file=None,
+        postgres_dsn=f"sqlite:///{tmp_path / 'registro.db'}",
+        data_dir=tmp_path / "data",
+        telemetry_capture_content=captura,
+    )
+    observability.configure_privacy(settings)
+    leer = pipeline.read_local_file
+
+    def read_local_file(path: Path, *, max_bytes: int) -> bytes:
+        # Un fichero del buzón sin permisos: el OSError lleva la ruta completa.
+        if path.name == NOMBRES["ilegible"]:
+            raise PermissionError(13, "Permission denied", str(path))
+        return leer(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(pipeline, "read_local_file", read_local_file)
+    return pipeline.ingest_local_files([raiz], settings, skip_index=True)
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="requiere enlaces simbólicos")
+def test_ingesta_local_sin_rutas_nombres_ni_contenido_en_los_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_builder, logs: InMemoryLogExporter
+) -> None:
+    pytest.importorskip("pypdfium2")
+    raiz = _buzon(tmp_path, pdf_builder)
+
+    informe = _ingerir(tmp_path, raiz, monkeypatch, captura=False)
+
+    assert (informe.processed, informe.errors) == (1, 2), "válido; corrupto y sin permisos"
+    texto = logs.text()
+    prohibidos = [RUTA, DOCUMENTO, "Nomina", "Despido", "Contrato", str(tmp_path), SLUG]
+    for prohibido in [*prohibidos, *PII.values()]:
+        assert prohibido not in texto, f"{prohibido!r} en los logs"
+    # Cada fichero aparece como su id corto, que lo localiza en el registro.
+    ids = set(re.findall(r"local:[0-9a-f]{8}\b", texto))
+    assert len(ids) == 3
+    assert "rechazado: PDF ilegible" in texto
+    assert "Error procesando local:" in texto and "PermissionError" in texto
+    assert "fuera de ruta:" in texto, "el enlace que sale del buzón se avisa sin rutas"
+    # El informe que imprime el CLI es la salida del comando, no un log: lleva
+    # los ids completos, que es lo que el operador necesita para actuar.
+    assert any(i.startswith("local:despido-") for i in informe.error_ids)
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="requiere enlaces simbólicos")
+def test_ingesta_local_con_captura_rutas_redactadas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_builder, logs: InMemoryLogExporter
+) -> None:
+    pytest.importorskip("pypdfium2")
+    raiz = _buzon(tmp_path, pdf_builder)
+
+    _ingerir(tmp_path, raiz, monkeypatch, captura=True)
+
+    texto = logs.text()
+    assert RUTA in texto and "Nomina Ana Garcia [DNI].pdf" in texto
+    # El patrón de email se lleva también la extensión ("example.com.pdf").
+    assert "Despido [EMAIL]" in texto and "Contrato [TELEFONO].pdf" in texto
+    for dato in PII.values():
+        assert dato not in texto
+
+
+def test_configure_tracing_exporta_por_el_filtro_y_cierra_al_apagar() -> None:
+    """Como test_configure_telemetry.py del origen: en un intérprete nuevo, porque
+    fija el proveedor global de OpenTelemetry, que no se puede deshacer."""
+    script = textwrap.dedent(
+        """
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        import opentelemetry.exporter.otlp.proto.http.trace_exporter as otlp
+
+        spans = InMemorySpanExporter()
+        otlp.OTLPSpanExporter = lambda **_: spans  # sin red: el colector no existe
+
+        from fastapi.testclient import TestClient
+        from normarag import observability
+        from normarag.api import app as app_module
+        from normarag.api.deps import get_retriever
+        from normarag.retrieval.hybrid import RetrievedChunk
+
+        class Retriever:
+            def search(self, query, *, top_k=None, filters=None, expand_parents=False):
+                return [RetrievedChunk(id="p1", score=0.5, payload={"texto": "x"})], False
+
+        app = app_module.app  # creada al importar, con NORMARAG_TRACING_ENABLED=true
+        provider = observability.active_tracer_provider()
+        assert provider is not None, "configure_tracing no creó el proveedor"
+        assert trace.get_tracer_provider() is provider, "no quedó como global"
+        app.dependency_overrides[get_retriever] = lambda: Retriever()
+        with TestClient(app) as client:
+            assert client.post("/search", json={"query": "CONSULTA_SECRETA"}).status_code == 200
+            assert client.get("/health").status_code == 200
+        # Salir del TestClient ejecuta el apagado: el lote pendiente se exporta.
+        nombres = [s.name for s in spans.get_finished_spans()]
+        assert "POST /search" in nombres and "normarag.search" in nombres, nombres
+        assert not any("health" in n for n in nombres), nombres
+        assert all("CONSULTA_SECRETA" not in s.to_json() for s in spans.get_finished_spans())
+        print("OK")
+        """
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NORMARAG_", "OTEL_"))}
+    env.update(
+        NORMARAG_TRACING_ENABLED="true",
+        NORMARAG_ANSWER_CACHE_ENABLED="false",
+        NORMARAG_RATE_LIMIT_ENABLED="false",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().endswith("OK")
+
+
+def test_las_etapas_del_retriever_son_spans_hijos_sin_texto(
+    spans: InMemorySpanExporter,
+) -> None:
+    """Candidatos (embeddings + Qdrant), reranking y expansión a artículos: dónde
+    se va el tiempo de una recuperación, con recuentos y sin texto."""
+    from types import SimpleNamespace
+
+    from normarag.retrieval.hybrid import HybridRetriever
+
+    payloads = [
+        {"texto": f"{FRAGMENTO} apartado {i}", "doc_id": DOC_LOCAL, "orden": i,
+         "parent_id": f"{DOC_LOCAL}#art-56"}
+        for i in range(2)
+    ]
+
+    class Embedder:
+        def embed_query(self, query):
+            return [0.0] * 4, SimpleNamespace(indices=[1], values=[1.0])
+
+    class Client:
+        def query_points(self, **kwargs):
+            puntos = [
+                SimpleNamespace(id=f"p{i}", score=0.5 - i / 10, payload=p)
+                for i, p in enumerate(payloads)
+            ]
+            return SimpleNamespace(points=puntos)
+
+        def scroll(self, **kwargs):
+            return [SimpleNamespace(payload=p) for p in payloads], None
+
+    class Reranker:
+        def rerank(self, query, chunks, top_k):
+            return list(chunks[:top_k]), True
+
+    retriever = HybridRetriever(
+        Settings(_env_file=None, top_k=2),
+        client=Client(),
+        embedder=Embedder(),
+        reranker=Reranker(),  # type: ignore[arg-type]
+    )
+    with observe_span("retrieval", query=Content(PREGUNTA)):
+        chunks, reranked = retriever.search(PREGUNTA, expand_parents=True)
+
+    assert reranked and len(chunks) == 1, "dos fragmentos del mismo artículo, expandidos"
+    padre = _span(spans, "normarag.retrieval")
+    candidatos = _span(spans, "normarag.candidates")
+    rerank = _span(spans, "normarag.rerank")
+    expansion = _span(spans, "normarag.parent_expansion")
+    assert candidatos.attributes["normarag.candidates"] == 2
+    assert candidatos.attributes["normarag.multi_query"] is False
+    assert dict(rerank.attributes) == {
+        "normarag.candidates": 2,
+        "normarag.reranked": True,
+        "normarag.results": 2,
+    }
+    assert expansion.attributes["normarag.fragments"] == 2
+    assert expansion.attributes["normarag.expanded"] == 1
+    for hijo in (candidatos, rerank, expansion):
+        assert hijo.parent is not None and hijo.parent.span_id == padre.context.span_id
+    for prohibido in PROHIBIDO:
+        assert prohibido not in _exportado(spans)
+
+
+def test_los_eventos_del_pipeline_van_al_span_en_curso(spans: InMemorySpanExporter) -> None:
+    with observe_span("retrieval"):
+        observability.trace_event("ask", {"n_citations": 2, "texto": PREGUNTA})
+    [span] = spans.get_finished_spans()
+    [evento] = span.events
+    assert evento.name == "normarag.ask"
+    assert evento.attributes["normarag.n_citations"] == 2
+    assert evento.attributes["normarag.texto.length"] == len(PREGUNTA)
+    assert CONSULTA not in json.dumps(dict(evento.attributes))
+
+
+def test_content_de_una_lista_de_fragmentos(spans: InMemorySpanExporter) -> None:
+    privacy.set_capture_content(True)
+    with observe_span("retrieval", chunks=Content([TEXTO_FRAGMENTO, "otro"])):
+        pass
+    [span] = spans.get_finished_spans()
+    assert span.attributes["normarag.chunks.count"] == 2
+    [vista, _] = span.attributes["normarag.chunks.previews"]
+    assert vista.startswith(FRAGMENTO) and "[EMAIL]" in vista

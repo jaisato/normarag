@@ -69,6 +69,22 @@ def test_enqueue_local_envia_las_rutas_como_argumento_con_nombre(
     assert capturado["kwargs"]["paths"] == ["/app/data/inbox", "/app/data/otro.pdf"]
 
 
+def test_la_descripcion_del_job_no_lleva_rutas_ni_consulta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """El worker de RQ escribe la descripción en su log al empezar y al terminar
+    cada job; la de por defecto es la llamada entera, argumentos incluidos."""
+    capturado = _cola_falsa(monkeypatch)
+    worker.enqueue_ingest("local", paths=["/app/data/inbox/Ana García", "/app/data/x.pdf"])
+    assert capturado["kwargs"]["description"] == "ingesta local 2 ruta(s)"
+
+    worker.enqueue_ingest("arxiv", query="despido de Ana García")
+    assert capturado["kwargs"]["description"] == "ingesta arxiv con consulta"
+
+    worker.enqueue_ingest("boe", date_iso="2026-08-20")
+    assert capturado["kwargs"]["description"] == "ingesta boe 2026-08-20"
+
+
 @pytest.fixture()
 def registro(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IngestionRegistry:
     dsn = f"sqlite:///{tmp_path / 'registro.db'}"

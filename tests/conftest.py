@@ -101,7 +101,12 @@ def entorno_aislado(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
       invocaba fijaba la configuración para todos los demás.
     * ``api/deps`` guarda el retriever y el generador en variables de módulo, que
       sobrevivían de un test al siguiente.
+
+    La política de privacidad de la telemetría (captura de contenido) y el
+    proveedor de trazas también son de proceso: un test que los activa no puede
+    dejarlos activos para el siguiente.
     """
+    from normarag import observability, privacy
     from normarag.api import ratelimit
     from normarag.api.deps import reset_singletons
     from normarag.config import get_settings
@@ -113,10 +118,14 @@ def entorno_aislado(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     get_settings.cache_clear()
     reset_singletons()
     ratelimit.reset()
+    privacy.set_capture_content(False)
+    observability.use_tracer_provider(None)
     yield
     get_settings.cache_clear()
     reset_singletons()
     ratelimit.reset()
+    privacy.set_capture_content(False)
+    observability.use_tracer_provider(None)
 
 
 @pytest.fixture(scope="session")
