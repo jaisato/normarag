@@ -87,6 +87,12 @@ class Settings(BaseSettings):
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).
     postgres_dsn: str = "sqlite:///data/normarag.db"
     redis_url: str = "redis://localhost:6379/0"
+    #: Segundos que RQ conserva en Redis un job de ingesta fallido, con sus
+    #: argumentos (la consulta de arXiv, las rutas del buzón) y su traza. RQ los
+    #: guarda un año por defecto; un día basta para revisar el fallo (``rq
+    #: info``, el panel) y relanzarlo. Los reintentos no cuentan: solo caduca
+    #: el job que ya no se va a reintentar.
+    ingest_failure_ttl_seconds: int = Field(default=24 * 3600, gt=0)
     minio_endpoint: str = "http://localhost:9000"
     minio_access_key: str = "normarag"
     minio_secret_key: str = "normarag-secret"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -242,3 +243,26 @@ def test_read_local_file_no_se_bloquea_con_una_fifo(tmp_path: Path) -> None:
     os.mkfifo(fifo)
     with pytest.raises(InvalidDocumentError, match="no es un fichero regular"):
         read_local_file(fifo, max_bytes=1024)
+
+
+def test_el_error_de_ids_repetidos_no_nombra_los_ficheros(tmp_path: Path) -> None:
+    """Son ficheros encontrados en el buzón, no rutas que escribió el operador: el
+    mensaje los nombra por su seudónimo, y es seguro (sale igual en el log del worker)."""
+    from normarag import privacy
+    from normarag.ingestion.local import DuplicateLocalIdError
+
+    privacy.set_hash_key("clave-del-despliegue-de-prueba")
+    for raiz in ("Ana CENTINELA", "Luis CENTINELA"):
+        (tmp_path / raiz).mkdir()
+        (tmp_path / raiz / "Nomina CENTINELA.pdf").write_bytes(b"x")
+    with pytest.raises(DuplicateLocalIdError) as fallo:
+        discover_local_files([tmp_path / "Ana CENTINELA", tmp_path / "Luis CENTINELA"])
+    mensaje = str(fallo.value)
+    assert "centinela" not in mensaje.lower() and str(tmp_path) not in mensaje
+    assert re.fullmatch(
+        r"ruta:[0-9a-f]{12} y ruta:[0-9a-f]{12} tendrían el mismo identificador "
+        r"\(local:[0-9a-f]{12}\): .*",
+        mensaje,
+    )
+    assert isinstance(fallo.value, ValueError) and isinstance(fallo.value, privacy.SafeMessageError)
+    assert privacy.exception_text(fallo.value).endswith(mensaje), "el mensaje sobrevive al saneado"

@@ -101,3 +101,53 @@ def test_los_estados_no_se_mezclan_entre_fuentes_ni_dias(tmp_path: Path) -> None
     assert registry.last_successful_run_date("arxiv") == d21
     assert registry.last_successful_run_date("eurlex") is None
     assert registry.run_statuses("boe", []) == {}
+
+
+def test_los_errores_del_registro_no_llevan_sus_parametros(tmp_path: Path) -> None:
+    """El mensaje de un error de SQLAlchemy incluye los parámetros de la sentencia
+    (el título, que en un fichero local es su nombre) y acaba en los logs de la
+    ingesta y del worker: solo con la captura activa (para depurar)."""
+    import pytest
+    from sqlalchemy import insert
+    from sqlalchemy.exc import IntegrityError
+
+    from normarag import privacy
+    from normarag.ingestion.registry import DocumentRecord
+
+    fila = {"id": "local:x-1a2b3c4d", "source": "local", "sha256": "s",
+            "title": "Nomina CENTINELA_TITULO.pdf"}
+    for captura, visible in ((False, False), (True, True)):
+        privacy.set_capture_content(captura)
+        registro = IngestionRegistry(f"sqlite:///{tmp_path / f'r{captura}.db'}")
+        with registro._engine.begin() as conexion:
+            conexion.execute(insert(DocumentRecord), [fila])
+        with pytest.raises(IntegrityError) as fallo, registro._engine.begin() as conexion:
+            conexion.execute(insert(DocumentRecord), [fila])
+        assert ("CENTINELA_TITULO" in str(fallo.value)) is visible
+        assert ("hidden due to hide_parameters" in str(fallo.value)) is not visible
+
+
+def test_un_detalle_con_un_nombre_que_no_es_utf8_se_guarda(tmp_path: Path) -> None:
+    """El mensaje de un OSError con un nombre que no es UTF-8 lleva surrogates: al
+    guardarlo, sqlite3 (y psycopg) lanzaban UnicodeEncodeError y abortaban el lote."""
+    import os
+
+    from normarag.ingestion.registry import DETAIL_MAX_CHARS, DocumentRecord, storable_text
+
+    registro = IngestionRegistry(f"sqlite:///{tmp_path / 'r.db'}")
+    nombre = os.fsdecode(b"N\xf3mina P\xe9rez.pdf")
+    registro.register_pending("local:nomina-1a2b3c4d", source="local", sha256="s", title=nombre)
+    detalle = f"[Errno 5] no se pudo leer {nombre!s} \ud800"
+    registro.mark_error("local:nomina-1a2b3c4d", detalle)
+    registro.record_run("boe", __import__("datetime").date(2026, 8, 20), "error", detail=detalle)
+
+    from sqlalchemy.orm import Session
+
+    with Session(registro._engine) as sesion:
+        fila = sesion.get(DocumentRecord, "local:nomina-1a2b3c4d")
+        assert fila is not None
+        assert fila.status == "error"
+        assert fila.error_detail == "[Errno 5] no se pudo leer N�mina P�rez.pdf ?"
+        assert fila.title == "N�mina P�rez.pdf"
+    assert len(storable_text("x" * 5000)) == DETAIL_MAX_CHARS
+    assert storable_text("Nómina", limit=None) == "Nómina"

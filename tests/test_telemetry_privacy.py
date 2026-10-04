@@ -924,7 +924,10 @@ def test_la_consulta_de_arxiv_no_sale_en_los_logs_del_worker(
         with pytest.raises(worker.IngestJobError) as fallo:
             worker.ingest_job(*argumentos)
 
-    # Lo que hace RQ con un job que revienta (rq/worker/base.py, handle_exception).
+    # Lo que hace RQ con un job que revienta (rq/worker/base.py, handle_exception),
+    # con el logger que usa RQ de verdad: el del módulo de handle_exception (el
+    # que el worker asigna a self.log), no uno escrito a mano que podría no ser
+    # el suyo.
     job = SimpleNamespace(
         id="job-1",
         origin=worker.QUEUE_NAME,
@@ -932,7 +935,10 @@ def test_la_consulta_de_arxiv_no_sale_en_los_logs_del_worker(
         args=argumentos,
         kwargs={},
     )
-    rq_worker = SimpleNamespace(name="w1", log=logging.getLogger("rq.worker"), _exc_handlers=[])
+    log_de_rq = sys.modules[Worker.handle_exception.__module__].logger
+    assert isinstance(log_de_rq, logging.Logger)
+    assert log_de_rq.name in observability._RQ_LOGGERS, "la política filtra el logger de RQ"
+    rq_worker = SimpleNamespace(name="w1", log=log_de_rq, _exc_handlers=[])
     exc_info = (type(fallo.value), fallo.value, fallo.value.__traceback__)
     Worker.handle_exception(rq_worker, job, *exc_info)  # type: ignore[arg-type]
     guardado = "".join(traceback.format_exception(*exc_info))  # lo que RQ guarda en Redis

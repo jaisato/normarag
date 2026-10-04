@@ -258,3 +258,81 @@ def test_el_worker_comprueba_tambien_el_idioma(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(ocr, "tesseract_languages", lambda command="tesseract": {"eng", "osd"})
     with pytest.raises(ocr.OcrUnavailableError, match="tesseract-ocr-spa"):
         worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=True))
+
+
+# --- política de privacidad, caducidad de los fallidos y resultado del job -------
+
+
+def test_el_worker_aplica_la_politica_de_privacidad_antes_del_primer_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """RQ hace fork por job y el hijo hereda la política: tiene que estar puesta
+    antes de ``work()`` (clave de las huellas, captura y logs de terceros)."""
+    import redis
+    import rq
+
+    from normarag import privacy
+
+    estado: list[tuple[bool, bool]] = []
+
+    class WorkerFalso:
+        def __init__(self, queues, connection=None) -> None:
+            pass
+
+        def work(self, with_scheduler: bool = False) -> None:
+            estado.append((privacy.hash_key_configured(), privacy.capture_content_enabled()))
+
+    monkeypatch.chdir(tmp_path)  # sin un .env del desarrollador
+    monkeypatch.setenv("NORMARAG_TELEMETRY_HASH_KEY", "clave-del-despliegue-de-prueba")
+    monkeypatch.setenv("NORMARAG_TELEMETRY_CAPTURE_CONTENT", "true")
+    monkeypatch.setattr(redis.Redis, "from_url", classmethod(lambda cls, url: object()))
+    monkeypatch.setattr(rq, "Queue", lambda name, connection=None: name)
+    monkeypatch.setattr(rq, "Worker", WorkerFalso)
+    get_settings.cache_clear()
+
+    worker.main()
+
+    assert estado == [(True, True)]
+
+
+def test_un_job_fallido_caduca_en_un_dia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RQ guarda un año los jobs fallidos, con sus argumentos (consulta, rutas)."""
+    capturado = _cola_falsa(monkeypatch)
+    worker.enqueue_ingest("arxiv", query="despido de Ana García")
+    assert capturado["kwargs"]["failure_ttl"] == 24 * 3600
+
+    monkeypatch.setenv("NORMARAG_INGEST_FAILURE_TTL_SECONDS", "3600")
+    get_settings.cache_clear()
+    worker.enqueue_ingest("local", paths=["/app/data/inbox"])
+    assert capturado["kwargs"]["failure_ttl"] == 3600
+
+
+def test_el_resultado_del_job_no_lleva_los_nombres_de_los_ficheros(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    """RQ escribe el resultado en su log (DEBUG) y lo guarda en Redis: los ids
+    locales llevan el slug del nombre del fichero."""
+    from normarag import privacy
+    from normarag.ingestion.local import local_doc_id
+
+    privacy.set_hash_key("clave-del-despliegue-de-prueba")
+    con_error = local_doc_id("clientes/Nomina CENTINELA Ana.pdf")
+    vacio = local_doc_id("clientes/Despido CENTINELA.pdf")
+    informe = {
+        "source": "local",
+        "processed": 1,
+        "errors": 1,
+        "empty": 1,
+        "error_ids": [con_error],
+        "empty_ids": [vacio],
+    }
+    _pipeline_falso(monkeypatch, informe)
+
+    resultado = worker.ingest_job("local", paths=["/app/data/inbox"])
+
+    assert resultado["error_ids"] == [privacy.safe_id(con_error)]
+    assert resultado["empty_ids"] == [privacy.safe_id(vacio)]
+    assert "centinela" not in repr(resultado).lower()
+    assert {k: v for k, v in resultado.items() if not k.endswith("_ids")} == {
+        "source": "local", "processed": 1, "errors": 1, "empty": 1
+    }

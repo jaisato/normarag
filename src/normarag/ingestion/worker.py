@@ -77,11 +77,16 @@ def ingest_job(
     domingo sin boletín está ingerido), ``error`` si algún documento falló o el
     job reventó. Es lo que decide si el planificador vuelve sobre ese día.
 
+    Devuelve el informe con los ids de documentos locales seudonimizados
+    (:func:`normarag.ingestion.pipeline.report_for_log`): RQ escribe el
+    resultado en su log y lo guarda en Redis, y nadie lo lee con los ids
+    completos (el CLI con ``--enqueue`` y la API solo devuelven el id del job).
+
     Raises:
         IngestJobError: si el pipeline revienta (activa el ``Retry`` de RQ). Solo
             lleva el tipo de la excepción original; la traza saneada va al log.
     """
-    from normarag.ingestion.pipeline import run_ingest_sync
+    from normarag.ingestion.pipeline import report_for_log, run_ingest_sync
     from normarag.ingestion.registry import RUN_ERROR, RUN_PROCESSED, RUN_RUNNING
 
     _record_run(source, date_iso, RUN_RUNNING)
@@ -122,7 +127,7 @@ def ingest_job(
         )
     else:
         _record_run(source, date_iso, RUN_PROCESSED, processed=procesados, errors=0)
-    return report
+    return report_for_log(report)
 
 
 def job_description(
@@ -162,6 +167,10 @@ def enqueue_ingest(
     ``/app/data/inbox`` vale para los dos. Viaja como argumento con nombre y
     solo cuando hay rutas, para que un worker con la versión anterior siga
     entendiendo los jobs del BOE.
+
+    Un job que falla del todo (agotados los reintentos) queda en Redis con sus
+    argumentos ``NORMARAG_INGEST_FAILURE_TTL_SECONDS`` (un día por defecto), no
+    el año que RQ aplica si no se le dice nada.
     """
     from redis import Redis
     from rq import Queue, Retry
@@ -183,6 +192,7 @@ def enqueue_ingest(
         skip_index,
         **extra,
         job_timeout=3600,
+        failure_ttl=settings.ingest_failure_ttl_seconds,
         retry=Retry(max=RETRY_MAX, interval=list(RETRY_INTERVALS_SECONDS)),
         description=job_description(source, date_iso, query=query, n_paths=len(rutas)),
     )

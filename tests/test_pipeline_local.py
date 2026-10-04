@@ -598,3 +598,40 @@ def test_run_ingest_sync_local_exige_rutas_y_devuelve_el_informe(
     (inbox / "a.pdf").write_bytes(pdf_builder([PAGINA_CON_TEXTO]))
     informe = run_ingest_sync("local", paths=[str(inbox)], settings=settings)
     assert informe["source"] == "local" and informe["processed"] == 1
+
+
+def test_un_error_con_un_nombre_que_no_es_utf8_no_aborta_el_lote(
+    settings: Settings,
+    indexer: FakeIndexer,
+    inbox: Path,
+    pdf_builder: PdfBuilder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallo preexistente: el detalle del error (con la ruta, que no es UTF-8) se
+    guardaba con ``str(exc)`` y el registro lanzaba UnicodeEncodeError."""
+    nombre = os.fsdecode(b"N\xf3mina P\xe9rez.pdf")
+    try:
+        (inbox / nombre).write_bytes(pdf_builder([PAGINA_CON_TEXTO]))
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("el sistema de ficheros no admite ese nombre")
+    (inbox / "b.pdf").write_bytes(pdf_builder([PAGINA_CON_TEXTO]))
+    leer, extraer = pipeline.read_local_file, pipeline.extract_document_text
+    actual: list[Path] = []
+
+    def read_local_file(path: Path, *, max_bytes: int) -> bytes:
+        actual[:] = [path]
+        return leer(path, max_bytes=max_bytes)
+
+    def extract_document_text(content: bytes, **kwargs):
+        # Ya registrado como pending: el fallo se anota con mark_error.
+        if actual[0].name == nombre:
+            raise OSError(5, f"no se pudo leer {actual[0]}")  # mensaje propio, con la ruta
+        return extraer(content, **kwargs)
+
+    monkeypatch.setattr(pipeline, "read_local_file", read_local_file)
+    monkeypatch.setattr(pipeline, "extract_document_text", extract_document_text)
+    report = ingest_local_files([inbox], settings)
+
+    assert (report.processed, report.errors) == (1, 1), "el lote sigue"
+    detalle = _record(settings, report.error_ids[0]).error_detail
+    assert detalle.startswith("[Errno 5] no se pudo leer ") and "N�mina" in detalle

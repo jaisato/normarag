@@ -17,6 +17,7 @@ no consten como ingeridos.
 from __future__ import annotations
 
 import datetime as dt
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
@@ -49,6 +50,29 @@ RUN_ENQUEUED = "enqueued"
 RUN_RUNNING = "running"
 RUN_PROCESSED = "processed"
 RUN_ERROR = "error"
+
+
+#: Longitud máxima del detalle de un estado (error, aviso, motivo).
+DETAIL_MAX_CHARS = 2000
+#: Surrogates que no son los de un byte de un nombre de fichero (PEP 383 usa
+#: U+DC80-U+DCFF): no hay bytes a los que devolverlos.
+_FOREIGN_SURROGATE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
+
+
+def storable_text(text: str, limit: int | None = DETAIL_MAX_CHARS) -> str:
+    """El texto tal como se puede guardar en el registro: codificable y acotado.
+
+    El mensaje de una excepción con un nombre de fichero que no es UTF-8 lleva
+    *surrogates* (PEP 383), que ni sqlite3 ni psycopg codifican: guardar el
+    detalle de ese error lanzaba ``UnicodeEncodeError`` y abortaba el lote. Los
+    bytes inválidos pasan a U+FFFD (y un surrogate que no viene de un nombre, a
+    «?»). El
+    detalle sigue completo: el registro es almacenamiento con acceso
+    restringido, no telemetría.
+    """
+    raw = _FOREIGN_SURROGATE.sub("?", text).encode("utf-8", "surrogateescape")
+    clean = raw.decode("utf-8", "replace")
+    return clean if limit is None else clean[:limit]
 
 
 def _utcnow() -> dt.datetime:
@@ -161,7 +185,7 @@ class IngestionRegistry:
                 session.add(record)
             record.source = source
             record.sha256 = sha256
-            record.title = title
+            record.title = storable_text(title, limit=None)
             record.published_at = published_at
             record.status = STATUS_PENDING
             record.error_detail = ""
@@ -173,23 +197,23 @@ class IngestionRegistry:
         ``detail`` guarda un aviso que no impidió indexarlo (p. ej. páginas cuyo
         OCR agotó su tiempo).
         """
-        self._set_status(doc_id, STATUS_PROCESSED, detail[:2000])
+        self._set_status(doc_id, STATUS_PROCESSED, detail)
 
     def mark_parsed(self, doc_id: str, detail: str = "") -> None:
         """Marca el documento como procesado pero sin indexar (``--skip-index``)."""
-        self._set_status(doc_id, STATUS_PARSED, detail[:2000])
+        self._set_status(doc_id, STATUS_PARSED, detail)
 
     def mark_no_content(self, doc_id: str, detail: str = "") -> None:
         """Marca un documento que se parseó sin producir ningún chunk."""
-        self._set_status(doc_id, STATUS_NO_CONTENT, detail[:2000])
+        self._set_status(doc_id, STATUS_NO_CONTENT, detail)
 
     def mark_error(self, doc_id: str, detail: str) -> None:
         """Marca el documento como fallido, guardando el detalle del error."""
-        self._set_status(doc_id, STATUS_ERROR, detail[:2000])
+        self._set_status(doc_id, STATUS_ERROR, detail)
 
     def mark_rejected(self, doc_id: str, detail: str) -> None:
         """Marca un fichero local ilegible o fuera de límites, con el motivo."""
-        self._set_status(doc_id, STATUS_REJECTED, detail[:2000])
+        self._set_status(doc_id, STATUS_REJECTED, detail)
 
     def _set_status(self, doc_id: str, status: str, detail: str) -> None:
         with Session(self._engine) as session:
@@ -197,7 +221,7 @@ class IngestionRegistry:
             if record is None:
                 return
             record.status = status
-            record.error_detail = detail
+            record.error_detail = storable_text(detail)
             session.commit()
 
     def document_ids(self, source: str | None = None) -> list[tuple[str, str]]:
@@ -249,7 +273,7 @@ class IngestionRegistry:
                 record = IngestRunRecord(source=source, run_date=run_date.isoformat())
                 session.add(record)
             record.status = status
-            record.detail = detail[:2000]
+            record.detail = storable_text(detail)
             if job_id is not None:
                 record.job_id = job_id
             if processed is not None:

@@ -20,7 +20,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,6 +67,22 @@ logger = logging.getLogger("normarag.ingestion.pipeline")
 LOCAL_TERMINAL_STATUSES = (STATUS_PROCESSED, STATUS_NO_CONTENT, STATUS_REJECTED)
 
 
+def report_for_log(report: Mapping[str, object]) -> dict[str, object]:
+    """Un informe (:meth:`IngestReport.as_dict`) tal como puede salir del proceso.
+
+    Los ids de documentos locales llevan el nombre del fichero: salen como su
+    seudónimo (``local:<hex>``, :func:`normarag.privacy.safe_id`), que localiza
+    el documento en el registro. Es lo que va a los logs y lo que el job de RQ
+    devuelve (RQ lo escribe en su log y lo guarda en Redis).
+    """
+    safe = dict(report)
+    for key in ("error_ids", "empty_ids"):
+        ids = safe.get(key)
+        if isinstance(ids, list | tuple):
+            safe[key] = [privacy.safe_id(str(i)) for i in ids]
+    return safe
+
+
 @dataclass(slots=True)
 class IngestReport:
     """Resumen de una ejecución de ingesta."""
@@ -97,11 +113,7 @@ class IngestReport:
 
     def for_log(self) -> dict[str, object]:
         """El informe tal como puede salir en un log: los ids locales, sin nombre."""
-        return {
-            **self.as_dict(),
-            "error_ids": [privacy.safe_id(i) for i in self.error_ids],
-            "empty_ids": [privacy.safe_id(i) for i in self.empty_ids],
-        }
+        return report_for_log(self.as_dict())
 
 
 def _build_indexer(settings: Settings):

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
 
 from normarag.ingestion.registry import (
     RUN_ENQUEUED,
@@ -251,3 +254,30 @@ def test_deshabilitado_espera_en_vez_de_salir() -> None:
     esperas: list[float] = []
     idle_forever(sleep=esperas.append, interval_seconds=3600.0, max_iterations=3)
     assert esperas == [3600.0] * 3
+
+
+def test_el_planificador_aplica_la_politica_de_privacidad(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """La misma política que el resto de procesos: clave de las huellas y captura."""
+    from normarag import privacy
+    from normarag.config import get_settings
+    from normarag.ingestion import scheduler
+
+    estado: list[tuple[bool, bool]] = []
+    monkeypatch.chdir(tmp_path)  # sin un .env del desarrollador
+    monkeypatch.setenv("NORMARAG_TELEMETRY_HASH_KEY", "clave-del-despliegue-de-prueba")
+    monkeypatch.setenv("NORMARAG_TELEMETRY_CAPTURE_CONTENT", "true")
+    monkeypatch.setenv("NORMARAG_INGEST_SCHEDULE_ENABLED", "false")
+    monkeypatch.setattr(
+        scheduler,
+        "idle_forever",
+        lambda **kwargs: estado.append(
+            (privacy.hash_key_configured(), privacy.capture_content_enabled())
+        ),
+    )
+    get_settings.cache_clear()
+
+    scheduler.main()
+
+    assert estado == [(True, True)]

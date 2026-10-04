@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -85,3 +87,44 @@ def test_enqueue_local_entrega_las_rutas_al_worker(
     assert capturado["source"] == "local"
     kwargs = capturado["kwargs"]
     assert isinstance(kwargs, dict) and kwargs["paths"] == ["/app/data/inbox"]
+
+
+def test_el_cli_aplica_la_politica_de_privacidad_antes_de_ingerir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clave de las huellas y captura del entorno, antes de que el pipeline registre nada."""
+    from normarag import privacy
+
+    estado: list[tuple[bool, bool]] = []
+
+    def _run(source, **kwargs):
+        estado.append((privacy.hash_key_configured(), privacy.capture_content_enabled()))
+        return {"source": source, "processed": 0, "errors": 0}
+
+    monkeypatch.chdir(tmp_path)  # sin un .env del desarrollador
+    monkeypatch.setenv("NORMARAG_TELEMETRY_HASH_KEY", "clave-del-despliegue-de-prueba")
+    monkeypatch.setenv("NORMARAG_TELEMETRY_CAPTURE_CONTENT", "true")
+    monkeypatch.setattr("normarag.ingestion.pipeline.run_ingest_sync", _run)
+
+    assert run.main(["--date", "2026-07-30"]) == 0
+    assert estado == [(True, True)]
+
+
+@pytest.mark.parametrize(
+    ("ruta", "mensaje"),
+    [
+        ("no-existe", r"^error: No existe: .*no-existe$"),
+        ("nota.txt", r"^error: Formato no admitido: .*nota\.txt \(admitidos: "),
+    ],
+)
+def test_un_path_que_no_sirve_es_un_error_de_uso_en_una_linea(
+    ruta: str, mensaje: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Es la respuesta al operador sobre lo que escribió: código 2 y sin traza
+    (cualquier otra excepción la registra saneada el excepthook)."""
+    (tmp_path / "nota.txt").write_text("x", encoding="utf-8")
+    codigo = run.main(["--source", "local", "--path", str(tmp_path / ruta), "--skip-index"])
+    assert codigo == 2
+    captura = capsys.readouterr()
+    assert re.match(mensaje, captura.err.strip())
+    assert "Traceback" not in captura.err and captura.out == ""

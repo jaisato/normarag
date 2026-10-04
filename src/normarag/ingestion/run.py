@@ -93,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
     from normarag.observability import configure_logging, configure_privacy
 
     # Los logs, a stderr; la salida estándar es para el informe del comando.
+    # También instala el excepthook saneado: una excepción que aborte la
+    # ingesta no sale con su mensaje (la ruta de un OSError, p. ej.).
     configure_logging(logging.DEBUG if args.verbose else logging.INFO)
     # Qué pueden llevar los logs (NORMARAG_TELEMETRY_CAPTURE_CONTENT). El
     # informe que se imprime al final es la salida del comando, no un log: sí
@@ -114,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"enqueued": True, "job_id": job_id}))
         return 0
 
+    from normarag.ingestion.local import LocalPathError
     from normarag.ingestion.pipeline import run_ingest_sync
     from normarag.processing.ocr import OcrUnavailableError
 
@@ -134,6 +137,13 @@ def main(argv: list[str] | None = None) -> int:
         # Falta el grupo "ocr" o el binario: es un problema de instalación, no
         # de los documentos. Un mensaje de una línea, sin traza, y código 2
         # (uso incorrecto), distinto del 1 que señala documentos con error.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except LocalPathError as exc:
+        # Un --path que no existe, con un formato no admitido o que choca con
+        # otro: la respuesta al operador sobre lo que escribió, en una línea.
+        # Cualquier otra excepción que aborte la ingesta llega al excepthook de
+        # configure_logging, que la registra saneada.
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(report, ensure_ascii=False, indent=2))
