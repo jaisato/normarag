@@ -32,7 +32,7 @@ import os
 import re
 import secrets as _secrets
 import traceback
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import PurePath
 from urllib.parse import quote, quote_plus
 
@@ -98,22 +98,89 @@ def capture_content_enabled() -> bool:
 
 
 # --- PII básica ------------------------------------------------------------
-# El orden importa: un IBAN contiene tiradas de dígitos que el patrón de
-# teléfono también reconocería, y un DNI que empieza por 6-9 tiene 8 cifras.
-_PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"), "[EMAIL]"),
-    # IBAN español (ES + 22 cifras) en cualquier caja, agrupado o no.
-    (re.compile(r"\bES\d{2}(?:[ -]?\d{4}){5}\b", re.IGNORECASE), "[IBAN]"),
+#: Letra de control del DNI (y del NIE): la de la posición ``número % 23``.
+_DNI_LETTERS = "TRWAGMYFPDXBNJZSQVHLCKE"
+#: Pesos de los dígitos de control de una cuenta bancaria española (CCC).
+_CCC_WEIGHTS = (1, 2, 4, 8, 5, 10, 9, 7, 3, 6)
+
+
+def _ccc_control(digits: str) -> int:
+    control = 11 - sum(int(d) * w for d, w in zip(digits, _CCC_WEIGHTS, strict=True)) % 11
+    return {10: 1, 11: 0}.get(control, control)
+
+
+def _redact_ccc(match: re.Match[str]) -> str:
+    """Una cuenta de 20 cifras sin «ES» (entidad, oficina, control y número), solo
+    si sus dos dígitos de control cuadran: sin el prefijo, 20 cifras seguidas pueden
+    ser otra cosa (cinco años: «2021 2022 2023 2024 2025»)."""
+    digits = re.sub(r"\D", "", match.group(0))
+    valid = int(digits[8]) == _ccc_control("00" + digits[:8]) and int(
+        digits[9]
+    ) == _ccc_control(digits[10:])
+    return "[CUENTA]" if valid else match.group(0)
+
+
+def _redact_dni(match: re.Match[str]) -> str:
+    """Un DNI. Si la letra va separada por un espacio, solo si es la de control:
+    «1.234.567 y 2.345.678 euros» son importes, no un DNI con la letra Y."""
+    if match["sep"] == " ":
+        number = int(re.sub(r"\D", "", match["number"]))
+        if _DNI_LETTERS[number % 23] != match["letter"].upper():
+            return match.group(0)
+    return "[DNI]"
+
+
+# El orden importa: un IBAN y una cuenta contienen tiradas de dígitos que los
+# patrones de DNI y de teléfono también reconocerían, y un DNI que empieza por
+# 6-9 tiene 8 cifras, como un teléfono.
+_PII_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
+    # Email, con letras de cualquier alfabeto (josé.garcía@correo.es). Solo empieza
+    # al principio de una tirada de caracteres válidos (sin backtracking cuadrático).
+    (re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}"), "[EMAIL]"),
+    # IBAN español (ES + 22 cifras) en cualquier caja, agrupado como sea: de 4 en
+    # 4, como la cuenta (ES91 2100 0418 45 0200051332) o con «ES 91».
+    (re.compile(r"\bES[ -]?\d{2}(?:[ -]?\d){20}\b", re.IGNORECASE), "[IBAN]"),
     # IBAN de otros países: el estándar los escribe en mayúsculas, y exigirlas
     # evita confundir "ab12 para cada" con un IBAN.
     (re.compile(r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?\b"), "[IBAN]"),
-    # NIE: X/Y/Z + 7 cifras + letra de control (sin I, Ñ, O ni U).
-    (re.compile(r"\b[XYZ][ -]?\d{7}[ -]?[A-HJ-NP-TV-Z]\b", re.IGNORECASE), "[NIE]"),
-    # DNI: 8 cifras (con o sin puntos de millar) + letra de control.
-    (re.compile(r"\b\d{2}\.?\d{3}\.?\d{3}[ -]?[A-HJ-NP-TV-Z]\b", re.IGNORECASE), "[DNI]"),
+    # Cuenta (CCC) de 20 cifras sin «ES»: seguidas, 4-4-2-10 o de 4 en 4.
+    (
+        re.compile(
+            r"(?<![\w.,-])(?:\d{4}([ -]?)\d{4}\1\d{2}\1\d{10}|\d{4}([ -]?)\d{4}(?:\2\d{4}){3})"
+            r"(?![\w,-]|\.\d)"
+        ),
+        _redact_ccc,
+    ),
+    # NIE: X/Y/Z + 7 cifras (8 en el formato antiguo) + letra de control (sin I,
+    # Ñ, O ni U).
+    (re.compile(r"\b[XYZ][ -]?\d{7,8}[ -]?[A-HJ-NP-TV-Z]\b", re.IGNORECASE), "[NIE]"),
+    # DNI: 7 u 8 cifras, con o sin puntos o espacios de millar, y la letra de
+    # control, pegada o no, también al texto de delante («DNI12345678Z»).
+    (
+        re.compile(
+            r"(?<![\d.])(?P<number>\d{1,2}[ .]?\d{3}[ .]?\d{3})(?P<sep>[ -]?)"
+            r"(?P<letter>[A-HJ-NP-TV-Z])(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        _redact_dni,
+    ),
+    # Teléfono con puntos: solo detrás del prefijo o de «tel.», «teléfono»,
+    # «móvil», «fijo» o «fax». Sin ese contexto, «612.345.678» son los millares
+    # de un importe.
+    (
+        re.compile(r"(?<![\w+])(?:\(?\+34\)?|0034)[ .-]?[6789](?:[ .-]?\d){8}(?!\w)"),
+        "[TELEFONO]",
+    ),
+    (
+        re.compile(
+            r"\b(?P<context>(?:tel[eé]fono|tel|m[oó]vil|fijo|fax)\.?:?\s*)"
+            r"[6789](?:[ .-]?\d){8}(?!\w)",
+            re.IGNORECASE,
+        ),
+        r"\g<context>[TELEFONO]",
+    ),
     # Teléfono español (9 cifras que empiezan por 6-9), con prefijo opcional.
-    # Separadores: espacio o guion; no el punto, que en un texto jurídico es
-    # el de los millares ("600.000.000 euros").
+    # Separadores: espacio o guion.
     (
         re.compile(r"(?<![\w+])(?:(?:\(?\+34\)?|0034)[ -]?)?[6789](?:[ -]?\d){8}(?!\w)"),
         "[TELEFONO]",
@@ -129,25 +196,35 @@ _PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 def redact_pii(text: str) -> str:
-    """Sustituye emails, IBAN, NIE, DNI y teléfonos por un marcador.
+    """Sustituye emails, IBAN, cuentas, NIE, DNI y teléfonos por un marcador.
 
     Es una red de patrones, no un detector de datos personales: un nombre, una
     dirección o un número escrito de otra forma pasan intactos. Por eso el texto
     solo sale con la captura activa, que es para depurar.
     """
-    for pattern, placeholder in _PII_PATTERNS:
-        text = pattern.sub(placeholder, text)
+    for pattern, replacement in _PII_PATTERNS:
+        text = pattern.sub(replacement, text)
     return text
 
 
-def _truncate(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit] + "…"
+#: Lo que se redacta más allá del corte de :func:`preview`: un dato que cruce el
+#: límite se reconoce entero (un IBAN con espacios ocupa 29 caracteres).
+_REDACTION_MARGIN = 64
 
 
 def preview(text: str, limit: int) -> str:
-    """El texto redactado y truncado (se redacta antes de cortar: un DNI partido
-    por la mitad ya no se reconoce, pero sigue siendo media identidad)."""
-    return _truncate(redact_pii(text), limit)
+    """El texto redactado y truncado a ``limit`` caracteres.
+
+    Se redacta antes de cortar (un DNI partido por la mitad ya no se reconoce,
+    pero sigue siendo media identidad), y solo el principio del texto, con un
+    margen: un fragmento de 5 000 caracteres capturado en 300 no pasa entero por
+    los patrones.
+    """
+    head = text[: limit + _REDACTION_MARGIN]
+    redacted = redact_pii(head)
+    if len(text) > len(head) or len(redacted) > limit:
+        return redacted[:limit] + "…"
+    return redacted
 
 
 # --- Huellas y descripciones ------------------------------------------------

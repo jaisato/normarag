@@ -42,6 +42,28 @@ def captura() -> None:
         ("o al +34 612345678", "[TELEFONO]", "+34 612345678"),
         ("o al 0034-612-34-56-78", "[TELEFONO]", "0034-612-34-56-78"),
         ("o a Londres, +44 20 7946 0958", "[TELEFONO]", "+44 20 7946 0958"),
+        # IBAN con la cuenta agrupada 4-4-2-10, o con «ES» separado.
+        ("IBAN ES91 2100 0418 45 0200051332", "[IBAN]", "0200051332"),
+        ("IBAN ES 91 2100 0418 4502 0005 1332", "[IBAN]", "0418 4502"),
+        # Cuenta (CCC) de 20 cifras sin «ES», con sus dígitos de control.
+        ("cuenta 2100 0418 45 0200051332", "[CUENTA]", "0200051332"),
+        ("cuenta 21000418450200051332", "[CUENTA]", "21000418450200051332"),
+        ("cuenta 2100-0418-4502-0005-1332", "[CUENTA]", "0418-4502"),
+        # DNI de 7 cifras, con espacios de millar y pegado al texto.
+        ("DNI 1234567L (sin cero inicial)", "[DNI]", "1234567"),
+        ("con DNI nº 12 345 678 Z", "[DNI]", "345 678"),
+        ("DNI12345678Z", "[DNI]", "12345678"),
+        ("dni 1.234.567-l", "[DNI]", "234.567"),
+        # NIE del formato antiguo (8 cifras).
+        ("NIE X12345678L", "[NIE]", "12345678"),
+        ("NIE Z 1234567 R", "[NIE]", "1234567"),
+        # Email con letras acentuadas.
+        ("escribe a josé.garcía@correo.es", "[EMAIL]", "garc"),
+        ("o a MARÍA.NÚÑEZ@CORREO.GOB.ES", "[EMAIL]", "NÚÑEZ"),
+        # Teléfono con puntos, detrás del prefijo o de «tel.», «móvil»...
+        ("tel. 612.345.678", "[TELEFONO]", "345.678"),
+        ("+34 612.345.678", "[TELEFONO]", "345.678"),
+        ("Teléfono: 912.345.678", "[TELEFONO]", "345.678"),
     ],
 )
 def test_redacta_la_pii_basica(texto: str, marcador: str, dato: str) -> None:
@@ -57,6 +79,14 @@ def test_redacta_la_pii_basica(texto: str, marcador: str, dato: str) -> None:
         "una sanción de 600.000.000 euros según el Real Decreto 931/2017",
         "el plazo es de 3 meses (artículo 24) y la cuantía, 6.000 euros",
         "expediente 2024/123456 y ab12 para cada caso",
+        # Importes con un «y» o una «a» detrás: no es la letra de control.
+        "importes de 1.234.567 y 2.345.678 euros",
+        "artículo 1234567 a)",
+        # Un importe con puntos sin «tel.» ni prefijo delante no es un teléfono.
+        "una partida de 612.345.678 euros",
+        # Veinte cifras cuyos dígitos de control no cuadran no son una cuenta.
+        "los ejercicios 2021 2022 2023 2024 2025",
+        "el expediente 12345678901234567890",
     ],
 )
 def test_no_redacta_referencias_normativas_ni_importes(texto: str) -> None:
@@ -116,6 +146,27 @@ def test_atributos_de_texto_sin_captura_solo_longitud_y_huella() -> None:
     assert attrs == {"length": 19, "hash": privacy.fingerprint("mi DNI es 12345678Z")}
     lista = privacy.texts_attributes(["uno", "dos tres"], limit=100)
     assert lista == {"count": 2, "lengths": [3, 8]}
+
+
+def test_preview_redacta_solo_lo_que_cabe_mas_un_margen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un fragmento de 5 000 caracteres capturado en 300 no pasa entero por los
+    patrones; un DNI que cruza el corte se reconoce entero."""
+    redactados: list[int] = []
+    original = privacy.redact_pii
+
+    def contar(texto: str) -> str:
+        redactados.append(len(texto))
+        return original(texto)
+
+    monkeypatch.setattr(privacy, "redact_pii", contar)
+    texto = "x" * 95 + " DNI 12345678Z " + "y" * 5000
+    vista = privacy.preview(texto, 100)
+    assert redactados == [100 + privacy._REDACTION_MARGIN]
+    assert vista.endswith("…") and len(vista) == 101
+    assert "1234" not in vista, "ni medio DNI"
+    # Si la redacción lo deja por debajo del límite, se sigue marcando el corte.
+    assert privacy.preview("DNI 12345678Z " * 20, 100).endswith("…")
+    assert privacy.preview("DNI 12345678Z", 100) == "DNI [DNI]"
 
 
 @pytest.mark.usefixtures("captura")
