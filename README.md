@@ -130,6 +130,11 @@ Otras decisiones de diseño relevantes:
   distinta ("recurso de alzada" vs "de reposición"), y ese fallo es
   inaceptable aquí. TTL de 24 h porque el corpus cambia a diario. Sin Redis,
   no-op.
+- **Telemetría sin contenido**: métricas, trazas y logs no llevan el texto de
+  las consultas, las respuestas ni los fragmentos, ni rutas o nombres de
+  ficheros locales; solo longitudes, huellas, ids, puntuaciones y latencias.
+  Para depurar, `NORMARAG_TELEMETRY_CAPTURE_CONTENT` añade el texto con la PII
+  básica redactada (ver [Observabilidad y privacidad](#observabilidad-y-privacidad)).
 - **Driver Postgres fuera de las deps core**: la lista mínima no incluye
   `psycopg`; la imagen Docker lo instala aparte y en local se usa SQLite por
   defecto (`pip install "psycopg[binary]"` si quieres Postgres sin Docker).
@@ -394,6 +399,101 @@ aportan nada cuando es el operador quien elige las rutas desde el CLI. En
 compose, `api` y `worker` comparten el volumen `/app/data`, así que un buzón
 `/app/data/inbox` vale para `--enqueue` (el job corre en el worker).
 
+## Observabilidad y privacidad
+
+Tres señales, cada una opcional, con la misma regla de privacidad:
+
+| Señal | Qué lleva | Cómo se activa |
+|---|---|---|
+| Métricas Prometheus (`/metrics`) | `normarag_span_seconds{span}` (duración por etapa: `search`, `retrieval`, `candidates`, `rerank`, `parent_expansion`, `generation`, `preload_models`), `normarag_events_total{kind}`, `normarag_abstentions_total` y `normarag_citations_total{estado}` | grupo `obs` y `NORMARAG_METRICS_ENABLED` (activos en la imagen) |
+| Trazas OpenTelemetry (OTLP/HTTP) | un span de servidor por petición (telemetría nativa de FastAPI; sin `/health`, `/ready`, `/metrics` ni la documentación) y, dentro, `normarag.search` o `normarag.retrieval` (con `candidates`, `rerank` y `parent_expansion` como hijos) y `normarag.generation`; los eventos del pipeline (`ask`, `ask_no_evidence`...) van como eventos del span | grupo `otel`, `NORMARAG_TRACING_ENABLED=true` y un destino OTLP |
+| Logs | API, worker y CLI, por la salida estándar | siempre |
+
+**Lo que sale por defecto.** Ninguna señal lleva el texto de las consultas, de
+las respuestas ni de los fragmentos, ni rutas, nombres o títulos de los
+ficheros locales: una consulta jurídica describe la situación de quien pregunta
+(su despido, su deuda), a menudo con su DNI o su IBAN, y un buzón de documentos
+se llama `clientes/Ana García/nómina.pdf`. Sale esto:
+
+| Dato | Cómo sale |
+|---|---|
+| Consulta y respuesta | longitud y huella: `normarag.query.length`, `normarag.query.hash` (sha256 del texto normalizado, truncado a 16 hex) |
+| Fragmentos recuperados | cuántos y cuánto mide cada uno, sus puntuaciones y sus ids (punto, documento y artículo) |
+| Id de un documento local | sin el nombre del fichero: `local:1a2b3c4d` (el hash de su ruta relativa, que lo localiza en el registro) |
+| Ruta local (logs de la ingesta) | `ruta:<8 hex>`, el sha256 de la ruta tal como se escribió (`printf %s RUTA \| sha256sum \| cut -c1-8`) |
+| Filtros de `/search` y `/ask` | sus nombres (`fuente,fecha_desde`), no sus valores |
+| Consulta de una ingesta de arXiv | longitud y huella en el log; la descripción del job de RQ (que el worker escribe en su log) solo dice que la lleva, igual que de las rutas de una ingesta local dice cuántas son |
+| Errores | en los spans, solo el tipo (`error.type`); en los logs, la traza completa, pero sin los textos conocidos (la consulta, los fragmentos, la ruta del fichero) y con la PII básica redactada. El mensaje de un `OSError` lleva la ruta, el de SQLAlchemy sus parámetros (el registro los oculta con `hide_parameters`) y el de un proveedor LLM puede repetir el prompt |
+
+La huella permite correlacionar las repeticiones de una pregunta, pero no la
+anonimiza: la de una consulta corta se puede confirmar por diccionario. Es un
+dato seudónimo, no anónimo.
+
+**Captura de contenido, solo para depurar.**
+`NORMARAG_TELEMETRY_CAPTURE_CONTENT=true` añade a trazas y logs el texto
+truncado (`normarag.query.text`, `normarag.answer.text`,
+`normarag.chunks.previews`), los ids locales completos y las rutas, con la PII
+básica redactada: emails, teléfonos, DNI/NIE e IBAN pasan a `[EMAIL]`,
+`[TELEFONO]`, `[DNI]`, `[NIE]` e `[IBAN]`. **No es apta para producción**: la
+redacción es por patrones y no reconoce nombres, direcciones, datos de salud ni
+nada que no tenga una forma fija. La API, el worker y el CLI avisan en el log
+al arrancar con ella.
+
+**Activar las trazas.** Solo las exporta la API (el worker y el CLI aplican la
+misma política a sus logs):
+
+```bash
+# .env (compose pasa estas variables a la API); reconstruye la imagen con "otel"
+IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,otel
+NORMARAG_TRACING_ENABLED=true
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318   # OTLP/HTTP: Collector, Jaeger, Tempo, Langfuse...
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20...     # si el destino pide credenciales
+```
+
+Las `OTEL_*` son las variables estándar de OpenTelemetry y las lee el SDK:
+`OTEL_SERVICE_NAME` (por defecto `normarag-api`), `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_TRACES_SAMPLER` y `OTEL_SDK_DISABLED` funcionan como en cualquier otro
+servicio (compose solo pasa las dos de arriba; el resto, en un
+`compose.override.yaml`). El protocolo es OTLP/HTTP y no gRPC: no arrastra
+`grpcio` y es el único que aceptan algunos destinos. El muestreo por defecto es
+`parentbased_always_on`: si el colector hace muestreo de cola, necesita recibir
+todas las trazas para decidir cuáles guarda. Con `NORMARAG_REQUIRE_EXTRAS=true`
+(la imagen), activar las trazas sin el grupo `otel` es un fallo de arranque.
+
+**Dos barreras.** La primera está en los propios spans: `observe_span` solo deja
+salir números, etiquetas controladas e identificadores, y un texto que no se
+haya marcado como seguro sale como longitud y huella; un error sale como su
+tipo. La segunda es un filtro delante del exportador (`normarag/tracing.py`)
+que quita lo que añada cualquier otra instrumentación: la query y la URL
+completa, cuerpos y cabeceras HTTP, la IP y el navegador del cliente, SQL,
+prompts y completions `gen_ai.*`, y el mensaje y la traza de las excepciones.
+En `boe-rag-observability-starter`, de donde viene este diseño, la segunda
+barrera es el OpenTelemetry Collector; aquí no hay Collector, así que va dentro
+del proceso.
+
+**La telemetría nativa de FastAPI.** Desde la versión 0.142, FastAPI trae
+trazas, métricas y logs de OpenTelemetry activos por defecto (actúan en cuanto
+hay un proveedor configurado) y, si encuentra `OTEL_EXPORTER_OTLP_ENDPOINT` con
+el SDK instalado, monta al arrancar sus propios exportadores, que se saltarían
+el filtro, y exporta un log por cada excepción no controlada, con su mensaje y
+su traza. La API la configura de forma explícita: solo trazas, con el proveedor
+de normarag y cuando están activas; sin autoconfiguración, sin sus logs y sin
+métricas OTel (las de la API son las de Prometheus).
+
+**Límites conocidos.**
+
+- El access log de uvicorn lleva la IP del cliente (no el cuerpo de la petición).
+- Una excepción no controlada en `/ask` (un fallo del proveedor LLM fuera del
+  streaming) la registra uvicorn con su traza original, mensaje incluido; en
+  `/ask/stream` y en la ingesta, el log va saneado.
+- Un error de uso que aborta una ingesta (`--path` inexistente, formato no
+  admitido) nombra la ruta: es la respuesta al operador que la escribió; con
+  `--enqueue`, RQ la escribe en el log del worker al fallar el job.
+- El registro de ingesta guarda el nombre de cada fichero local y el detalle
+  completo de sus errores: es almacenamiento con acceso restringido, no
+  telemetría. Lo mismo el informe que imprime el CLI, que es la salida del
+  comando y lleva los ids completos.
+
 ## Configuración
 
 Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
@@ -405,6 +505,8 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_RATE_LIMIT` | `30/minute` | Cuota por IP de los endpoints públicos (grupo `ratelimit`) |
 | `NORMARAG_DOCS_ENABLED` | `true` | Expone `/docs`, `/redoc` y `/openapi.json` |
 | `NORMARAG_METRICS_ENABLED` | `true` | Expone `/metrics` en formato Prometheus (grupo `obs`) |
+| `NORMARAG_TRACING_ENABLED` | `false` | Exporta trazas OpenTelemetry de la API por OTLP/HTTP (grupo `otel`; destino en `OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| `NORMARAG_TELEMETRY_CAPTURE_CONTENT` | `false` | Trazas y logs con el texto de consultas, respuestas y fragmentos y las rutas locales, con la PII básica redactada. **Solo para depurar, no apta para producción** ([Observabilidad y privacidad](#observabilidad-y-privacidad)) |
 | `NORMARAG_ALLOW_INLINE_INGEST` | `false` | Permite ingesta dentro del proceso API (solo desarrollo) |
 | `NORMARAG_REQUIRE_EXTRAS` | `false` (`true` en la imagen) | Falla el arranque si falta un grupo opcional que la configuración da por activo |
 | `NORMARAG_PRELOAD_MODELS` | `false` | Carga embeddings y reranker en el arranque, no en la primera petición |
@@ -458,7 +560,9 @@ datos no salen de loopback y todos exigen credenciales (`make secrets`).
 Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
 de la imagen), `IMAGE_TAG` (etiqueta de la imagen de GHCR; `latest` si no se
 define) y `FORWARDED_ALLOW_IPS` (proxies de confianza para `X-Forwarded-For`),
-descritas en [Despliegue](#despliegue-a-producción).
+descritas en [Despliegue](#despliegue-a-producción), y `OTEL_EXPORTER_OTLP_ENDPOINT`
+y `OTEL_EXPORTER_OTLP_HEADERS` (destino de las trazas), descritas en
+[Observabilidad y privacidad](#observabilidad-y-privacidad).
 
 ## Evaluación
 
@@ -698,6 +802,7 @@ y nadie lo notó, porque cada grupo ausente degrada en silencio:
 | `embed-cpu` | e5 + BM25 vía FastEmbed | no hay búsqueda |
 | `ratelimit` | `slowapi` | `/search` y `/ask` anónimos **sin cuota** |
 | `obs` | `prometheus-client` | sin `/metrics` |
+| `otel` *(no incluido por defecto)* | `opentelemetry-sdk` + exportador OTLP/HTTP | sin trazas; con `NORMARAG_TRACING_ENABLED=true`, la API no arranca |
 | `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
 | `ocr` *(no incluido por defecto ni en la imagen de GHCR)* | pypdfium2 + Pillow **y** los paquetes `tesseract-ocr` + `tesseract-ocr-spa` (~110 MB; el `Dockerfile` los instala solo si `ocr` está en `EXTRAS`) | la ingesta del BOE no cambia; `--source local` falla con el paquete a instalar |
 
@@ -806,8 +911,10 @@ Marcados en el código con `TODO(jairo):` (buscables con `grep -rn "TODO(jairo)"
   almacén de crudos en MinIO ya existe en `ingestion/storage.py`).
 - **Fine-tuning del reranker** (`training/train_reranker.py`).
 - **Caché semántica de respuestas** en Redis (`generation/llm.py`).
-- **Panel Langfuse**: los hooks no-op de `observability.py` (`trace_event`,
-  `observe_span`) son el punto de enganche.
+- **Panel Langfuse**: Langfuse acepta trazas OTLP/HTTP, así que con el grupo
+  `otel` basta apuntar `OTEL_EXPORTER_OTLP_ENDPOINT` y `OTEL_EXPORTER_OTLP_HEADERS`
+  a su endpoint OTLP; queda adaptar los atributos de `observe_span` a su modelo
+  de observaciones (`observability.py`).
 - **Enriquecimiento contextual con LLM** además de la plantilla
   (`processing/contextual.py`).
 
@@ -819,11 +926,13 @@ normarag/
 ├── Dockerfile                # multi-stage, usuario no-root, ARG EXTRAS (producción por defecto)
 ├── .dockerignore             # fuera del contexto: .venv, .env, .git, modelos, datos
 ├── Makefile                  # up / down / test / lint / ingest / ingest-local / eval / demo
-├── pyproject.toml            # deps core mínimas + grupos dev/embed-cpu/embed-gpu/rerank/ratelimit/obs/s3/ocr/eval/ui
+├── pyproject.toml            # deps core mínimas + grupos dev/embed-cpu/embed-gpu/rerank/ratelimit/obs/otel/s3/ocr/eval/ui
 ├── .env.example              # todas las variables comentadas
 ├── src/normarag/
 │   ├── config.py             # Settings (pydantic-settings, prefijo NORMARAG_)
-│   ├── observability.py      # métricas Prometheus opcionales (grupo obs); Langfuse TODO(jairo)
+│   ├── observability.py      # métricas Prometheus (obs) y spans sin contenido; Langfuse TODO(jairo)
+│   ├── privacy.py            # qué puede salir por telemetría: huellas, ids seguros, redacción de PII
+│   ├── tracing.py            # exportación OTLP/HTTP con filtro de privacidad (grupo otel)
 │   ├── ingestion/            # boe.py, arxiv.py, local.py (PDF/imágenes), registry.py,
 │   │                         # storage.py (local/MinIO), pipeline.py, run.py (CLI),
 │   │                         # worker.py (RQ), scheduler.py
@@ -839,7 +948,7 @@ normarag/
 ├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
 ├── ui/app.py                 # Gradio contra la API
 ├── space/                    # demo standalone para HF Spaces
-├── tests/                    # 420+ tests sin red/GPU/binarios (fixtures XML/JSON reales, OCR simulado)
+├── tests/                    # 480+ tests sin red/GPU/binarios (fixtures XML/JSON reales, OCR simulado)
 ├── docs/adr/                 # 3 ADRs (RRF, embeddings, almacenamiento híbrido)
 └── .github/workflows/        # ci, eval, docker, deploy-vps, deploy-hf
 ```
