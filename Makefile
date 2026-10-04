@@ -29,6 +29,10 @@ secrets:
 	    printf 'NORMARAG_QDRANT_API_KEY=%s\n' "$$K" >> .env; \
 	    echo "Anadido NORMARAG_QDRANT_API_KEY (lo necesitan los scripts del host)."; \
 	  fi; \
+	  if ! grep -q '^NORMARAG_TELEMETRY_HASH_KEY=' .env; then \
+	    printf 'NORMARAG_TELEMETRY_HASH_KEY=%s\n' "$$(openssl rand -hex 32)" >> .env; \
+	    echo "Anadida NORMARAG_TELEMETRY_HASH_KEY (clave de las huellas de la telemetria)."; \
+	  fi; \
 	else \
 	  { \
 	    echo "# Generado por 'make secrets'. NUNCA subas este fichero al repo."; \
@@ -43,6 +47,8 @@ secrets:
 	    echo "# leen .env con pydantic-settings, que solo mira NORMARAG_*."; \
 	    echo "NORMARAG_QDRANT_API_KEY=$$K"; \
 	    echo "NORMARAG_ADMIN_API_KEY=$$(openssl rand -hex 24)"; \
+	    echo "# Clave de las huellas y seudonimos de la telemetria (HMAC)."; \
+	    echo "NORMARAG_TELEMETRY_HASH_KEY=$$(openssl rand -hex 32)"; \
 	  } > .env; \
 	  chmod 600 .env; \
 	  echo ".env creado con credenciales aleatorias (permisos 600)."; \

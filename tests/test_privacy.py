@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -61,13 +64,51 @@ def test_no_redacta_referencias_normativas_ni_importes(texto: str) -> None:
     assert privacy.redact_pii(texto) == texto
 
 
-def test_la_huella_es_estable_truncada_y_normalizada() -> None:
+CLAVE = "clave-del-despliegue-de-prueba"
+
+
+def _hmac(datos: bytes, caracteres: int, clave: str = CLAVE) -> str:
+    return hmac.new(clave.encode(), datos, hashlib.sha256).hexdigest()[:caracteres]
+
+
+def test_la_huella_es_un_hmac_truncado_y_normalizado_con_la_clave_del_despliegue() -> None:
+    privacy.set_hash_key(CLAVE)
     huella = privacy.fingerprint("¿Plazo  para RESOLVER?")
     assert len(huella) == privacy.FINGERPRINT_CHARS
     assert huella == privacy.fingerprint("¿plazo para resolver?")
     assert huella != privacy.fingerprint("¿plazo para recurrir?")
-    esperado = hashlib.sha256("¿plazo para resolver?".encode()).hexdigest()
-    assert huella == esperado[: privacy.FINGERPRINT_CHARS]
+    assert huella == _hmac("¿plazo para resolver?".encode(), privacy.FINGERPRINT_CHARS)
+    # Sin la clave, el sha256 de la consulta ya no la delata (diccionario).
+    assert huella != hashlib.sha256("¿plazo para resolver?".encode()).hexdigest()[:16]
+    privacy.set_hash_key("otra-clave")
+    assert privacy.fingerprint("¿plazo para resolver?") != huella
+
+
+def test_sin_clave_la_huella_es_de_este_proceso() -> None:
+    """Sin NORMARAG_TELEMETRY_HASH_KEY, una clave aleatoria por proceso (estable
+    dentro de él) que no coincide con la de ningún despliegue."""
+    privacy.set_hash_key(None)
+    assert not privacy.hash_key_configured()
+    huella = privacy.fingerprint("plazo")
+    assert privacy.fingerprint("plazo") == huella, "estable dentro del proceso"
+    privacy.set_hash_key(CLAVE)
+    assert privacy.hash_key_configured()
+    privacy.set_hash_key(None)
+    assert privacy.fingerprint("plazo") not in (huella, _hmac(b"plazo", 16)), "otra clave nueva"
+
+
+def test_configure_privacy_fija_la_clave_o_avisa(caplog: pytest.LogCaptureFixture) -> None:
+    from normarag.config import Settings
+    from normarag.observability import configure_privacy
+
+    with caplog.at_level(logging.WARNING, logger="normarag.observability"):
+        configure_privacy(Settings(_env_file=None, telemetry_hash_key=CLAVE))
+    assert privacy.hash_key_configured() and "TELEMETRY_HASH_KEY" not in caplog.text
+    assert CLAVE not in repr(Settings(_env_file=None, telemetry_hash_key=CLAVE))
+    with caplog.at_level(logging.WARNING, logger="normarag.observability"):
+        configure_privacy(Settings(_env_file=None))
+    assert not privacy.hash_key_configured()
+    assert "NORMARAG_TELEMETRY_HASH_KEY no está definida" in caplog.text
 
 
 def test_atributos_de_texto_sin_captura_solo_longitud_y_huella() -> None:
@@ -86,11 +127,13 @@ def test_atributos_de_texto_con_captura_redactados_y_truncados() -> None:
 
 
 def test_safe_id_quita_el_nombre_de_los_ids_locales() -> None:
-    doc_id = local_doc_id("clientes/Nómina Ana García 12345678Z.pdf")
-    huella = doc_id.rsplit("-", 1)[1]
-    assert "ana-garcia" in doc_id, "el id lleva el nombre: por eso no puede salir"
-    assert privacy.safe_id(doc_id) == f"local:{huella}"
-    assert privacy.safe_id(f"{doc_id}#art-14#c0") == f"local:{huella}#art-14#c0"
+    privacy.set_hash_key(CLAVE)
+    doc_id = local_doc_id("clientes/Nómina CENTINELA_NOMBRE 12345678Z.pdf")
+    assert "centinela-nombre" in doc_id, "el id lleva el nombre: por eso no puede salir"
+    seudonimo = "local:" + _hmac(doc_id.encode(), privacy.PSEUDONYM_CHARS)
+    assert privacy.safe_id(doc_id) == seudonimo
+    assert privacy.safe_id(f"{doc_id}#art-14#c0") == f"{seudonimo}#art-14#c0"
+    assert doc_id.rsplit("-", 1)[1] not in seudonimo, "ni el hash sin clave del id"
     # Los ids públicos no cambian.
     assert privacy.safe_id("BOE-A-2015-10565#a21#c0") == "BOE-A-2015-10565#a21#c0"
     assert privacy.safe_id("arxiv:2401.00001") == "arxiv:2401.00001"
@@ -104,11 +147,64 @@ def test_safe_id_con_captura_conserva_el_id_redactado() -> None:
     assert "12345678z" not in seguro
 
 
-def test_describe_path_es_un_hash_comprobable() -> None:
-    ruta = "/app/data/inbox/Ana García/nómina.pdf"
+def test_describe_path_es_un_hmac_de_la_ruta_normalizada() -> None:
+    privacy.set_hash_key(CLAVE)
+    ruta = "/app/data/inbox/CENTINELA_CARPETA/nómina.pdf"
     descripcion = privacy.describe_path(Path(ruta))
-    assert descripcion == "ruta:" + hashlib.sha256(ruta.encode()).hexdigest()[:8]
+    assert descripcion == "ruta:" + _hmac(ruta.encode(), privacy.PSEUDONYM_CHARS)
+    for variante in (ruta.replace("/inbox/", "/inbox//"), ruta.replace("/inbox/", "/inbox/./")):
+        assert privacy.describe_path(variante) == descripcion, "normalizada como pathlib"
+    assert privacy.describe_path("/app/data/inbox/") == privacy.describe_path("/app/data/inbox")
     assert privacy.describe_path(None) == "ruta:?"
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requiere openssl")
+def test_la_receta_del_readme_con_openssl_da_el_mismo_seudonimo() -> None:
+    """``printf %s RUTA | openssl dgst -sha256 -hmac "$NORMARAG_TELEMETRY_HASH_KEY"``."""
+    privacy.set_hash_key(CLAVE)
+    ruta = "/app/data/inbox/CENTINELA_CARPETA/nómina.pdf"
+    salida = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-hmac", CLAVE],
+        input=ruta.encode(),
+        capture_output=True,
+        check=True,
+    ).stdout.decode()
+    assert privacy.describe_path(ruta) == "ruta:" + salida.split("= ")[-1].strip()[:12]
+
+
+def test_la_orden_de_seudonimos_del_operador(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``python -m normarag.privacy``: ruta, id y huella con la clave del despliegue,
+    y el documento del registro detrás de un ``local:<hex>`` de un log."""
+    from normarag.ingestion.registry import IngestionRegistry
+
+    dsn = f"sqlite:///{tmp_path / 'registro.db'}"
+    monkeypatch.setenv("NORMARAG_POSTGRES_DSN", dsn)
+    monkeypatch.chdir(tmp_path)  # sin un .env del desarrollador
+    assert privacy.main(["ruta", "/app/data/inbox"]) == 2, "sin clave no sirve"
+    assert "NORMARAG_TELEMETRY_HASH_KEY" in capsys.readouterr().err
+
+    monkeypatch.setenv("NORMARAG_TELEMETRY_HASH_KEY", CLAVE)
+    doc_id = local_doc_id("clientes/Nomina CENTINELA.pdf")
+    registro = IngestionRegistry(dsn)
+    registro.register_pending(doc_id, source="local", sha256="x", title="t")
+    registro.mark_error(doc_id, "detalle")
+    registro.register_pending("BOE-A-2015-10565", source="boe", sha256="y")
+
+    assert privacy.main(["ruta", "/app/data/inbox"]) == 0
+    assert capsys.readouterr().out == (
+        f"ruta:{_hmac(b'/app/data/inbox', 12)}\t/app/data/inbox\n"
+    )
+    assert privacy.main(["huella", "¿Plazo  para recurrir?"]) == 0
+    assert capsys.readouterr().out.startswith(_hmac("¿plazo para recurrir?".encode(), 16))
+    assert privacy.main(["id", doc_id]) == 0
+    seudonimo = capsys.readouterr().out.split("\t")[0]
+    assert seudonimo == "local:" + _hmac(doc_id.encode(), 12)
+
+    assert privacy.main(["buscar", f"{seudonimo}#art-3"]) == 0
+    assert capsys.readouterr().out == f"{seudonimo}\t{doc_id}\terror\n"
+    assert privacy.main(["buscar", "local:000000000000"]) == 1
 
 
 @pytest.mark.usefixtures("captura")

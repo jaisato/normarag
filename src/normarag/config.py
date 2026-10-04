@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     #: producción, porque la redacción por patrones no reconoce nombres,
     #: direcciones ni nada que no tenga una forma fija.
     telemetry_capture_content: bool = False
+    #: Clave del HMAC de las huellas y los seudónimos de la telemetría (huella de
+    #: la consulta, ``local:<hex>``, ``ruta:<hex>``). La misma en la API, el
+    #: worker, el planificador y el CLI, para que casen; ``make secrets`` la
+    #: genera. Sin ella, cada proceso usa una aleatoria (y avisa al arrancar).
+    telemetry_hash_key: str = Field(default="", repr=False)
     #: Permite ejecutar la ingesta dentro del proceso de la API
     #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
     #: ocupa un hilo del threadpool: solo para desarrollo.

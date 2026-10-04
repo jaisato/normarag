@@ -200,6 +200,14 @@ class IngestionRegistry:
             record.error_detail = detail
             session.commit()
 
+    def document_ids(self, source: str | None = None) -> list[tuple[str, str]]:
+        """Ids y estados de los documentos (de una fuente, si se indica), por id."""
+        query = select(DocumentRecord.id, DocumentRecord.status).order_by(DocumentRecord.id)
+        if source is not None:
+            query = query.where(DocumentRecord.source == source)
+        with Session(self._engine) as session:
+            return [(str(doc_id), str(status)) for doc_id, status in session.execute(query)]
+
     def counts_by_status(self) -> dict[str, int]:
         """Resumen de estados (para health checks y monitorización).
 

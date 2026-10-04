@@ -386,6 +386,14 @@ def configure_privacy(settings: Settings) -> None:
     los puntos de entrada (API, worker, planificador y CLI) antes de emitir nada.
     """
     _apply_logging_policy()
+    privacy.set_hash_key(settings.telemetry_hash_key or None)
+    if not privacy.hash_key_configured():
+        logger.warning(
+            "NORMARAG_TELEMETRY_HASH_KEY no está definida: las huellas de las consultas "
+            "y los seudónimos de ids y rutas (local:<hex>, ruta:<hex>) usan una clave "
+            "aleatoria de este proceso y no casan con los de otros procesos ni tras un "
+            "reinicio. 'make secrets' la añade al .env (openssl rand -hex 32)."
+        )
     privacy.set_capture_content(settings.telemetry_capture_content)
     if settings.telemetry_capture_content:
         logger.warning(

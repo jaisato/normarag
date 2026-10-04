@@ -46,6 +46,10 @@ x-app-env: &app-env
   # fragmentos y las rutas locales, con la PII básica redactada: solo para
   # depurar, nunca en producción.
   NORMARAG_TELEMETRY_CAPTURE_CONTENT: ${NORMARAG_TELEMETRY_CAPTURE_CONTENT:-false}
+  # Clave del HMAC de las huellas y los seudónimos (local:<hex>, ruta:<hex>):
+  # la misma en todos los servicios para que casen. 'make secrets' la genera;
+  # sin ella, cada proceso usa una aleatoria y lo avisa al arrancar.
+  NORMARAG_TELEMETRY_HASH_KEY: ${NORMARAG_TELEMETRY_HASH_KEY:-}
 
 services:
   qdrant:

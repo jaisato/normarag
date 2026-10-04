@@ -216,7 +216,8 @@ def test_por_defecto_ni_spans_ni_logs_ni_metricas_llevan_contenido(
         attrs = recuperacion.attributes
         assert attrs["normarag.query.length"] == len(PREGUNTA)
         assert attrs["normarag.query.hash"] == privacy.fingerprint(PREGUNTA)
-        assert attrs["normarag.doc_ids"] == ("local:" + DOC_LOCAL.rsplit("-", 1)[1],)
+        assert attrs["normarag.doc_ids"] == (privacy.safe_id(DOC_LOCAL),)
+        assert re.fullmatch(r"local:[0-9a-f]{12}", attrs["normarag.doc_ids"][0])
         assert attrs["normarag.parent_ids"] == (privacy.safe_id(DOC_LOCAL) + "#art-56",)
         assert attrs["normarag.scores"] == (0.87,)
         assert attrs["normarag.chunks.lengths"] == (len(TEXTO_FRAGMENTO),)
@@ -700,7 +701,7 @@ def test_ingesta_local_sin_rutas_nombres_ni_contenido_en_los_logs(
     for prohibido in [*prohibidos, *PII.values()]:
         assert prohibido not in texto, f"{prohibido!r} en los logs"
     # Cada fichero aparece como su id corto, que lo localiza en el registro.
-    ids = set(re.findall(r"local:[0-9a-f]{8}\b", texto))
+    ids = set(re.findall(r"local:[0-9a-f]{12}\b", texto))
     assert len(ids) == 3
     assert "rechazado: PDF ilegible" in texto
     assert "Error procesando local:" in texto and "PermissionError" in texto

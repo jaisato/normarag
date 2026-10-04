@@ -1,12 +1,17 @@
 """Qué puede salir del proceso por telemetría (spans, logs y métricas).
 
 Regla por defecto: ningún texto de consultas, respuestas ni fragmentos, ni
-rutas, nombres o títulos de ficheros locales. Solo longitudes, huellas (hash
-estable y truncado), identificadores, puntuaciones y latencias. Una consulta
-jurídica es contenido sensible por naturaleza: quien pregunta por su despido,
-su divorcio o su deuda describe su propia situación, a menudo con su nombre,
-su DNI o su IBAN; y un buzón de documentos locales se llama
-``clientes/Ana García/nómina.pdf``.
+rutas, nombres o títulos de ficheros locales. Solo longitudes, huellas (HMAC
+truncado), identificadores, puntuaciones y latencias. Una consulta jurídica es
+contenido sensible por naturaleza: quien pregunta por su despido, su divorcio o
+su deuda describe su propia situación, a menudo con su nombre, su DNI o su
+IBAN; y un buzón de documentos locales se llama ``clientes/Ana García/nómina.pdf``.
+
+Las huellas y los seudónimos (``local:<hex>``, ``ruta:<hex>``) son un
+HMAC-SHA256 con la clave del despliegue (``NORMARAG_TELEMETRY_HASH_KEY``): sin
+ella no se pueden confirmar por diccionario (¿es esta la huella de «despido de
+<nombre>»? ¿es este el id de ``Nómina <nombre>.pdf``?). Sin clave configurada,
+cada proceso usa una aleatoria y sus huellas no casan con las de otro.
 
 ``NORMARAG_TELEMETRY_CAPTURE_CONTENT=true`` añade esos textos, truncados y
 con la PII básica redactada (emails, teléfonos, DNI/NIE, IBAN), para depurar.
@@ -20,18 +25,25 @@ del CLI que los spans de la API (:mod:`normarag.observability`).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets as _secrets
 import traceback
 from collections.abc import Iterable, Sequence
+from pathlib import PurePath
 from urllib.parse import quote, quote_plus
 
 #: Caracteres hexadecimales de la huella de un texto (64 bits). Basta para
-#: correlacionar dos consultas iguales; no la hace anónima: la huella de una
-#: consulta corta se puede confirmar por diccionario. Es un dato seudónimo.
+#: correlacionar dos consultas iguales. Es un dato seudónimo, no anónimo: quien
+#: tenga la clave del despliegue puede confirmar una consulta candidata.
 FINGERPRINT_CHARS = 16
+#: Caracteres hexadecimales de un seudónimo de id local o de ruta (48 bits):
+#: con 8, la probabilidad de que dos ficheros de un buzón grande compartan
+#: seudónimo dejaba de ser despreciable (cumpleaños: ~1 % con 9 000 ficheros).
+PSEUDONYM_CHARS = 12
 #: Límites del texto capturado (solo con la captura activa).
 QUERY_PREVIEW_CHARS = 1000
 ANSWER_PREVIEW_CHARS = 2000
@@ -41,6 +53,32 @@ LOG_PREVIEW_CHARS = 200
 REMOVED = "[retirado]"
 
 _capture_content = False
+#: Clave de las huellas: la del despliegue o, hasta que se fije, una aleatoria
+#: del proceso (los hijos de RQ la heredan del worker al hacer fork).
+_hash_key = _secrets.token_bytes(32)
+_hash_key_configured = False
+
+
+def set_hash_key(key: str | None) -> None:
+    """Fija la clave de las huellas y los seudónimos (``NORMARAG_TELEMETRY_HASH_KEY``).
+
+    Sin clave (``None`` o vacía) se queda la aleatoria del proceso; si había una
+    del despliegue, se sustituye por una aleatoria nueva.
+    """
+    global _hash_key, _hash_key_configured
+    if key:
+        _hash_key, _hash_key_configured = key.encode("utf-8"), True
+    elif _hash_key_configured:
+        _hash_key, _hash_key_configured = _secrets.token_bytes(32), False
+
+
+def hash_key_configured() -> bool:
+    """``True`` si las huellas usan la clave del despliegue (estables entre procesos)."""
+    return _hash_key_configured
+
+
+def _keyed_hex(data: bytes, chars: int) -> str:
+    return hmac.new(_hash_key, data, hashlib.sha256).hexdigest()[:chars]
 
 
 def set_capture_content(enabled: bool) -> None:
@@ -114,15 +152,15 @@ def preview(text: str, limit: int) -> str:
 
 # --- Huellas y descripciones ------------------------------------------------
 def fingerprint(text: str) -> str:
-    """Huella estable de un texto: sha256 truncado del texto normalizado.
+    """Huella de un texto: HMAC-SHA256 truncado del texto normalizado.
 
     Se normaliza como la clave de la caché de respuestas (espacios y
     mayúsculas), así que dos formulaciones triviales de la misma pregunta
-    comparten huella. Estable entre procesos y despliegues: no lleva sal.
+    comparten huella. Estable entre procesos con la clave del despliegue
+    (:func:`set_hash_key`); sin ella, solo dentro del proceso.
     """
     normalized = " ".join(text.split()).lower()
-    digest = hashlib.sha256(normalized.encode("utf-8", errors="surrogatepass"))
-    return digest.hexdigest()[:FINGERPRINT_CHARS]
+    return _keyed_hex(normalized.encode("utf-8", errors="surrogatepass"), FINGERPRINT_CHARS)
 
 
 def text_attributes(text: str | None, *, limit: int) -> dict[str, object]:
@@ -150,10 +188,10 @@ def describe_text(text: str | None) -> str:
     return f"<{len(value)} caracteres, huella {fingerprint(value)}>"
 
 
-#: Id de un documento local: ``local:<slug del nombre>-<8 hex de la ruta
-#: relativa>`` (ver :func:`normarag.ingestion.local.local_doc_id`), seguido o
-#: no del resto del id de artículo o de fragmento (``#art-14#c0``).
-_LOCAL_ID = re.compile(r"^local:(?:[a-z0-9-]*-)?(?P<hash>[0-9a-f]{8})(?=#|$)")
+#: Id de un documento local (``local:<slug del nombre>-<8 hex>``, ver
+#: :func:`normarag.ingestion.local.local_doc_id`), seguido o no del resto del id
+#: de artículo o de fragmento (``#art-14#c0``).
+_LOCAL_ID = re.compile(r"^(?P<doc>local:[^#]*)(?P<rest>#.*)?$", re.DOTALL)
 
 
 def safe_id(identifier: str) -> str:
@@ -161,28 +199,40 @@ def safe_id(identifier: str) -> str:
 
     Los ids del BOE y de arXiv son públicos y salen tal cual. El de un
     documento local lleva un slug del nombre del fichero, que puede ser un dato
-    personal: sale solo el hash (``local:1a2b3c4d``), que lo localiza en el
-    registro. Con la captura activa, el id completo con la PII redactada.
+    personal: sale un seudónimo, ``local:<12 hex>`` (el HMAC del id del
+    documento, el mismo para todos sus artículos y fragmentos, que conservan su
+    sufijo ``#art-14#c0``). ``python -m normarag.privacy buscar`` lo localiza en
+    el registro. Con la captura activa, el id completo con la PII redactada.
     """
     if _capture_content:
         return redact_pii(identifier)
-    return _LOCAL_ID.sub(r"local:\g<hash>", identifier, count=1)
+    match = _LOCAL_ID.match(identifier)
+    if match is None:
+        return identifier
+    document = match["doc"].encode("utf-8", errors="surrogatepass")
+    return f"local:{_keyed_hex(document, PSEUDONYM_CHARS)}{match['rest'] or ''}"
+
+
+def normalized_path(path: str | bytes | os.PathLike[str]) -> bytes:
+    """Los bytes de la ruta que entran en su seudónimo: normalizada como
+    ``pathlib`` (sin barra final, barras dobles ni componentes ``.``)."""
+    return os.fsencode(PurePath(os.fsdecode(path)))
 
 
 def describe_path(path: str | bytes | os.PathLike[str] | None) -> str:
-    """Una ruta local tal como puede salir en un log: ``ruta:<8 hex>``.
+    """Una ruta local tal como puede salir en un log: ``ruta:<12 hex>``.
 
-    El hash es el sha256 de los bytes de la ruta tal como se escribió, así que
-    el operador puede comprobar a qué ruta corresponde
-    (``printf %s RUTA | sha256sum | cut -c1-8``). Con la captura activa, la ruta
+    El HMAC de la ruta normalizada (:func:`normalized_path`) tal como la ve el
+    proceso: absoluta y resuelta para los ficheros del buzón; la raíz, como se
+    pasó en ``--path``. Con la clave del despliegue, ``python -m normarag.privacy
+    ruta RUTA`` dice qué seudónimo le corresponde. Con la captura activa, la ruta
     con la PII redactada.
     """
     if path is None:
         return "ruta:?"
-    raw = os.fsencode(path)
     if _capture_content:
-        return redact_pii(raw.decode("utf-8", errors="replace"))
-    return "ruta:" + hashlib.sha256(raw).hexdigest()[:8]
+        return redact_pii(os.fsencode(path).decode("utf-8", errors="replace"))
+    return "ruta:" + _keyed_hex(normalized_path(path), PSEUDONYM_CHARS)
 
 
 # --- Excepciones ------------------------------------------------------------
@@ -386,3 +436,62 @@ def log_exception(
     cual, mensaje de la excepción incluido.
     """
     log.log(level, "%s\n%s", message, exception_text(exc, secrets=secrets))
+
+
+# --- Línea de órdenes ---------------------------------------------------------
+def main(argv: Sequence[str] | None = None) -> int:
+    """``python -m normarag.privacy``: los seudónimos de la telemetría del despliegue.
+
+    Con la clave del despliegue en el entorno (``NORMARAG_TELEMETRY_HASH_KEY``,
+    la misma que la API y el worker), dice qué seudónimo corresponde a una ruta,
+    a un id o a una consulta, y qué documento del registro hay detrás de un
+    ``local:<hex>`` de un log. Lo que imprime es para el operador, no telemetría.
+    """
+    import argparse
+    import sys
+
+    from normarag.config import Settings
+
+    parser = argparse.ArgumentParser(
+        prog="python -m normarag.privacy",
+        description="Seudónimos de los logs y las trazas de normarag con la clave del despliegue",
+    )
+    orders = parser.add_subparsers(dest="order", required=True)
+    for name, help_text in (
+        ("ruta", "ruta:<hex> de cada ruta (tal como la ve el proceso: absoluta en el buzón)"),
+        ("id", "seudónimo de cada id de documento (local:<hex>)"),
+        ("huella", "huella de cada texto (normarag.query.hash de una consulta)"),
+        ("buscar", "documentos locales del registro detrás de cada local:<hex>"),
+    ):
+        orders.add_parser(name, help=help_text).add_argument("values", nargs="+", metavar="VALOR")
+    args = parser.parse_args(argv)
+
+    settings = Settings()
+    if not settings.telemetry_hash_key:
+        print(
+            "error: NORMARAG_TELEMETRY_HASH_KEY no está definida: sin la clave del "
+            "despliegue, los seudónimos no casan con los de la API ni los del worker",
+            file=sys.stderr,
+        )
+        return 2
+    set_hash_key(settings.telemetry_hash_key)
+    set_capture_content(False)
+    if args.order == "buscar":
+        from normarag.ingestion.registry import IngestionRegistry
+
+        wanted = {value.split("#", 1)[0] for value in args.values}
+        found = 0
+        for doc_id, status in IngestionRegistry(settings.postgres_dsn).document_ids("local"):
+            pseudonym = safe_id(doc_id)
+            if pseudonym in wanted:
+                print(f"{pseudonym}\t{doc_id}\t{status}")
+                found += 1
+        return 0 if found else 1
+    describe = {"ruta": describe_path, "id": safe_id, "huella": fingerprint}[args.order]
+    for value in args.values:
+        print(f"{describe(value)}\t{value}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
