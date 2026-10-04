@@ -1,8 +1,11 @@
-# CI en cada push/PR: lint estricto (ruff), tipos, tests con cobertura y el
-# smoke de las métricas de evaluación.
+# CI en cada push a master y en cada PR. La parte Python (ruff, mypy, pytest con
+# cobertura mínima, pip-audit y build de validación de la imagen) la ejecuta el
+# workflow reutilizable de jaisato/.github; aquí solo queda lo propio de este
+# repositorio: el smoke del gate de evaluación, que ningún reutilizable cubre.
 name: ci
 
-# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
+# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan. Un
+# workflow llamado no puede ampliar lo que se le concede aquí.
 permissions:
   contents: read
 
@@ -12,12 +15,42 @@ on:
   pull_request:
 
 jobs:
-  quality:
+  python:
+    name: Python
+    uses: jaisato/.github/.github/workflows/python-ci.yml@main
+    with:
+      python-versions: '["3.12"]'
+      install-command: pip install -e ".[dev]"
+      # ui/ y space/ se despliegan (Gradio y el Space público) y quedaban fuera
+      # de todas las comprobaciones.
+      ruff-paths: src tests scripts training ui space
+      # `ruff format --check` nunca se ha exigido y hoy no pasa (30 ficheros):
+      # se activará cuando el repositorio se formatee en un cambio propio.
+      ruff-format: false
+      run-mypy: true
+      mypy-paths: src
+      # Umbral por debajo de la cobertura actual (77 % con ramas): un cambio
+      # no puede hundirla sin que el CI avise. Subirlo cuando crezca.
+      coverage-min: 70
+      coverage-source: normarag
+      extra-test-args: -q
+      # Informativo (pip-audit-strict=false): una CVE sin parche aguas arriba
+      # no bloquea el CI, pero queda visible en el job.
+      run-pip-audit: true
+      # Construye la imagen de producción sin publicarla, con la misma caché de
+      # capas en GHA que docker.yml: un Dockerfile roto se ve en la PR, no al
+      # etiquetar la release.
+      docker-build: true
+
+  eval-smoke:
+    name: Smoke del gate de evaluación
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
@@ -25,26 +58,6 @@ jobs:
       - name: Instalar dependencias (core + dev)
         run: pip install -e ".[dev]"
 
-      # ui/ y space/ se despliegan (Gradio y el Space público) y quedaban fuera
-      # de todas las comprobaciones.
-      - name: Ruff (lint estricto)
-        run: ruff check src tests scripts training ui space
-
-      - name: Mypy
-        run: mypy src
-
-      - name: Pytest con cobertura
-        run: pytest -q --cov=normarag --cov-report=term-missing --cov-report=xml
-
       # El self-test verifica el cableado de las métricas sin necesitar Qdrant.
-      # Existía desde el principio y ningún workflow lo ejecutaba.
       - name: Smoke del gate de evaluación
         run: python scripts/eval_retrieval.py --self-test
-
-      - name: Publicar cobertura como artefacto
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: coverage
-          path: coverage.xml
-          if-no-files-found: ignore

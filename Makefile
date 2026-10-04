@@ -97,7 +97,7 @@ ingest:
 ingest-local:
 	python -m normarag.ingestion.run --source local --path $(INBOX)
 
-## eval: métricas de recuperación con umbrales (gate de CI)
+## eval: métricas de recuperación con umbrales (quality gate; eval.yml lo ejecuta bajo demanda)
 eval:
 	python scripts/eval_retrieval.py --golden $(GOLDEN)
 

@@ -5,8 +5,9 @@
 #   - generación: abstención y citas verificadas (determinista) y, opcionalmente,
 #     RAGAS con juez configurable.
 #
-# Corre en el runner self-hosted con GPU (stack local levantado). De momento solo
-# bajo demanda: la ejecución nocturna está desactivada hasta registrar ese runner.
+# Corre en el runner self-hosted con GPU (stack local levantado), solo bajo
+# demanda (workflow_dispatch): no hay ejecución programada hasta registrar ese
+# runner y reactivar el `schedule` comentado más abajo.
 name: eval
 
 # Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
@@ -29,17 +30,19 @@ on:
         description: "Ejecutar además RAGAS (lento, requiere juez)"
         type: boolean
         default: false
-  # Sin ejecución nocturna: aún no hay runner [self-hosted, gpu] registrado y el
-  # job programado esperaba en cola 24 h hasta cancelarse cada noche. Cuando el
-  # runner exista (ver README > CI/CD), reactívala descomentando:
+  # Sin ejecución programada: aún no hay runner [self-hosted, gpu] registrado y
+  # el job esperaba en cola 24 h hasta cancelarse cada noche. Cuando el runner
+  # exista (ver README > CI/CD), reactívala descomentando:
   # schedule:
-  #   - cron: "0 3 * * *"  # nightly 03:00 UTC
+  #   - cron: "0 3 * * *"  # cada noche a las 03:00 UTC
 
 jobs:
   retrieval-gate:
     runs-on: [self-hosted, gpu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Instalar dependencias (core + dev + embeddings CPU)
         run: pip install -e ".[dev,embed-cpu]"
@@ -73,14 +76,14 @@ jobs:
             --min-ndcg "$MIN_NDCG"
 
       # La tabla de ablations deja de ser un ejercicio manual: se regenera en
-      # cada nightly y queda como artefacto para pegar en el README.
+      # cada ejecución y queda como artefacto para pegar en el README.
       - name: Tabla de ablations
         continue-on-error: true
         env:
           NORMARAG_QDRANT_URL: http://localhost:6333
         run: python scripts/eval_retrieval.py --ablations | tee ablations.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: ablations
@@ -91,7 +94,9 @@ jobs:
     needs: retrieval-gate
     runs-on: [self-hosted, gpu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Instalar dependencias (con el grupo de evaluación)
         run: pip install -e ".[dev,embed-cpu,eval]"
@@ -107,7 +112,7 @@ jobs:
             --out generacion.jsonl \
             ${{ github.event.inputs.ragas == 'true' && '--ragas' || '' }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: muestras-generacion
