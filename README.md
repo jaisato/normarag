@@ -27,6 +27,7 @@ flowchart LR
     CLI[CLI / POST /admin/ingest] --> Q1[(Redis / RQ)]
     Q1 --> W[Worker: parsing lxml<br/>chunking por artículo<br/>cabecera contextual - dedup sha256]
     CLI -.síncrono.-> W
+    LOCAL[PDF e imágenes locales<br/>capa de texto + OCR opcional] --> W
   end
   subgraph Almacenamiento híbrido
     W --> RAW[(Crudos<br/>data/raw - MinIO*)]
@@ -189,6 +190,12 @@ docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --sou
 #    ... o encolado al worker:
 docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --source boe --enqueue
 
+# 4c. Ingerir PDF e imágenes propios (convenios, ordenanzas, escaneos): ver
+#     "Ingesta local y OCR". El volumen /app/data lo comparten api y worker.
+docker compose exec worker mkdir -p /app/data/inbox
+docker compose cp ./convenio.pdf worker:/app/data/inbox/
+docker compose exec worker python -m normarag.ingestion.run --source local --path /app/data/inbox
+
 # 5. Preguntar
 curl -s -X POST http://localhost:8010/ask \
   -H "Content-Type: application/json" \
@@ -245,6 +252,59 @@ curl -s -X POST http://localhost:8010/admin/ingest \
   -d '{"source": "boe", "date": "2026-07-30", "enqueue": true}'
 ```
 
+## Ingesta local y OCR
+
+La fuente `local` ingiere documentos que no están en el BOE (un convenio
+escaneado, una ordenanza en PDF, una resolución fotografiada) por el **mismo
+camino** que el diario: registro idempotente por hash, crudo conservado,
+estructura por artículos cuando la hay, chunking, cabecera contextual, dedup y
+barrido de versiones anteriores. Solo cambia la entrada:
+
+| Formato | Estrategia |
+|---|---|
+| PDF | capa de texto nativa página a página (pypdfium2); las páginas con menos de `OCR_MIN_CHARS_PER_PAGE` letras (escaneos) se rasterizan a `OCR_DPI` y pasan por el OCR |
+| PNG / JPEG / TIFF / BMP / WebP | OCR completo |
+
+```bash
+pip install -e ".[ocr]"                                   # pypdfium2 + Pillow (o make install-ocr)
+sudo apt-get install tesseract-ocr tesseract-ocr-spa      # el motor, si se quiere OCR
+NORMARAG_OCR_ENABLED=true python -m normarag.ingestion.run --source local --path data/inbox
+# --path es repetible (ficheros sueltos o directorios, recursivo); también --enqueue
+```
+
+Reglas de diseño, heredadas de `boe-rag-legal`:
+
+- **OCR solo donde falta texto.** Un PDF con capa de texto nunca se rasteriza:
+  reconocer una página que ya tiene texto cuesta segundos y cambia texto exacto
+  por una lectura con errores. El resultado del OCR sustituye al nativo solo si
+  es más largo (el caso típico: un escaneo cuyo único texto nativo es el número
+  de página).
+- **Opcional de verdad.** `NORMARAG_OCR_ENABLED=false` por defecto: sin el grupo
+  `ocr` la ingesta del BOE no cambia en nada, y la local falla con un mensaje que
+  dice qué instalar (`pip install 'normarag[ocr]'`; código de salida 2 en el
+  CLI). Con el OCR apagado, un escaneo no es un error: queda registrado como
+  `sin_contenido` y se recupera al activar el OCR y relanzar. Con el OCR activo
+  y sin binario `tesseract`, la ingesta falla **antes** de tocar ningún
+  documento, no una vez por fichero.
+- **Motor previsible.** Tesseract como binario del sistema vía `subprocess`
+  (`-l spa --oem 1 --psm 6`, tope de 180 s por página), sin envoltorio Python
+  ni framework de deep learning en la imagen. La suite lo simula: el CI no
+  tiene `tesseract`, y el único test que lo ejecuta de verdad se omite sin él.
+- **Texto plano estructurado.** `processing/plaintext.py` clasifica cada línea
+  con los mismos patrones que el parser del BOE (`TÍTULO`, `CAPÍTULO`,
+  `Sección`, `Artículo 14.- Objeto`, disposiciones, anexos) y alimenta el mismo
+  walker, así que un escaneo produce la misma jerarquía y los mismos ids de
+  chunk (`local:<slug>-<hash>#art-14#c0`). Sin articulado, cada página es la
+  unidad citable (`#pagina-3#c0`).
+
+Los documentos locales se indexan con `fuente=local` y `tipo_norma=documento`
+(filtrables en `/search` y `/ask`). La fuente **no se expone en
+`POST /admin/ingest`** a propósito: una ruta arbitraria del servidor en el
+cuerpo de una petición exige confinamiento y comprobaciones TOCTOU que no
+aportan nada cuando es el operador quien elige las rutas desde el CLI. En
+compose, `api` y `worker` comparten el volumen `/app/data`, así que un buzón
+`/app/data/inbox` vale para `--enqueue` (el job corre en el worker).
+
 ## Configuración
 
 Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
@@ -290,6 +350,11 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_INGEST_SCHEDULE_ENABLED` / `HOUR` / `MINUTE` | `true` / `6` / `0` | Planificador de la ingesta diaria (deshabilitado, el proceso queda en espera) |
 | `NORMARAG_INGEST_BACKFILL_DAYS` | `7` | Días hacia atrás que cada ciclo revisa y encola si el registro no los da por ingeridos |
 | `NORMARAG_INGEST_REQUEUE_AFTER_HOURS` | `6` | Horas tras las que un día encolado sin resultado se vuelve a encolar |
+| `NORMARAG_OCR_ENABLED` | `false` | OCR de PDF escaneados e imágenes en `--source local` (grupo `ocr` + binario `tesseract`) |
+| `NORMARAG_OCR_ENGINE` | `tesseract` | Motor OCR (solo Tesseract, binario del sistema) |
+| `NORMARAG_OCR_LANGUAGES` | `spa` | Idiomas de Tesseract (`spa+eng`...); cada uno exige `tesseract-ocr-<idioma>` |
+| `NORMARAG_OCR_DPI` | `220` | Resolución del rasterizado de las páginas que van al OCR |
+| `NORMARAG_OCR_MIN_CHARS_PER_PAGE` | `80` | Letras mínimas de la capa de texto de una página; por debajo pasa por el OCR |
 | `NORMARAG_JUDGE_MODEL` | *(vacía)* | Juez RAGAS vía LiteLLM (`eval.yml` bajo demanda) |
 
 Puertos del host: **todos** se publican en `127.0.0.1` por defecto, incluidos
@@ -458,12 +523,15 @@ y nadie lo notó, porque cada grupo ausente degrada en silencio:
 | `ratelimit` | `slowapi` | `/search` y `/ask` anónimos **sin cuota** |
 | `obs` | `prometheus-client` | sin `/metrics` |
 | `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
+| `ocr` *(no incluido por defecto)* | pypdfium2 + Pillow **y** los paquetes `tesseract-ocr` + `tesseract-ocr-spa` (~110 MB; el `Dockerfile` los instala solo si `ocr` está en `EXTRAS`) | la ingesta del BOE no cambia; `--source local` falla con el paquete a instalar |
 
 Por eso la imagen lleva **`NORMARAG_REQUIRE_EXTRAS=true`**: si la configuración
 da por activa una capacidad (`RATE_LIMIT_ENABLED`, `METRICS_ENABLED`,
-`RERANK_ENABLED`, el backend de embeddings) y su grupo no está instalado, la
-API **no arranca** y el mensaje lista lo que falta. En desarrollo (`false`) se
-conserva la degradación elegante.
+`RERANK_ENABLED`, `OCR_ENABLED`, el backend de embeddings) y su grupo no está
+instalado, la API **no arranca** y el mensaje lista lo que falta. En desarrollo
+(`false`) se conserva la degradación elegante. Para una imagen con OCR:
+`IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr` en el `.env` (o el mismo
+valor en `--build-arg EXTRAS=...`) y `NORMARAG_OCR_ENABLED=true`.
 
 Dos ajustes de red que antes estaban fijos en la imagen:
 
@@ -542,15 +610,17 @@ normarag/
 ├── compose.yaml              # profiles: default (stack), ui (gradio), gpu (ollama)
 ├── Dockerfile                # multi-stage, usuario no-root, ARG EXTRAS (producción por defecto)
 ├── .dockerignore             # fuera del contexto: .venv, .env, .git, modelos, datos
-├── Makefile                  # up / down / test / lint / ingest / eval / demo
-├── pyproject.toml            # deps core mínimas + grupos dev/embed-cpu/embed-gpu/rerank/ratelimit/obs/s3/eval/ui
+├── Makefile                  # up / down / test / lint / ingest / ingest-local / eval / demo
+├── pyproject.toml            # deps core mínimas + grupos dev/embed-cpu/embed-gpu/rerank/ratelimit/obs/s3/ocr/eval/ui
 ├── .env.example              # todas las variables comentadas
 ├── src/normarag/
 │   ├── config.py             # Settings (pydantic-settings, prefijo NORMARAG_)
 │   ├── observability.py      # métricas Prometheus opcionales (grupo obs); Langfuse TODO(jairo)
-│   ├── ingestion/            # boe.py, arxiv.py, registry.py, storage.py (local/MinIO),
-│   │                         # pipeline.py, run.py (CLI), worker.py (RQ), scheduler.py
-│   ├── processing/           # parser.py (lxml), chunker.py, contextual.py, dedup.py
+│   ├── ingestion/            # boe.py, arxiv.py, local.py (PDF/imágenes), registry.py,
+│   │                         # storage.py (local/MinIO), pipeline.py, run.py (CLI),
+│   │                         # worker.py (RQ), scheduler.py
+│   ├── processing/           # parser.py (lxml), ocr.py (pypdfium2 + Tesseract), plaintext.py,
+│   │                         # chunker.py, contextual.py, dedup.py
 │   ├── indexing/             # embedder.py (2 backends lazy), collection.py, upsert.py
 │   ├── retrieval/            # hybrid.py (Query API+RRF), rerank.py, fusion.py, filters.py
 │   ├── generation/           # llm.py (LiteLLM), prompts.py, context.py, citations.py
@@ -561,7 +631,7 @@ normarag/
 ├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
 ├── ui/app.py                 # Gradio contra la API
 ├── space/                    # demo standalone para HF Spaces
-├── tests/                    # 270 tests sin red/GPU (fixtures XML/JSON reales)
+├── tests/                    # 350+ tests sin red/GPU/binarios (fixtures XML/JSON reales, OCR simulado)
 ├── docs/adr/                 # 3 ADRs (RRF, embeddings, almacenamiento híbrido)
 └── .github/workflows/        # ci, eval, docker, deploy-vps, deploy-hf
 ```
