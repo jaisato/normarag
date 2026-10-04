@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import pytest
 
@@ -132,18 +135,141 @@ def test_la_etiqueta_de_log_de_un_fichero_local_no_lleva_su_nombre(tmp_path: Pat
     assert fichero.log_label.endswith("(Ana García/Nómina [DNI].pdf)")
 
 
-def test_exception_text_retira_lo_conocido_y_redacta_la_pii() -> None:
-    ruta = "/app/data/inbox/Ana García/nómina.pdf"
+#: Los centinelas van en datos, no en el código: los marcos de una traza
+#: saneada llevan las líneas de código, y en un test serían falsos positivos.
+RUTA = "/app/data/inbox/CENTINELA_CARPETA/CENTINELA_NOMBRE.pdf"
+MENSAJE = "CENTINELA_MENSAJE"
+CONTEXTO = "CENTINELA_CONTEXTO"
+
+
+def _lanzar(exc: BaseException) -> BaseException:
+    """``exc`` con su traza, como llega a un ``except``."""
+    try:
+        raise exc
+    except BaseException as capturada:  # noqa: BLE001
+        return capturada
+
+
+def test_exception_text_sin_captura_no_lleva_mensajes_ajenos() -> None:
+    """Tipos, marcos y la cadena; ni un mensaje de excepción ajena, aunque nadie
+    haya dicho qué textos retirar."""
+
+    def leer() -> None:
+        raise PermissionError(13, "Permission denied", RUTA)
+
     try:
         try:
-            raise PermissionError(13, "Permission denied", ruta)
+            leer()
         except PermissionError as exc:
-            raise RuntimeError("al leer el fichero de ana@example.com") from exc
+            raise RuntimeError(f"{MENSAJE} al leer {RUTA!r}") from exc
     except RuntimeError as exc:
-        texto = privacy.exception_text(exc, secrets=[ruta, "x"])
-    assert "PermissionError" in texto and "RuntimeError" in texto, "la traza se conserva"
-    assert ruta not in texto and privacy.REMOVED in texto
-    assert "ana@example.com" not in texto and "[EMAIL]" in texto
+        texto = privacy.exception_text(exc)
+    assert "CENTINELA" not in texto
+    assert "PermissionError: [Errno 13] Permission denied" in texto, "el errno sí sale"
+    assert "RuntimeError: <mensaje omitido>" in texto
+    assert "direct cause of the following exception" in texto, "la cadena se conserva"
+    assert ', in leer' in texto and "raise PermissionError" in texto, "los marcos, también"
+
+
+def test_exception_text_respeta_from_none_y_el_contexto() -> None:
+    try:
+        try:
+            raise ValueError(CONTEXTO)
+        except ValueError:
+            raise KeyError(MENSAJE)  # noqa: B904 - el contexto es lo que se prueba
+    except KeyError as exc:
+        texto = privacy.exception_text(exc)
+    assert "During handling of the above exception" in texto
+    assert "ValueError: <mensaje omitido>" in texto and "KeyError: <mensaje omitido>" in texto
+
+    try:
+        try:
+            raise ValueError(CONTEXTO)
+        except ValueError:
+            raise KeyError(MENSAJE) from None
+    except KeyError as exc:
+        texto = privacy.exception_text(exc)
+    assert "ValueError" not in texto, "from None suprime el contexto, como en Python"
+    assert "CENTINELA" not in texto
+
+
+def test_exception_text_un_oserror_sale_sin_rutas_y_con_su_errno() -> None:
+    """``OSError.__str__`` escribe ``repr(filename)``: con comillas o bytes que no
+    son UTF-8, la ruta sale escapada y no casa con el texto conocido."""
+    nombres = [
+        "/inbox/CENTINELA_DIR/Nomina \"CENTINELA_A\" O'CENTINELA_B.pdf",
+        os.fsdecode(b"/inbox/CENTINELA_DIR/N\xf3mina CENTINELA_LATIN1.pdf"),
+    ]
+    for nombre in nombres:
+        exc = _lanzar(PermissionError(13, "Permission denied", nombre, None, nombre + ".bak"))
+        texto = privacy.exception_text(exc)
+        assert "CENTINELA" not in texto and "Errno 13] Permission denied" in texto
+    # Un texto propio en lugar del del sistema (una biblioteca puede ponerlo): solo el número.
+    exc = _lanzar(OSError(5, f"fallo al leer {RUTA}"))
+    assert privacy.exception_text(exc).endswith("OSError: [Errno 5]")
+    # Sin errno (``FileNotFoundError(ruta)``), como cualquier otra.
+    exc = _lanzar(FileNotFoundError(RUTA))
+    assert privacy.exception_text(exc).endswith("FileNotFoundError: <mensaje omitido>")
+
+
+def test_exception_text_conserva_los_mensajes_seguros_y_el_estado_http() -> None:
+    class ErrorPropio(privacy.SafeMessageError):
+        pass
+
+    class ErrorDelProveedor(Exception):
+        status_code = 400
+
+    assert privacy.exception_text(_lanzar(ErrorPropio("arXiv respondió 503"))).endswith(
+        "ErrorPropio: arXiv respondió 503"
+    )
+    texto = privacy.exception_text(_lanzar(ErrorDelProveedor(f"CENTINELA {RUTA}")))
+    assert texto.endswith("ErrorDelProveedor: <mensaje omitido> (estado HTTP 400)")
+
+
+def test_exception_text_grupos_de_excepciones() -> None:
+    grupo = _lanzar(
+        ExceptionGroup("CENTINELA_GRUPO", [ValueError("CENTINELA_1"), OSError(5, "x", "CENTINELA")])
+    )
+    texto = privacy.exception_text(grupo)
+    assert "CENTINELA" not in texto
+    assert "ExceptionGroup: <mensaje omitido>" in texto
+    assert "ValueError: <mensaje omitido>" in texto and "OSError: [Errno 5]" in texto
+
+
+def test_exception_text_no_se_cuelga_con_una_cadena_circular() -> None:
+    primera, segunda = ValueError("CENTINELA_1"), KeyError("CENTINELA_2")
+    primera.__context__, segunda.__context__ = segunda, primera
+    texto = privacy.exception_text(primera)
+    assert texto.count("<mensaje omitido>") == 2
+
+
+@pytest.mark.parametrize(
+    "eco",
+    [
+        # openai.APIStatusError: f"Error code: {status} - {body}", con body un dict.
+        lambda prompt: f"Error code: 400 - {({'error': {'prompt': prompt}})}",
+        # LiteLLM y otros: el cuerpo del error en JSON (ensure_ascii o no).
+        lambda prompt: json.dumps({"messages": [{"content": prompt}]}),
+        lambda prompt: json.dumps({"messages": [{"content": prompt}]}, ensure_ascii=False),
+        lambda prompt: repr(prompt.encode()),
+    ],
+)
+def test_scrub_retira_los_textos_conocidos_escapados(eco) -> None:
+    """Los textos conocidos se retiran también escapados, saltos de línea incluidos
+    (segunda capa: con la captura apagada el mensaje ya no sale)."""
+    pregunta = "CENTINELA_CONSULTA: me han despedido.\n¿Qué me corresponde? O'Neil dijo \"no\""
+    fragmento = "CENTINELA_FRAGMENTO: nómina.\nSalario base: 2.100 euros."
+    prompt = f"Contexto:\n{fragmento}\n\nPregunta: {pregunta}"
+    texto = privacy.scrub(eco(prompt), [pregunta, fragmento])
+    assert "CENTINELA" not in texto
+    assert privacy.REMOVED in texto
+
+
+def test_scrub_retira_una_ruta_que_no_es_utf8_y_la_url_codificada() -> None:
+    ruta = os.fsdecode(b"/inbox/N\xf3mina CENTINELA.pdf")
+    url = f"GET /x?q={quote_plus(ruta, errors='surrogateescape')}"
+    for mensaje in (repr(ruta), repr(os.fsencode(ruta)), url):
+        assert "CENTINELA" not in privacy.scrub(mensaje, [ruta])
 
 
 def test_exception_text_con_captura_conserva_el_texto_redactado() -> None:
@@ -154,6 +280,15 @@ def test_exception_text_con_captura_conserva_el_texto_redactado() -> None:
         texto = privacy.exception_text(exc, secrets=["plazo para recurrir"])
     assert "plazo para recurrir" in texto
     assert "12345678Z" not in texto
+
+
+def test_error_type_como_la_telemetria_de_fastapi() -> None:
+    from fastapi.telemetry._api import _exception_type
+
+    for exc in (RuntimeError("x"), privacy.SafeMessageError("x"), json.JSONDecodeError("x", "", 0)):
+        assert privacy.error_type(exc) == _exception_type(exc)
+    assert privacy.error_type(RuntimeError()) == "RuntimeError"
+    assert privacy.error_type(privacy.SafeMessageError()) == "normarag.privacy.SafeMessageError"
 
 
 def test_log_exception_no_usa_exc_info(caplog: pytest.LogCaptureFixture) -> None:

@@ -20,11 +20,13 @@ del CLI que los spans de la API (:mod:`normarag.observability`).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
 import traceback
 from collections.abc import Iterable, Sequence
+from urllib.parse import quote, quote_plus
 
 #: Caracteres hexadecimales de la huella de un texto (64 bits). Basta para
 #: correlacionar dos consultas iguales; no la hace anónima: la huella de una
@@ -184,27 +186,190 @@ def describe_path(path: str | bytes | os.PathLike[str] | None) -> str:
 
 
 # --- Excepciones ------------------------------------------------------------
+#: Lo que ocupa el lugar del mensaje de una excepción ajena con la captura apagada.
+OMITTED_MESSAGE = "<mensaje omitido>"
+#: Separadores de la cadena de excepciones, los mismos que escribe Python.
+_CAUSE = "\nThe above exception was the direct cause of the following exception:\n\n"
+_CONTEXT = "\nDuring handling of the above exception, another exception occurred:\n\n"
+#: Profundidad máxima de los grupos de excepciones anidados que se desarrollan.
+_MAX_GROUP_DEPTH = 3
+#: Una secuencia de escape de repr(): la barra y el carácter siguiente.
+_REPR_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
+
+
+class SafeMessageError(Exception):
+    """Excepción de normarag cuyo mensaje escribe el código y no lleva datos.
+
+    Un estado HTTP, un tipo, un recuento: nunca el texto de una consulta o de un
+    documento, un nombre de fichero ni una ruta. :func:`exception_text` conserva
+    su mensaje; el de cualquier otra excepción lo omite.
+    """
+
+
+def error_type(exc: BaseException) -> str:
+    """El tipo de una excepción, para ``error.type`` y para las trazas saneadas.
+
+    El mismo formato que la telemetría nativa de FastAPI: el nombre a secas en
+    las de Python (``RuntimeError``) y con su módulo en el resto
+    (``httpx.HTTPStatusError``), para que los spans de las dos casen.
+    """
+    cls = type(exc)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _status_code(exc: BaseException) -> int | None:
+    """El estado HTTP que trae la excepción de un cliente HTTP o de un SDK."""
+    try:
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+    except Exception:  # noqa: BLE001 - una propiedad que falla no puede tumbar el log
+        return None
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def _strerror(errno: int) -> str | None:
+    try:
+        return os.strerror(errno)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _message_line(exc: BaseException) -> str:
+    """La última línea de la traza de ``exc``: su tipo y, si es seguro, su mensaje.
+
+    El de un ``OSError`` es ``[Errno N] texto: 'ruta'``: sale el texto del
+    sistema para ese errno, sin ``filename`` ni ``filename2`` (que van con
+    ``repr`` y, con comillas o bytes que no son UTF-8, no se reconocerían para
+    retirarlos). Si el texto no es el estándar (una biblioteca puede poner el
+    suyo), solo el número.
+    """
+    if isinstance(exc, SafeMessageError):
+        message = str(exc)
+    elif isinstance(exc, OSError) and isinstance(exc.errno, int):
+        standard = _strerror(exc.errno)
+        message = f"[Errno {exc.errno}]"
+        if standard and exc.strerror == standard:
+            message += f" {standard}"
+    else:
+        message = OMITTED_MESSAGE
+    status = _status_code(exc)
+    if status is not None:
+        message += f" (estado HTTP {status})"
+    return f"{error_type(exc)}: {message}" if message else error_type(exc)
+
+
+def _exception_block(exc: BaseException, depth: int) -> str:
+    lines: list[str] = []
+    if exc.__traceback__ is not None:
+        lines.append("Traceback (most recent call last):\n")
+        lines.extend(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+    lines.append(_message_line(exc) + "\n")
+    if isinstance(exc, BaseExceptionGroup):
+        for number, sub in enumerate(exc.exceptions, 1):
+            if depth >= _MAX_GROUP_DEPTH:
+                lines.append(f"  | ... {len(exc.exceptions) - number + 1} excepción(es) más\n")
+                break
+            lines.append(f"  +-- {number} ----\n")
+            nested = _sanitized_traceback(sub, depth + 1)
+            lines.extend(f"  | {line}\n" for line in nested.splitlines())
+    return "".join(lines)
+
+
+def _sanitized_traceback(exc: BaseException, depth: int = 0) -> str:
+    """Como ``traceback.format_exception``, sin mensajes: tipos, marcos y errno.
+
+    Sigue la cadena (``__cause__`` y ``__context__`` salvo que se haya
+    suprimido con ``from None``) y la escribe en el mismo orden que Python, de
+    la primera excepción a la última. Los marcos son código (fichero, línea,
+    función y la línea de código), no datos; no se incluyen las variables
+    locales ni las notas de las excepciones (``add_note``).
+    """
+    chain: list[tuple[BaseException, str]] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    link = ""
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append((current, link))
+        if current.__cause__ is not None:
+            current, link = current.__cause__, _CAUSE
+        elif current.__context__ is not None and not current.__suppress_context__:
+            current, link = current.__context__, _CONTEXT
+        else:
+            current = None
+    parts: list[str] = []
+    for item, link_to_next in reversed(chain):
+        parts.append(_exception_block(item, depth))
+        if link_to_next:
+            parts.append(link_to_next)
+    return "".join(parts)
+
+
+def _repr_bodies(secret: str) -> set[str]:
+    """``secret`` escapado como dentro de un ``repr()``, con cada tipo de comillas.
+
+    Python escapa la comilla que usa de delimitador, que depende del texto
+    entero en el que va el secreto (un dict, un prompt), no solo del secreto:
+    con la simple escapada (``\\'``) o sin escapar ninguna.
+    """
+    escaped = repr("'\"" + secret)[4:-1]  # con las dos comillas, repr usa ' y la escapa
+    unescaped = _REPR_ESCAPE.sub(
+        lambda m: "'" if m.group(1) == "'" else m.group(0), escaped
+    )
+    return {escaped, unescaped, repr(secret)[1:-1], ascii(secret)[1:-1]}
+
+
+def secret_variants(secret: str) -> set[str]:
+    """Las formas en que un texto conocido puede aparecer en el mensaje de una excepción.
+
+    Tal cual, escapado por ``repr()`` (así escribe ``OSError`` la ruta y un SDK
+    el cuerpo de un error como dict, saltos de línea incluidos), como JSON (con
+    y sin ``ensure_ascii``), como bytes y codificado en una URL. Un nombre con
+    comillas o que no es UTF-8 solo aparece escapado.
+    """
+    variants = {secret, *_repr_bodies(secret)}
+    variants.add(json.dumps(secret)[1:-1])
+    variants.add(json.dumps(secret, ensure_ascii=False)[1:-1])
+    variants.add(repr(os.fsencode(secret))[2:-1])
+    variants.add(quote(secret, safe="/", errors="surrogateescape"))
+    variants.add(quote_plus(secret, safe="", errors="surrogateescape"))
+    return variants
+
+
 def scrub(text: str, secrets: Iterable[str]) -> str:
-    """Retira de ``text`` cada aparición literal de los textos conocidos."""
+    """Retira de ``text`` cada aparición de los textos conocidos y de sus variantes."""
+    variants = {
+        variant
+        for secret in secrets
+        if secret and len(secret) >= 3
+        for variant in secret_variants(secret)
+        if len(variant) >= 3
+    }
     # Los más largos primero: una ruta contiene su nombre de fichero.
-    for secret in sorted({s for s in secrets if s and len(s) >= 3}, key=len, reverse=True):
-        text = text.replace(secret, REMOVED)
+    for variant in sorted(variants, key=len, reverse=True):
+        text = text.replace(variant, REMOVED)
     return text
 
 
 def exception_text(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
-    """La traza completa de ``exc`` (encadenadas incluidas), saneada para un log.
+    """La traza de ``exc`` (encadenadas incluidas), saneada para un log.
 
     El mensaje de una excepción no lo escribe este proyecto: un ``OSError``
-    lleva la ruta del fichero, un error de SQLAlchemy sus parámetros y un
-    proveedor LLM puede devolver parte del prompt. Se retiran los textos
-    conocidos (``secrets``: la consulta, los fragmentos, la ruta) y se redacta
-    la PII básica. Con la captura activa solo se redacta.
+    lleva la ruta del fichero (con ``repr``), un error de SQLAlchemy sus
+    parámetros y un proveedor LLM puede repetir el prompt, escapado como
+    ``repr`` o como JSON. Con la captura apagada no sale ningún mensaje ajeno:
+    la traza lleva los tipos, los marcos y, en su lugar, ``<mensaje omitido>``
+    (de un ``OSError``, su errno; de un :class:`SafeMessageError`, su mensaje).
+    Además se retiran los textos conocidos (``secrets``: la consulta, los
+    fragmentos, la ruta) en todas sus formas escapadas y se redacta la PII
+    básica. Con la captura activa, la traza completa con la PII redactada.
     """
-    text = "".join(traceback.format_exception(exc)).rstrip()
-    if not _capture_content:
-        text = scrub(text, secrets)
-    return redact_pii(text)
+    if _capture_content:
+        return redact_pii("".join(traceback.format_exception(exc)).rstrip())
+    return redact_pii(scrub(_sanitized_traceback(exc).rstrip(), secrets))
 
 
 def log_exception(

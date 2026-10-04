@@ -334,11 +334,81 @@ def test_un_fallo_del_llm_en_streaming_no_lleva_el_prompt_al_log(
         stream = client.post("/ask/stream", json={"question": PREGUNTA})
     assert '"event": "error"' in stream.text
     assert "Fallo durante el streaming de la respuesta" in logs.text()
-    assert "RuntimeError: proveedor caído; prompt:" in logs.text(), "la traza se conserva"
+    assert "RuntimeError: <mensaje omitido>" in logs.text(), "la traza se conserva, sin mensaje"
+    assert "in stream_answer" in logs.text(), "con sus marcos"
     for prohibido in PROHIBIDO:
         assert prohibido not in logs.text()
         assert prohibido not in _exportado(spans)
     assert _span(spans, "normarag.generation").attributes["error.type"] == "RuntimeError"
+
+
+def _eco_repr(prompt: str) -> RuntimeError:
+    """Como ``openai.APIStatusError``: ``f"Error code: {status} - {body}"`` con el
+    cuerpo como dict, así que el prompt sale con ``repr`` (``\\n``, ``\\'``...)."""
+    return RuntimeError(f"Error code: 400 - {({'error': {'message': 'x', 'prompt': prompt}})}")
+
+
+def _eco_json(prompt: str) -> RuntimeError:
+    """El cuerpo del error en JSON (``ensure_ascii``), como lo repiten otros SDK."""
+    return RuntimeError("400 Bad Request: " + json.dumps({"messages": [{"content": prompt}]}))
+
+
+#: Texto de varias líneas, con comillas y tildes: escapado no casa con el literal.
+PREGUNTA_MULTILINEA = f"{CONSULTA}: me han despedido.\n¿Qué indemnización me corresponde? O'Neil"
+FRAGMENTO_MULTILINEA = f"{FRAGMENTO} Nómina \"de enero\".\nSalario base: 2.100 euros."
+
+
+@pytest.mark.parametrize("eco", [_eco_repr, _eco_json])
+def test_un_error_que_repite_el_prompt_escapado_no_llega_al_log_del_streaming(
+    eco, logs: InMemoryLogExporter
+) -> None:
+    class Generador(FakeGenerator):
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield "Según"
+            contexto = chunks[0].payload["texto"]
+            raise eco(f"Contexto:\n{contexto}\n\nPregunta: {question}")
+
+    class Recuperador:
+        def search(self, query, *, top_k=None, filters=None, expand_parents=False):
+            chunk = _chunk()
+            chunk.payload["texto"] = FRAGMENTO_MULTILINEA
+            return [chunk], True
+
+    settings = Settings(
+        _env_file=None,
+        min_score_threshold=0.0,
+        answer_cache_enabled=False,
+        rate_limit_enabled=False,
+    )
+    app = create_app(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: Recuperador()
+    app.dependency_overrides[get_generator] = lambda: Generador()
+    with TestClient(app) as client:
+        stream = client.post("/ask/stream", json={"question": PREGUNTA_MULTILINEA})
+    assert '"event": "error"' in stream.text
+    assert "RuntimeError: <mensaje omitido>" in logs.text()
+    for prohibido in (CONSULTA, FRAGMENTO, "Neil", "de enero"):
+        assert prohibido not in logs.text(), f"{prohibido!r} en el log"
+
+
+@pytest.mark.parametrize("eco", [_eco_repr, _eco_json])
+def test_un_error_que_repite_el_prompt_escapado_no_llega_al_log_de_la_reformulacion(
+    eco, logs: InMemoryLogExporter
+) -> None:
+    from normarag.retrieval.expansion_query import generate_variants
+
+    def complete(messages: list[dict[str, str]]) -> str:
+        raise eco(messages[-1]["content"])
+
+    variantes = generate_variants(
+        PREGUNTA_MULTILINEA, Settings(_env_file=None, multi_query_variants=3), complete
+    )
+    assert variantes == [PREGUNTA_MULTILINEA], "degrada a la consulta original"
+    assert "No se pudieron generar reformulaciones" in logs.text()
+    assert "RuntimeError: <mensaje omitido>" in logs.text()
+    for prohibido in (CONSULTA, "Neil"):
+        assert prohibido not in logs.text(), f"{prohibido!r} en el log"
 
 
 def test_un_fallo_del_llm_en_ask_no_lleva_el_prompt_a_los_spans(
@@ -474,6 +544,72 @@ def test_ingesta_local_con_captura_rutas_redactadas(
     assert "Despido [EMAIL]" in texto and "Contrato [TELEFONO].pdf" in texto
     for dato in PII.values():
         assert dato not in texto
+
+
+def _ingesta_local(tmp_path: Path, raiz: Path) -> pipeline.IngestReport:
+    settings = Settings(
+        _env_file=None,
+        postgres_dsn=f"sqlite:///{tmp_path / 'registro.db'}",
+        data_dir=tmp_path / "data",
+    )
+    observability.configure_privacy(settings)
+    return pipeline.ingest_local_files([raiz], settings, skip_index=True)
+
+
+def test_un_fallo_al_guardar_el_crudo_no_saca_su_nombre(
+    tmp_path: Path, logs: InMemoryLogExporter
+) -> None:
+    """El crudo se guarda en ``raw/local/<raw_id>.pdf`` y ``raw_id`` es el slug del
+    nombre: un OSError del almacén (o un error de MinIO con la clave) lo llevaba."""
+    pytest.importorskip("pypdfium2")
+    raiz = tmp_path / "buzon"
+    raiz.mkdir()
+    nombre = "Nomina CENTINELA_CRUDO.pdf"
+    (raiz / nombre).write_bytes(b"%PDF-1.4 cualquier cosa")
+    raw_id = local_doc_id(nombre).removeprefix("local:")
+    # El destino del crudo es un directorio: falla igual con cualquier usuario (root incluido).
+    (tmp_path / "data" / "raw" / "local" / f"{raw_id}.pdf").mkdir(parents=True)
+
+    informe = _ingesta_local(tmp_path, raiz)
+
+    assert informe.errors == 1
+    texto = logs.text()
+    assert "Error procesando local:" in texto and "IsADirectoryError: [Errno 21]" in texto
+    assert "centinela" not in texto.lower() and raw_id not in texto
+
+
+@pytest.mark.parametrize(
+    "nombre",
+    [
+        pytest.param("Nomina \"CENTINELA_A\" O'CENTINELA_B.pdf", id="comillas"),
+        pytest.param(os.fsdecode(b"N\xf3mina CENTINELA_LATIN1 P\xe9rez.pdf"), id="no-utf8"),
+    ],
+)
+def test_un_fichero_ilegible_con_un_nombre_que_repr_escapa_no_sale_en_el_log(
+    nombre: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logs: InMemoryLogExporter
+) -> None:
+    """``OSError.__str__`` escribe ``repr(filename)``: con comillas o bytes que no
+    son UTF-8, la ruta sale escapada y no casa con el texto que se retira."""
+    pytest.importorskip("pypdfium2")
+    raiz = tmp_path / "Expedientes CENTINELA_DIR"
+    raiz.mkdir()
+    try:
+        (raiz / nombre).write_bytes(b"%PDF-1.4")
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("el sistema de ficheros no admite ese nombre")
+
+    def read_local_file(path: Path, *, max_bytes: int) -> bytes:
+        # Sin permisos de lectura (con chmod no valdría para root).
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(pipeline, "read_local_file", read_local_file)
+    informe = _ingesta_local(tmp_path, raiz)
+
+    assert informe.errors == 1
+    texto = logs.text()
+    assert "PermissionError: [Errno 13] Permission denied" in texto
+    assert "centinela" not in texto.lower(), "ni el nombre ni la carpeta, escapados o no"
+    assert str(tmp_path) not in texto
 
 
 def test_configure_tracing_exporta_por_el_filtro_y_cierra_al_apagar() -> None:

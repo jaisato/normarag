@@ -130,9 +130,19 @@ class LocalFile:
     @property
     def private_strings(self) -> tuple[str, ...]:
         """Lo que identifica al fichero y no puede salir en una traza de error:
-        su ruta, su ruta relativa, su nombre y su título (y el id completo, que
-        lleva el nombre)."""
-        return (str(self.path), self.relative, self.name, self.title, self.doc_id)
+        su ruta, su ruta relativa, su nombre y su título (tal cual y en la forma
+        imprimible, si no es UTF-8), y el id completo y el nombre de su crudo
+        (``raw/local/<raw_id>.pdf``), que llevan el nombre."""
+        return (
+            str(self.path),
+            self.relative,
+            self.path.name,
+            self.path.stem,
+            self.name,
+            self.title,
+            self.doc_id,
+            self.raw_id,
+        )
 
 
 def local_doc_id(relative: str | PurePath) -> str:
