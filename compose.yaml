@@ -121,8 +121,14 @@ services:
         # sigue fuera: onnxruntime y torch a la vez son varios GB para usar uno.
         EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
     # La imagen que publica docker.yml. NORMARAG_IMAGE permite usar otro
-    # registro o namespace (la comparten api, worker y scheduler).
-    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
+    # registro o namespace (la comparten api, worker y scheduler). IMAGE_TAG es
+    # la etiqueta que despliega deploy-vps.yml (la versión del tag, p. ej.
+    # v1.2.0) y la que usa su rollback; en local, sin definirla, `latest`, que
+    # es lo que `make up` construye con el build: de arriba. En el VPS, `latest`
+    # NO es necesariamente lo desplegado: un `docker compose up -d` a mano sin
+    # IMAGE_TAG recrea los servicios con otra versión (README > Operar a mano en
+    # el VPS).
+    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:${IMAGE_TAG:-latest}
     environment:
       <<: *app-env
       # De qué proxies acepta uvicorn X-Forwarded-For (la IP del cliente que
@@ -168,7 +174,7 @@ services:
         # es "más ligero" por declarar menos grupos (y la imagen se almacena
         # una sola vez en disco).
         EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
-    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
+    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:${IMAGE_TAG:-latest}
     command: ["python", "-m", "normarag.ingestion.worker"]
     # La imagen trae un HEALTHCHECK que consulta /ready, pero el worker no
     # sirve HTTP: sin esto quedaba "unhealthy" para siempre.
@@ -203,7 +209,7 @@ services:
         # otros. El planificador solo encola, pero el peso extra es de la
         # imagen compartida, no de este servicio.
         EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
-    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:latest
+    image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:${IMAGE_TAG:-latest}
     command: ["python", "-m", "normarag.ingestion.scheduler"]
     environment:
       <<: *app-env

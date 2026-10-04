@@ -1,8 +1,10 @@
 """Métricas de recuperación clásicas, puras y deterministas (sin deps pesadas).
 
 Estas métricas (hit@k, MRR, nDCG@10) no requieren juez LLM: son el quality gate
-rápido de CI en cada PR. RAGAS (faithfulness, context precision/recall...) se
-ejecuta en nightly con juez configurable (ver ragas_suite.py).
+rápido que ejecuta eval.yml bajo demanda (el CI de cada PR solo corre el
+self-test, sin Qdrant). RAGAS (faithfulness, context precision/recall...) se
+ejecuta en ese mismo workflow con ``--ragas`` y juez configurable (ver
+ragas_suite.py).
 """
 
 from __future__ import annotations

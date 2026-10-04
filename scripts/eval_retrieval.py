@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluación de recuperación con umbrales (gate de CI).
+"""Evaluación de recuperación con umbrales (quality gate, bajo demanda en eval.yml).
 
 Ejecuta el golden set contra el retriever híbrido real (Qdrant + embeddings) y
 calcula hit@k, MRR y nDCG@10 a nivel de artículo (parent_id). Imprime una tabla

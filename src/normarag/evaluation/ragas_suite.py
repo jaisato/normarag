@@ -2,8 +2,8 @@
 
 Ejecuta faithfulness, answer_relevancy, context_precision y context_recall con
 un juez configurable vía LiteLLM (``NORMARAG_JUDGE_MODEL`` /
-``NORMARAG_JUDGE_API_BASE``). Pensado para el workflow nightly (eval.yml), no
-para el gate rápido de PR (ese usa retrieval_metrics, sin juez).
+``NORMARAG_JUDGE_API_BASE``). Pensado para eval.yml bajo demanda (``--ragas``),
+no para el smoke de cada PR (ese usa retrieval_metrics, sin juez).
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def run_ragas(samples: Sequence[RagasSample], settings: Settings) -> dict[str, f
         )
     except ImportError as exc:  # pragma: no cover - depende del entorno
         raise RuntimeError(
-            "RAGAS no instalado: pip install -e '.[eval]' para la suite nightly"
+            "RAGAS no instalado: pip install -e '.[eval]' para la suite RAGAS"
         ) from exc
 
     judge_model = settings.judge_model or settings.llm_model

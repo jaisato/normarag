@@ -4,7 +4,8 @@
 > desde su API pública de datos abiertos, indexa cada artículo en Qdrant con
 > búsqueda **híbrida** (densa + dispersa, fusión RRF en servidor) y **reranking
 > cross-encoder**, responde con citas `[BOE-A-AAAA-NNNNN, art. N]` y se evalúa
-> con métricas de recuperación como gate de CI y RAGAS bajo demanda.
+> con métricas de recuperación con umbrales (quality gate) y RAGAS, ambos bajo
+> demanda.
 
 [![ci](https://github.com/jaisato/normarag/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/normarag/actions/workflows/ci.yml)
 [![licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
@@ -41,8 +42,8 @@ flowchart LR
     RR --> GEN[LiteLLM<br/>Ollama qwen3:8b por defecto<br/>citas obligatorias]
     GEN --> API
   end
-  EVAL[evals/golden.jsonl<br/>hit@k - MRR - nDCG@10] -.gate CI.-> RET
-  RAGAS[RAGAS bajo demanda<br/>juez configurable] -.eval.yml.-> API
+  EVAL[evals/golden.jsonl<br/>hit@k - MRR - nDCG@10] -.->|gate manual: eval.yml| RET
+  RAGAS[RAGAS opcional<br/>juez configurable] -.->|eval.yml con RAGAS| API
 ```
 
 \* En local los crudos van a `data/raw`; en Docker/producción, al bucket de
@@ -299,8 +300,9 @@ abren a otra interfaz si hace falta. Qdrant **6333**, Postgres **5433**, MinIO
 al worker RQ es una vía de ejecución remota de código, así que los servicios de
 datos no salen de loopback y todos exigen credenciales (`make secrets`).
 Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
-de la imagen) y `FORWARDED_ALLOW_IPS` (proxies de confianza para
-`X-Forwarded-For`), ambas descritas en [Despliegue](#despliegue-a-producción).
+de la imagen), `IMAGE_TAG` (etiqueta de la imagen de GHCR; `latest` si no se
+define) y `FORWARDED_ALLOW_IPS` (proxies de confianza para `X-Forwarded-For`),
+descritas en [Despliegue](#despliegue-a-producción).
 
 ## Evaluación
 
@@ -309,7 +311,9 @@ Dos niveles, con dos velocidades:
 1. **Métricas de recuperación puras** (`hit@k`, `MRR`, `nDCG@10`) sobre el
    golden set [`evals/golden.jsonl`](evals/golden.jsonl) (10 preguntas curadas
    con artículos de referencia). Sin juez LLM: deterministas y rápidas, son el
-   **quality gate** de CI. Evaluación a nivel de artículo (`parent_id`).
+   **quality gate** que ejecuta `eval.yml` bajo demanda (el CI de cada PR solo
+   corre el smoke `--self-test`, que no necesita Qdrant). Evaluación a nivel de
+   artículo (`parent_id`).
 
    El golden set tiene **95 preguntas** de 10 normas (Constitución, LPAC,
    LRJSP, ET, LOPDGDD, LCSP, LGT, Código Penal, LJCA y LPRL), etiquetadas por
@@ -377,12 +381,9 @@ consultas compuestas reales en lugar de plantillas. Un fine-tuning que no supera
 al base en la ablation no se despliega; el experimento documentado con su
 resultado negativo también es conocimiento.
 
-Tabla de ablations (a rellenar con el corpus real; el diseño del sistema deja
-cada variante a un flag de configuración):
-
-Se regenera con `python scripts/eval_retrieval.py --ablations` (cada variante es
-un cambio de configuración, no un parche en el código) y `eval.yml` la publica
-como artefacto en cada ejecución:
+Tabla de ablations (cada variante es un flag de configuración, no un parche en
+el código). Se regenera con `python scripts/eval_retrieval.py --ablations` y
+`eval.yml` la publica como artefacto en cada ejecución manual:
 
 Medido sobre 54 preguntas evaluables (más 5 negativas) con las 7 normas del
 golden set indexadas en el formato actual del payload, e5-large + BM25 en CPU y
@@ -440,10 +441,63 @@ services:
 ```
 
 Flujo: el tag `v*` publica la imagen en GHCR (`docker.yml`, tras pasar lint y
-tests) y `deploy-vps.yml` hace `compose pull && up -d` por SSH nativo (sin
-acciones de terceros: la clave del VPS es el secreto más sensible) y un smoke
-test contra `/ready` con reintentos; si no da verde, vuelve a la imagen
-anterior.
+tests) y `deploy-vps.yml` invoca el workflow reutilizable
+[`jaisato/.github/deploy-vps`](https://github.com/jaisato/.github), que entra
+por SSH nativo con la huella del servidor fijada (sin acciones de terceros: la
+clave del VPS es el secreto más sensible), hace `compose pull && up -d` de
+`api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` en `/opt/normarag`, consulta
+`/health` con reintentos y, si no responde, vuelve a la imagen anterior. Los
+servicios de datos (Qdrant, Postgres, MinIO, Redis) no se tocan en un
+despliegue; sus imágenes se actualizan a mano. Solo despliega un tag `v*` de
+este repositorio (nunca el `workflow_run` de una PR, tampoco desde un fork),
+de uno en uno (`concurrency`) y sin volver atrás: si la imagen de un tag
+termina después que la de un tag posterior, ese despliegue se omite.
+
+- **`/health` y no `/ready`**: `/ready` responde 503 mientras la colección de
+  Qdrant no exista, así que un primer despliegue (antes de ingerir) fallaría
+  siempre y el rollback no tendría a qué volver. La comprobación usa la sonda
+  de vida, con 60 intentos cada 5 s: con `NORMARAG_PRELOAD_MODELS=true`,
+  `/health` no responde hasta tener los modelos cargados, y con la caché de
+  modelos vacía (VPS nuevo o volumen borrado) la descarga puede superar los
+  2,5 min de los 30 intentos por defecto y el rollback revertiría un
+  despliegue válido.
+- **Lo que esa comprobación no ve**: una versión que arranca pero no alcanza
+  Qdrant o Postgres (configuración o credenciales rotas) responde en `/health`
+  y se queda desplegada, y `worker` y `scheduler` no se comprueban (un worker
+  que muere en bucle no provoca rollback). Tras desplegar, revisa
+  `docker compose ps`: el `HEALTHCHECK` de la imagen sí consulta `/ready` y
+  marca `api` como `unhealthy` si no puede atender, y un `worker` o un
+  `scheduler` en `Restarting` delatan una versión rota.
+
+#### Operar a mano en el VPS (`IMAGE_TAG`)
+
+`compose.yaml` referencia la imagen como
+`ghcr.io/jaisato/normarag:${IMAGE_TAG:-latest}`, así que el VPS necesita el
+`compose.yaml` del repositorio (o uno que lea esa variable). El despliegue hace
+`pull` de `:<tag>` y exporta `IMAGE_TAG` **solo en su sesión**: la etiqueta
+**`:latest` del VPS no es necesariamente lo desplegado**. Se queda en la última
+imagen que se bajó o se construyó con ese nombre (en un VPS que ya existía, la
+de antes de adoptar este flujo), así que un `docker compose up -d` a secas
+—por ejemplo, para aplicar un cambio del `.env` como `FORWARDED_ALLOW_IPS`—
+recrea `api`, `worker` y `scheduler` con esa versión vieja **sin avisar** (y si
+`:latest` no existe, compose intentaría bajarla de GHCR o construirla con el
+`build:` pensado para `make up` en local). Para operar a mano, reutiliza la
+etiqueta de lo que está en marcha (con `api` arrancado):
+
+```bash
+cd /opt/normarag
+IMAGE_TAG=$(docker inspect -f '{{.Config.Image}}' $(docker compose ps -q api) | cut -d: -f2) docker compose up -d
+```
+
+No fijes `IMAGE_TAG` en el `.env` del VPS: cada despliegue exporta su propia
+etiqueta, que manda sobre el `.env`, así que el valor fijado se queda atrás en
+la siguiente versión y el siguiente `docker compose up -d` a mano volvería a
+ella. A partir de la versión del reutilizable `deploy-vps` que lo incluya, el
+despliegue reetiquetará como `:latest` la versión desplegada tras pasar la
+comprobación de salud y un `docker compose up -d` a secas volverá a usar lo
+desplegado; mientras tanto, usa el comando de arriba. Para volver a propósito a
+una versión anterior, `IMAGE_TAG=v1.2.0 docker compose up -d` en el VPS: el
+workflow no despliega un tag anterior al último publicado.
 
 ### Extras de la imagen y cabeceras de proxy
 
@@ -472,8 +526,10 @@ Dos ajustes de red que antes estaban fijos en la imagen:
   `CMD` llevaba `--forwarded-allow-ips "*"`, y con el puerto publicado
   cualquier cliente podía falsear su IP. En el VPS, con Traefik en la red de
   compose, pon en el `.env` la IP o la red del proxy, p. ej.
-  `FORWARDED_ALLOW_IPS=172.16.0.0/12`. Sin esto la cuota sigue activa, pero
-  cuenta a todos los clientes como uno solo (la IP de Traefik).
+  `FORWARDED_ALLOW_IPS=172.16.0.0/12`, y aplícalo con la versión en marcha
+  ([comando de `IMAGE_TAG`](#operar-a-mano-en-el-vps-image_tag)), no con un
+  `docker compose up -d` a secas. Sin esto la cuota sigue activa, pero cuenta a
+  todos los clientes como uno solo (la IP de Traefik).
 - **`API_BIND`** (por defecto `127.0.0.1`): interfaz del host en la que se
   publica `8010`. Traefik alcanza el puerto `8000` del contenedor por la red de
   compose y el smoke test del despliegue usa `localhost`, así que no hace falta
@@ -495,23 +551,48 @@ en modo degradado sin romper el build.
 
 ### Secrets de GitHub
 
+Secrets del repositorio (*Settings → Secrets and variables → Actions*). El job
+de despliegue corre en el environment `production`, que GitHub crea en la
+primera ejecución. Dos límites antes de configurarlo:
+
+- **Revisores obligatorios**: en un repositorio privado solo existen con GitHub
+  Enterprise (con Free, Pro o Team, los revisores y el temporizador de espera
+  son exclusivos de los repositorios públicos). Sin ellos no hay aprobación
+  manual del despliegue: lo que lo acota es que solo lo dispara un tag `v*` de
+  este repositorio.
+- **Ramas y tags permitidos**: el despliegue corre por `workflow_run`, que
+  GitHub ejecuta sobre la rama por defecto (`master`) aunque la imagen venga de
+  un tag. Si se limita el environment, tiene que admitir `master`: restringirlo
+  a tags `v*` bloquearía todos los despliegues.
+
 | Secret | Usado por | Descripción |
 |---|---|---|
-| `VPS_HOST` | `deploy-vps.yml` | IP/hostname del VPS |
-| `VPS_USER` | `deploy-vps.yml` | Usuario SSH |
-| `VPS_SSH_KEY` | `deploy-vps.yml` | Clave privada SSH (formato PEM) |
-| `VPS_PORT` | `deploy-vps.yml` | Puerto SSH (opcional, 22 por defecto) |
+| `DEPLOY_HOST` | `deploy-vps.yml` | IP/hostname del VPS |
+| `DEPLOY_USER` | `deploy-vps.yml` | Usuario SSH |
+| `DEPLOY_SSH_KEY` | `deploy-vps.yml` | Clave privada OpenSSH sin passphrase |
+| `DEPLOY_HOST_KEY` | `deploy-vps.yml` | Huella del servidor: salida de `ssh-keyscan -t ed25519 <host>` (con otro puerto, `ssh-keyscan -p PUERTO`). Obligatoria: no hay `ssh-keyscan` de respaldo, aceptar la huella en el primer contacto es aceptar la de cualquiera en la ruta |
 | `HF_TOKEN` | `deploy-hf.yml` | Token de escritura de Hugging Face |
 | `GITHUB_TOKEN` | `docker.yml` | Automático (push a GHCR) |
 
+El puerto SSH no es un secreto: es la **variable** de repositorio
+`DEPLOY_SSH_PORT` (opcional, 22 por defecto).
+
 ## CI/CD
+
+El CI de Python y el despliegue al VPS son los workflows reutilizables de
+[`jaisato/.github`](https://github.com/jaisato/.github) (`python-ci` y
+`deploy-vps`, invocados por `@main`); los callers de este repositorio pasan solo
+lo que lo distingue (rutas, umbral de cobertura, imagen, ruta del compose, URL
+de salud). Las acciones de terceros que quedan en los workflows propios van
+ancladas al SHA del commit con la versión en un comentario, y
+[`dependabot.yml`](.github/dependabot.yml) las actualiza cada semana.
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | ruff estricto + mypy + pytest con cobertura + smoke de `eval_retrieval.py --self-test` |
-| [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` con umbrales en runner `[self-hosted, gpu]` (quality gate). La ejecución nocturna está desactivada hasta registrar ese runner |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | SSH nativo → `compose pull && up -d` → smoke `/ready` con reintentos y rollback a la imagen anterior |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | `python-ci` reutilizable: ruff estricto (`src tests scripts training ui space`), mypy, pytest con cobertura mínima del 70 %, pip-audit informativo y build de validación de la imagen (sin push). Job propio: smoke de `eval_retrieval.py --self-test` |
+| [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` y `eval_generation.py` con umbrales (quality gates) en el runner `[self-hosted, gpu]`. Sin ejecución programada: para tenerla hay que registrar ese runner y reactivar el `schedule` comentado en el workflow |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag:<tag>` y `:latest` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK (solo tags de este repositorio) | de uno en uno y sin volver a un tag anterior; `deploy-vps` reutilizable: SSH nativo con huella fijada → `compose pull && up -d` de `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` → `/health` con reintentos (60 × 5 s) y rollback a la imagen anterior |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
 
 ## Puntos de extensión
@@ -557,7 +638,7 @@ normarag/
 │   ├── api/                  # app.py (FastAPI+SSE), schemas.py, deps.py, readiness.py, extras.py
 │   └── evaluation/           # retrieval_metrics.py, ragas_suite.py
 ├── training/                 # train_embeddings.py (MNRL), train_reranker.py (stub)
-├── scripts/eval_retrieval.py # gate de CI con umbrales
+├── scripts/eval_retrieval.py # quality gate con umbrales (eval.yml, bajo demanda)
 ├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
 ├── ui/app.py                 # Gradio contra la API
 ├── space/                    # demo standalone para HF Spaces
