@@ -16,6 +16,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 
 from normarag.config import Settings
 from normarag.ingestion.boe import USER_AGENT, _is_retryable
+from normarag.privacy import SafeMessageError, error_type
 
 logger = logging.getLogger("normarag.ingestion.arxiv")
 
@@ -66,8 +67,20 @@ def parse_arxiv_atom(xml_bytes: bytes) -> list[ArxivEntry]:
     return entries
 
 
+class ArxivError(SafeMessageError):
+    """La API de arXiv falló: el mensaje lleva el estado HTTP o el tipo del fallo
+    de red, nunca la URL de la petición ni la consulta."""
+
+
 class ArxivClient:
-    """Cliente async de la API Atom de arXiv con reintentos exponenciales."""
+    """Cliente async de la API Atom de arXiv con reintentos exponenciales.
+
+    La consulta va en el cuerpo de un POST (``application/x-www-form-urlencoded``),
+    que la API admite igual que un GET: en la URL acababa en el log de httpx (INFO,
+    una línea por petición), en el mensaje de ``HTTPStatusError`` y en el log de
+    cualquier proxy por el que pase. La escribe quien lanza la ingesta, así que
+    se trata como contenido (ver :mod:`normarag.privacy`).
+    """
 
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
         self._base = settings.arxiv_base_url
@@ -87,17 +100,30 @@ class ArxivClient:
         wait=wait_exponential(multiplier=0.5, max=8),
         retry=retry_if_exception(_is_retryable),
     )
-    async def search(self, query: str, max_results: int = 25, start: int = 0) -> list[ArxivEntry]:
-        """Busca artículos en arXiv (``search_query`` con sintaxis de la API)."""
-        response = await self._client.get(
-            self._base,
-            params={
-                "search_query": query,
-                "start": start,
-                "max_results": max_results,
-                "sortBy": "submittedDate",
-                "sortOrder": "descending",
-            },
-        )
+    async def _query(self, form: dict[str, str | int]) -> bytes:
+        response = await self._client.post(self._base, data=form)
         response.raise_for_status()
-        return parse_arxiv_atom(response.content)
+        return response.content
+
+    async def search(self, query: str, max_results: int = 25, start: int = 0) -> list[ArxivEntry]:
+        """Busca artículos en arXiv (``search_query`` con sintaxis de la API).
+
+        Raises:
+            ArxivError: si arXiv responde con un error (tras los reintentos de
+                los 5xx y de los fallos de red). Sin la excepción de httpx, que
+                lleva la URL, encadenada.
+        """
+        form: dict[str, str | int] = {
+            "search_query": query,
+            "start": start,
+            "max_results": max_results,
+            "sortBy": "submittedDate",
+            "sortOrder": "descending",
+        }
+        try:
+            content = await self._query(form)
+        except httpx.HTTPStatusError as exc:
+            raise ArxivError(f"arXiv respondió {exc.response.status_code}") from None
+        except httpx.HTTPError as exc:
+            raise ArxivError(f"arXiv no respondió ({error_type(exc)})") from None
+        return parse_arxiv_atom(content)

@@ -65,6 +65,22 @@ def test_el_backend_de_embeddings_configurado_es_el_que_se_exige(
 _TODOS = ("slowapi", "prometheus_client", "sentence_transformers", "fastembed")
 
 
+def test_las_trazas_exigen_el_grupo_otel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apagadas (por defecto) no exigen nada; activas, el SDK y el exportador."""
+    _instalados(monkeypatch, *_TODOS)
+    assert extras.missing_extras(_settings()) == []
+    assert extras.missing_extras(_settings(tracing_enabled=True)) == [
+        "otel (opentelemetry-sdk, opentelemetry-exporter-otlp-proto-http) "
+        "<- NORMARAG_TRACING_ENABLED=true"
+    ]
+    _instalados(monkeypatch, *_TODOS, "opentelemetry.sdk")
+    assert len(extras.missing_extras(_settings(tracing_enabled=True))) == 1, "falta el exportador"
+    _instalados(
+        monkeypatch, *_TODOS, "opentelemetry.sdk", "opentelemetry.exporter.otlp.proto.http"
+    )
+    assert extras.missing_extras(_settings(tracing_enabled=True)) == []
+
+
 def test_la_api_no_exige_el_ocr_aunque_este_activo(monkeypatch: pytest.MonkeyPatch) -> None:
     """La API no reconoce documentos: sin pypdfium2 ni tesseract arranca igual.
 

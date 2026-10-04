@@ -189,3 +189,30 @@ def test_reconexion_concurrente_es_single_flight(monkeypatch: pytest.MonkeyPatch
     assert len(creados) == 1
     assert resultados == [creados[0]]
     assert cache._redis() is creados[0]
+
+
+def test_la_clave_es_un_hmac_con_la_clave_del_despliegue() -> None:
+    """Con un sha256 sin clave, quien leyera las claves de Redis podía confirmar por
+    diccionario qué se había preguntado. Cambiar la clave invalida la caché."""
+    import hashlib
+    import hmac
+
+    from normarag import privacy
+
+    s = _settings()
+    material = "|".join(("despido de ana garcía", s.llm_model, str(s.top_k), ""))
+    sin_clave = "normarag:ask:" + hashlib.sha256(material.encode()).hexdigest()
+
+    privacy.set_hash_key("clave-del-despliegue-de-prueba")
+    clave = cache_key("Despido  de Ana García", s)
+    assert clave == "normarag:ask:" + hmac.new(
+        b"clave-del-despliegue-de-prueba", material.encode(), hashlib.sha256
+    ).hexdigest()
+    assert clave != sin_clave
+
+    cache, _fake = _cache_con_fake(s)
+    cache.set("despido de Ana García", {"answer": "x", "grounded": True})
+    assert cache.get("despido de Ana García") is not None
+    privacy.set_hash_key("otra-clave")
+    assert cache_key("Despido  de Ana García", s) != clave
+    assert cache.get("despido de Ana García") is None, "otra clave: la entrada ya no se encuentra"

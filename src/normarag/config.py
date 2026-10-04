@@ -44,6 +44,23 @@ class Settings(BaseSettings):
     #: Expone /metrics en formato Prometheus (grupo opcional "obs"). Sin la
     #: dependencia instalada, los hooks siguen siendo no-op.
     metrics_enabled: bool = True
+    #: Exporta trazas OpenTelemetry de la API por OTLP/HTTP (grupo opcional
+    #: "otel"). El destino se configura con las variables estándar
+    #: (OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS...). Apagado
+    #: por defecto: sin un colector que las reciba solo serían reintentos de
+    #: exportación en el log.
+    tracing_enabled: bool = False
+    #: Añade a trazas y logs el texto de consultas, respuestas y fragmentos y las
+    #: rutas de los ficheros locales, truncado y con la PII básica redactada
+    #: (emails, teléfonos, DNI/NIE, IBAN). Solo para depurar: NO es apto para
+    #: producción, porque la redacción por patrones no reconoce nombres,
+    #: direcciones ni nada que no tenga una forma fija.
+    telemetry_capture_content: bool = False
+    #: Clave del HMAC de las huellas y los seudónimos de la telemetría (huella de
+    #: la consulta, ``local:<hex>``, ``ruta:<hex>``). La misma en la API, el
+    #: worker, el planificador y el CLI, para que casen; ``make secrets`` la
+    #: genera. Sin ella, cada proceso usa una aleatoria (y avisa al arrancar).
+    telemetry_hash_key: str = Field(default="", repr=False)
     #: Permite ejecutar la ingesta dentro del proceso de la API
     #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
     #: ocupa un hilo del threadpool: solo para desarrollo.
@@ -70,6 +87,12 @@ class Settings(BaseSettings):
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).
     postgres_dsn: str = "sqlite:///data/normarag.db"
     redis_url: str = "redis://localhost:6379/0"
+    #: Segundos que RQ conserva en Redis un job de ingesta fallido, con sus
+    #: argumentos (la consulta de arXiv, las rutas del buzón) y su traza. RQ los
+    #: guarda un año por defecto; un día basta para revisar el fallo (``rq
+    #: info``, el panel) y relanzarlo. Los reintentos no cuentan: solo caduca
+    #: el job que ya no se va a reintentar.
+    ingest_failure_ttl_seconds: int = Field(default=24 * 3600, gt=0)
     minio_endpoint: str = "http://localhost:9000"
     minio_access_key: str = "normarag"
     minio_secret_key: str = "normarag-secret"

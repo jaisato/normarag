@@ -41,6 +41,15 @@ x-app-env: &app-env
   NORMARAG_OCR_PAGE_TIMEOUT_SECONDS: ${NORMARAG_OCR_PAGE_TIMEOUT_SECONDS:-180}
   NORMARAG_LOCAL_MAX_FILE_MB: ${NORMARAG_LOCAL_MAX_FILE_MB:-100}
   NORMARAG_LOCAL_MAX_PAGES: ${NORMARAG_LOCAL_MAX_PAGES:-1000}
+  # Telemetría (README > Observabilidad y privacidad). Con "true", trazas y logs
+  # de api, worker y scheduler llevan el texto de consultas, respuestas y
+  # fragmentos y las rutas locales, con la PII básica redactada: solo para
+  # depurar, nunca en producción.
+  NORMARAG_TELEMETRY_CAPTURE_CONTENT: ${NORMARAG_TELEMETRY_CAPTURE_CONTENT:-false}
+  # Clave del HMAC de las huellas y los seudónimos (local:<hex>, ruta:<hex>):
+  # la misma en todos los servicios para que casen. 'make secrets' la genera;
+  # sin ella, cada proceso usa una aleatoria y lo avisa al arrancar.
+  NORMARAG_TELEMETRY_HASH_KEY: ${NORMARAG_TELEMETRY_HASH_KEY:-}
 
 services:
   qdrant:
@@ -150,6 +159,18 @@ services:
       # Opcional: alarga el arranque (segundos con la caché de abajo; minutos
       # la primera vez, cuando aún hay que descargarlos).
       NORMARAG_PRELOAD_MODELS: ${NORMARAG_PRELOAD_MODELS:-false}
+      # Trazas OpenTelemetry por OTLP/HTTP: solo las exporta la API. Exigen una
+      # imagen con "otel" en IMAGE_EXTRAS (con REQUIRE_EXTRAS, sin el grupo la
+      # API no arranca) y un destino que las reciba; el SDK lee las OTEL_*.
+      NORMARAG_TRACING_ENABLED: ${NORMARAG_TRACING_ENABLED:-false}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4318}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      # Access log de uvicorn: IP del cliente y ruta de cada petición (sin la
+      # query, que quita la API). "false" lo apaga (README > Observabilidad).
+      UVICORN_ACCESS_LOG: ${UVICORN_ACCESS_LOG:-true}
+      # Sin WebSocket (la API no los usa), como el CMD de la imagen: vale
+      # también si un compose.override.yaml cambia el command de uvicorn.
+      UVICORN_WS: none
     # Solo loopback por defecto: Traefik (en la misma red Docker) llega al
     # puerto 8000 del contenedor sin pasar por aquí, y el smoke test del
     # despliegue usa localhost. API_BIND=0.0.0.0 lo abre si de verdad hace falta.

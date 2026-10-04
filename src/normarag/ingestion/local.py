@@ -23,8 +23,15 @@ borre (ver README > Ingesta local y OCR).
 **Recorrido**: no entra en directorios ocultos (``.git``, ``.Trash``...), no
 sigue enlaces simbólicos a directorios, ignora los ficheros que, resueltos,
 caen fuera de la raíz (un enlace en el buzón no puede traer ficheros de otra
-parte del servidor) y lee cada fichero sin seguir enlaces y comprobando su
-tamaño antes de cargarlo (:func:`read_local_file`).
+parte del servidor) o que no se pueden resolver (un enlace en bucle), y lee
+cada fichero sin seguir enlaces y comprobando su tamaño antes de cargarlo
+(:func:`read_local_file`).
+
+**Logs**: ni rutas ni nombres de fichero, que en un buzón de documentos suelen
+ser datos personales (``clientes/Ana García/nómina.pdf``). Un fichero aparece
+como su id sin el nombre (``local:1a2b3c4d``, que lo localiza en el registro)
+y una ruta, como su hash (:func:`normarag.privacy.describe_path`). Con
+``NORMARAG_TELEMETRY_CAPTURE_CONTENT``, con la PII básica redactada.
 """
 
 from __future__ import annotations
@@ -39,6 +46,14 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
+from normarag.privacy import (
+    SafeMessageError,
+    capture_content_enabled,
+    describe_path,
+    error_type,
+    redact_pii,
+    safe_id,
+)
 from normarag.processing.ocr import SUPPORTED_SUFFIXES, InvalidDocumentError
 
 logger = logging.getLogger("normarag.ingestion.local")
@@ -50,6 +65,29 @@ SOURCE = "local"
 _SLUG_MAX_CHARS = 40
 #: Longitud máxima del identificador completo, para que no se desvíe del esquema.
 DOC_ID_MAX_CHARS = 64
+
+
+class LocalPathError(ValueError):
+    """Una ruta de ``--path`` que no sirve: un error de uso, no de un documento.
+
+    El CLI lo muestra en una línea (``error: ...``, código 2) y sin traza: es la
+    respuesta al operador sobre lo que escribió. En el log del worker (con
+    ``--enqueue``) sale saneado, como cualquier otra excepción.
+    """
+
+
+class LocalPathNotFoundError(LocalPathError, FileNotFoundError):
+    """La ruta no existe."""
+
+
+class DuplicateLocalIdError(SafeMessageError, LocalPathError):
+    """Dos ficheros de raíces distintas tendrían el mismo identificador.
+
+    No son rutas que haya escrito el operador sino ficheros encontrados en el
+    buzón: el mensaje los nombra por su seudónimo (``ruta:<hex>``, que
+    ``python -m normarag.privacy ruta`` calcula para una ruta candidata) y el id
+    por el suyo. Es un mensaje seguro: sale igual en el CLI y en el log del worker.
+    """
 
 
 class FileTooLargeError(InvalidDocumentError):
@@ -108,6 +146,35 @@ class LocalFile:
         """
         return self.doc_id.removeprefix(f"{SOURCE}:")
 
+    @property
+    def log_label(self) -> str:
+        """Cómo aparece el fichero en logs: ``local:1a2b3c4d (.pdf)``.
+
+        El id sin el nombre (el registro guarda el id completo y el nombre) y la
+        extensión. Con la captura de contenido activa, el id completo y la ruta
+        relativa a la raíz, con la PII básica redactada.
+        """
+        if capture_content_enabled():
+            return f"{redact_pii(self.doc_id)} ({redact_pii(self.relative or self.name)})"
+        return f"{safe_id(self.doc_id)} ({self.suffix or 'sin extensión'})"
+
+    @property
+    def private_strings(self) -> tuple[str, ...]:
+        """Lo que identifica al fichero y no puede salir en una traza de error:
+        su ruta, su ruta relativa, su nombre y su título (tal cual y en la forma
+        imprimible, si no es UTF-8), y el id completo y el nombre de su crudo
+        (``raw/local/<raw_id>.pdf``), que llevan el nombre."""
+        return (
+            str(self.path),
+            self.relative,
+            self.path.name,
+            self.path.stem,
+            self.name,
+            self.title,
+            self.doc_id,
+            self.raw_id,
+        )
+
 
 def local_doc_id(relative: str | PurePath) -> str:
     """``local:<slug del nombre>-<8 hex del sha256 de la ruta relativa>``.
@@ -129,7 +196,7 @@ def local_doc_id(relative: str | PurePath) -> str:
 
 
 def _log_walk_error(error: OSError) -> None:
-    logger.warning("No se puede recorrer %s: %s", error.filename, error.strerror)
+    logger.warning("No se puede recorrer %s: %s", describe_path(error.filename), error.strerror)
 
 
 def _walk(base: Path, *, recursive: bool) -> Iterator[Path]:
@@ -142,17 +209,30 @@ def _walk(base: Path, *, recursive: bool) -> Iterator[Path]:
             if filename.startswith(".") or Path(filename).suffix.lower() not in SUPPORTED_SUFFIXES:
                 continue
             candidate = Path(dirpath) / filename
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(base):
+            try:
+                resolved = candidate.resolve()
+                inside = resolved.is_relative_to(base)
+                # is_file() descarta enlaces rotos, FIFOs y dispositivos.
+                regular = inside and resolved.is_file()
+            except (OSError, RuntimeError) as exc:
+                # Un enlace en bucle (RuntimeError en Python 3.12, OSError ELOOP
+                # después) o un fichero que no se puede consultar: se avisa y se
+                # sigue. Abortaba el lote, y el mensaje llevaba la ruta.
                 logger.warning(
-                    "Se ignora %s: es un enlace a %s, fuera de %s",
-                    printable_name(str(candidate)),
-                    printable_name(str(resolved)),
-                    printable_name(str(base)),
+                    "Se ignora %s: no se puede resolver (%s)",
+                    describe_path(candidate),
+                    error_type(exc),
                 )
                 continue
-            # is_file() descarta enlaces rotos, FIFOs y dispositivos.
-            if resolved.is_file():
+            if not inside:
+                logger.warning(
+                    "Se ignora %s: es un enlace a %s, fuera de %s",
+                    describe_path(candidate),
+                    describe_path(resolved),
+                    describe_path(base),
+                )
+                continue
+            if regular:
                 yield resolved
 
 
@@ -164,10 +244,10 @@ def discover_local_files(paths: Iterable[str | Path], *, recursive: bool = True)
     ``.txt`` o un ``.docx`` en el buzón no deben tumbar la ingesta del resto.
 
     Raises:
-        FileNotFoundError: si una ruta no existe.
-        ValueError: si una ruta es un fichero con formato no admitido, o si dos
-            ficheros distintos tendrían el mismo id (misma ruta relativa en
-            dos raíces).
+        LocalPathNotFoundError: si una ruta no existe (es un ``FileNotFoundError``).
+        LocalPathError: si una ruta es un fichero con formato no admitido.
+        DuplicateLocalIdError: si dos ficheros distintos tendrían el mismo id
+            (misma ruta relativa en dos raíces).
     """
     found: dict[Path, LocalFile] = {}
     owners: dict[str, Path] = {}
@@ -181,26 +261,26 @@ def discover_local_files(paths: Iterable[str | Path], *, recursive: bool = True)
                 for path in _walk(base, recursive=recursive)
             ]
             if not candidates:
-                logger.warning("Sin ficheros admitidos en %s", printable_name(str(root)))
+                logger.warning("Sin ficheros admitidos en %s", describe_path(root))
         elif root.is_file():
             if root.suffix.lower() not in SUPPORTED_SUFFIXES:
-                raise ValueError(
+                raise LocalPathError(
                     f"Formato no admitido: {printable_name(str(root))} "
                     f"(admitidos: {', '.join(sorted(SUPPORTED_SUFFIXES))})"
                 )
             resolved = root.resolve()
             candidates = [(resolved, resolved.name)]
         else:
-            raise FileNotFoundError(root)
+            raise LocalPathNotFoundError(f"No existe: {printable_name(str(root))}")
         for resolved, relative in candidates:
             if resolved in found:
                 continue
             doc_id = local_doc_id(relative)
             previous = owners.setdefault(doc_id, resolved)
             if previous != resolved:
-                raise ValueError(
-                    f"{printable_name(str(previous))} y {printable_name(str(resolved))} "
-                    f"tendrían el mismo identificador ({doc_id}): tienen la misma ruta "
+                raise DuplicateLocalIdError(
+                    f"{describe_path(previous)} y {describe_path(resolved)} tendrían el "
+                    f"mismo identificador ({safe_id(doc_id)}): tienen la misma ruta "
                     "relativa a su raíz. Ingiérelos desde una raíz común o renombra uno."
                 )
             found[resolved] = LocalFile(path=resolved, doc_id=doc_id, relative=relative)

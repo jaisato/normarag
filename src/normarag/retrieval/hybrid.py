@@ -14,7 +14,9 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from normarag import privacy
 from normarag.config import Settings
+from normarag.observability import observe_span
 from normarag.retrieval.filters import RetrievalFilters, build_qdrant_filter
 from normarag.retrieval.rerank import CrossEncoderReranker
 
@@ -97,15 +99,26 @@ class HybridRetriever:
         top_k = top_k or self._settings.top_k
         qdrant_filter = build_qdrant_filter(filters)
 
+        # Cada etapa es un span hijo de la recuperación de la API y una serie del
+        # histograma normarag_span_seconds: así se ve dónde está el cuello
+        # (embeddings + Qdrant, el cross-encoder o la consulta de hermanos).
+        # Ninguna lleva texto: la consulta ya va, como longitud y huella, en el
+        # span de la API.
         variantes_activas = self._settings.multi_query_variants > 0
-        if self._settings.query_decomposition_enabled and variantes_activas:
-            candidates = self._search_multi_query(
-                query, qdrant_filter, top_k, mode="decompose"
-            )
-        elif self._settings.multi_query_enabled and variantes_activas:
-            candidates = self._search_multi_query(query, qdrant_filter, top_k)
-        else:
-            candidates = self._search_single(query, qdrant_filter, top_k)
+        descomponer = self._settings.query_decomposition_enabled and variantes_activas
+        reformular = self._settings.multi_query_enabled and variantes_activas
+        with observe_span(
+            "candidates", decomposition=descomponer, multi_query=reformular and not descomponer
+        ) as span:
+            if descomponer:
+                candidates = self._search_multi_query(
+                    query, qdrant_filter, top_k, mode="decompose"
+                )
+            elif reformular:
+                candidates = self._search_multi_query(query, qdrant_filter, top_k)
+            else:
+                candidates = self._search_single(query, qdrant_filter, top_k)
+            span.set(candidates=len(candidates))
 
         logger.debug("%d candidatos tras la fusión RRF", len(candidates))
 
@@ -113,7 +126,9 @@ class HybridRetriever:
         # la selección final tenga de dónde elegir artículos distintos.
         max_per_parent = self._settings.max_fragments_per_parent
         pool = top_k if max_per_parent <= 0 else min(len(candidates), top_k * 4)
-        chunks, reranked = self._reranker.rerank(query, candidates, max(top_k, pool))
+        with observe_span("rerank", candidates=len(candidates)) as span:
+            chunks, reranked = self._reranker.rerank(query, candidates, max(top_k, pool))
+            span.set(reranked=reranked, results=len(chunks))
         if max_per_parent > 0:
             from normarag.retrieval.diversity import diversify_by_parent
 
@@ -124,7 +139,12 @@ class HybridRetriever:
         if expand_parents and self._settings.parent_expansion_enabled:
             from normarag.retrieval.expansion import expand_to_parents
 
-            chunks = expand_to_parents(chunks, self._client, self._settings)
+            with observe_span("parent_expansion", fragments=len(chunks)) as span:
+                chunks = expand_to_parents(chunks, self._client, self._settings)
+                span.set(
+                    results=len(chunks),
+                    expanded=sum(1 for c in chunks if c.payload.get("expandido")),
+                )
         return chunks, reranked
 
     def _search_single(self, query: str, qdrant_filter: Any, top_k: int) -> list[RetrievedChunk]:
@@ -198,9 +218,16 @@ class HybridRetriever:
         for variante in variantes:
             try:
                 resultados = self._search_single(variante, qdrant_filter, top_k)
-            except Exception:
-                # Una formulación que falla no invalida las demás.
-                logger.warning("Fallo al buscar la formulación alternativa", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - una formulación no invalida las demás
+                # El error de Qdrant o del embebedor puede repetir la consulta
+                # (o la formulación, que sale de ella): la traza va saneada.
+                privacy.log_exception(
+                    logger,
+                    "Fallo al buscar la formulación alternativa",
+                    exc,
+                    level=logging.WARNING,
+                    secrets=[query, variante],
+                )
                 continue
             rankings.append([c.id for c in resultados])
             for chunk in resultados:

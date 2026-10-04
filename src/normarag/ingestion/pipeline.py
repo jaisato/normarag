@@ -20,12 +20,13 @@ import datetime as dt
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from rq.timeouts import JobTimeoutException
 
+from normarag import privacy
 from normarag.config import Settings
 from normarag.ingestion.arxiv import ArxivClient
 from normarag.ingestion.boe import BoeClient, BoeSummaryItem, iter_summary_items
@@ -66,6 +67,22 @@ logger = logging.getLogger("normarag.ingestion.pipeline")
 LOCAL_TERMINAL_STATUSES = (STATUS_PROCESSED, STATUS_NO_CONTENT, STATUS_REJECTED)
 
 
+def report_for_log(report: Mapping[str, object]) -> dict[str, object]:
+    """Un informe (:meth:`IngestReport.as_dict`) tal como puede salir del proceso.
+
+    Los ids de documentos locales llevan el nombre del fichero: salen como su
+    seudónimo (``local:<hex>``, :func:`normarag.privacy.safe_id`), que localiza
+    el documento en el registro. Es lo que va a los logs y lo que el job de RQ
+    devuelve (RQ lo escribe en su log y lo guarda en Redis).
+    """
+    safe = dict(report)
+    for key in ("error_ids", "empty_ids"):
+        ids = safe.get(key)
+        if isinstance(ids, list | tuple):
+            safe[key] = [privacy.safe_id(str(i)) for i in ids]
+    return safe
+
+
 @dataclass(slots=True)
 class IngestReport:
     """Resumen de una ejecución de ingesta."""
@@ -82,7 +99,7 @@ class IngestReport:
     empty_ids: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
-        """Serializa el informe para logs y respuestas de la API."""
+        """Serializa el informe para el CLI y el resultado del job."""
         return {
             "source": self.source,
             "processed": self.processed,
@@ -93,6 +110,10 @@ class IngestReport:
             "error_ids": list(self.error_ids),
             "empty_ids": list(self.empty_ids),
         }
+
+    def for_log(self) -> dict[str, object]:
+        """El informe tal como puede salir en un log: los ids locales, sin nombre."""
+        return report_for_log(self.as_dict())
 
 
 def _build_indexer(settings: Settings):
@@ -237,14 +258,16 @@ async def ingest_boe_date(
             except JobTimeoutException:
                 raise
             except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
-                logger.exception("Error procesando %s", item.identificador)
+                # El id y el título del BOE son públicos; el mensaje de la
+                # excepción (SQLAlchemy, Qdrant...) no lo escribe normarag.
+                privacy.log_exception(logger, f"Error procesando {item.identificador}", exc)
                 registry.mark_error(item.identificador, str(exc))
                 report.errors += 1
                 report.error_ids.append(item.identificador)
     finally:
         await client.aclose()
 
-    logger.info("Ingesta BOE %s terminada: %s", date.isoformat(), report.as_dict())
+    logger.info("Ingesta BOE %s terminada: %s", date.isoformat(), report.for_log())
     return report
 
 
@@ -350,14 +373,14 @@ async def ingest_boe_documents(
             except JobTimeoutException:
                 raise
             except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
-                logger.exception("Error procesando %s", doc_id)
+                privacy.log_exception(logger, f"Error procesando {doc_id}", exc)
                 registry.mark_error(doc_id, str(exc))
                 report.errors += 1
                 report.error_ids.append(doc_id)
     finally:
         await client.aclose()
 
-    logger.info("Ingesta directa terminada: %s", report.as_dict())
+    logger.info("Ingesta directa terminada: %s", report.for_log())
     return report
 
 
@@ -449,15 +472,21 @@ async def ingest_arxiv_query(
                 report.total_chunks += len(chunks)
             except JobTimeoutException:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Error procesando %s", doc_key)
+            except Exception as exc:  # noqa: BLE001 - un doc no debe tumbar el lote
+                # La consulta de arXiv la escribe quien lanza la ingesta.
+                privacy.log_exception(
+                    logger, f"Error procesando {doc_key}", exc, secrets=[query]
+                )
                 registry.mark_error(doc_key, str(exc))
                 report.errors += 1
                 report.error_ids.append(doc_key)
     finally:
         await client.aclose()
 
-    logger.info("Ingesta arXiv '%s' terminada: %s", query, report.as_dict())
+    # La consulta de arXiv la escribe quien lanza la ingesta: sale como huella.
+    logger.info(
+        "Ingesta arXiv %s terminada: %s", privacy.describe_text(query), report.for_log()
+    )
     return report
 
 
@@ -597,7 +626,7 @@ def ingest_local_files(
                 except InvalidDocumentError as exc:
                     rejection = str(exc) or type(exc).__name__
             if rejection is not None:
-                logger.warning("%s (%s) rechazado: %s", doc_id, local_file.name, rejection)
+                logger.warning("%s rechazado: %s", local_file.log_label, rejection)
                 retire_previous_version(doc_id, sha)
                 registry.mark_rejected(doc_id, rejection)
                 report.errors += 1
@@ -606,13 +635,13 @@ def ingest_local_files(
 
             aviso = _ocr_warning(extracted.failed_pages)
             if aviso:
-                logger.warning("%s (%s): %s", doc_id, local_file.name, aviso)
+                logger.warning("%s: %s", local_file.log_label, aviso)
             if not extracted.text.strip():
                 if engine is None:
                     reason = "sin capa de texto y OCR desactivado (NORMARAG_OCR_ENABLED=false)"
                 else:
                     reason = "; ".join(filter(None, ["sin texto reconocible", aviso]))
-                logger.warning("%s (%s): %s", doc_id, local_file.name, reason)
+                logger.warning("%s: %s", local_file.log_label, reason)
                 retire_previous_version(doc_id, sha)
                 registry.mark_no_content(doc_id, reason)
                 report.empty += 1
@@ -651,9 +680,8 @@ def ingest_local_files(
             else:
                 registry.mark_parsed(doc_id, aviso)
             logger.info(
-                "%s (%s): %d página(s), %d por OCR, %d artículo(s), %d fragmentos",
-                doc_id,
-                local_file.name,
+                "%s: %d página(s), %d por OCR, %d artículo(s), %d fragmentos",
+                local_file.log_label,
                 len(extracted.pages),
                 extracted.ocr_pages,
                 len(doc.articles),
@@ -666,12 +694,21 @@ def ingest_local_files(
             # reintento de RQ lo retoma (los ya terminados se saltan).
             raise
         except Exception as exc:  # noqa: BLE001 - un fichero no debe tumbar el lote
-            logger.exception("Error procesando %s (%s)", doc_id, local_file.name)
+            # La traza se conserva (sin ella no hay forma de depurar un fallo del
+            # chunker o de Qdrant), pero saneada: un OSError lleva la ruta del
+            # fichero en el mensaje y un error de SQLAlchemy, sus parámetros. El
+            # detalle completo queda en el registro, que no es telemetría.
+            privacy.log_exception(
+                logger,
+                f"Error procesando {local_file.log_label}",
+                exc,
+                secrets=local_file.private_strings,
+            )
             registry.mark_error(doc_id, str(exc))
             report.errors += 1
             report.error_ids.append(doc_id)
 
-    logger.info("Ingesta local terminada: %s", report.as_dict())
+    logger.info("Ingesta local terminada: %s", report.for_log())
     return report
 
 
