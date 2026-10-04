@@ -11,6 +11,10 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from normarag.config import Settings
 
 QUEUE_NAME = "normarag-ingest"
 #: Reintentos de un job que revienta (BOE o Postgres caídos un rato). Los
@@ -135,6 +139,28 @@ def enqueue_ingest(
     return str(job.id)
 
 
+def check_ocr(settings: Settings) -> None:
+    """Comprueba al arrancar que el OCR configurado puede funcionar aquí.
+
+    Es el worker, y no la API, quien reconoce documentos (jobs de ``--source
+    local``). Con ``NORMARAG_REQUIRE_EXTRAS=true`` (la imagen Docker), si el OCR
+    está activo y falta el grupo ``ocr``, el binario o alguno de sus idiomas,
+    el worker no arranca y el mensaje dice qué falta; en desarrollo, solo avisa.
+    Con el OCR apagado no se exige nada.
+
+    Raises:
+        OcrUnavailableError: si falta algo y ``require_extras`` está activo.
+    """
+    from normarag.processing.ocr import OcrUnavailableError, ensure_ocr_available
+
+    try:
+        ensure_ocr_available(settings)
+    except OcrUnavailableError as exc:
+        if settings.require_extras:
+            raise
+        logger.warning("%s", exc)
+
+
 def main() -> None:
     """Arranca un worker RQ escuchando la cola de ingesta."""
     from redis import Redis
@@ -146,6 +172,7 @@ def main() -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
     )
     settings = get_settings()
+    check_ocr(settings)
     connection = Redis.from_url(settings.redis_url)
     worker = Worker([Queue(QUEUE_NAME, connection=connection)], connection=connection)
     logger.info("Worker RQ escuchando la cola '%s'", QUEUE_NAME)

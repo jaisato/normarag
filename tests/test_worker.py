@@ -170,3 +170,51 @@ def test_un_registro_inaccesible_no_altera_el_resultado_del_job(
     informe = {"source": "boe", "processed": 1, "errors": 0}
     _pipeline_falso(monkeypatch, informe)
     assert worker.ingest_job("boe", "2026-08-20") == informe
+
+
+# --- comprobación del OCR al arrancar el worker ------------------------------------
+
+
+def _ocr_settings(**kwargs: object):
+    from normarag.config import Settings
+
+    return Settings(_env_file=None, **kwargs)
+
+
+def test_el_worker_no_arranca_con_ocr_activo_sin_tesseract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """En la imagen (REQUIRE_EXTRAS=true) un OCR configurado e imposible es un
+    fallo de arranque del worker, no un error en cada documento."""
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: None)
+    with pytest.raises(ocr.OcrUnavailableError, match="binario tesseract"):
+        worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=True))
+
+
+def test_en_desarrollo_el_worker_solo_avisa(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: None)
+    with caplog.at_level("WARNING", logger="normarag.ingestion.worker"):
+        worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=False))
+    assert "binario tesseract" in caplog.text
+
+
+def test_con_el_ocr_apagado_el_worker_no_exige_nada(monkeypatch: pytest.MonkeyPatch) -> None:
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: None)
+    worker.check_ocr(_ocr_settings(require_extras=True))
+
+
+def test_el_worker_comprueba_tambien_el_idioma(monkeypatch: pytest.MonkeyPatch) -> None:
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(ocr, "tesseract_languages", lambda command="tesseract": {"eng", "osd"})
+    with pytest.raises(ocr.OcrUnavailableError, match="tesseract-ocr-spa"):
+        worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=True))

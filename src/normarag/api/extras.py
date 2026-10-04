@@ -14,13 +14,16 @@ Con ``NORMARAG_REQUIRE_EXTRAS=true`` (activo en la imagen Docker) una
 capacidad que la configuración da por activa y cuyo grupo no está instalado es
 un error de arranque, no un aviso. El desarrollo local (``pip install
 -e ".[dev]"``) no lo activa y conserva la degradación elegante.
+
+El OCR no se comprueba aquí: la API no reconoce documentos, y exigirle el
+binario de Tesseract la tumbaba por una capacidad que no usa. Lo comprueba el
+worker al arrancar (``ingestion/worker.py``), idioma incluido.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import logging
-import shutil
 
 from normarag.config import Settings
 
@@ -55,22 +58,7 @@ def missing_extras(settings: Settings) -> list[str]:
         faltan.append("embed-cpu (fastembed) <- NORMARAG_EMBEDDING_BACKEND=fastembed")
     elif settings.embedding_backend == "bge_m3" and not _importable("FlagEmbedding"):
         faltan.append("embed-gpu (FlagEmbedding) <- NORMARAG_EMBEDDING_BACKEND=bge_m3")
-    if settings.ocr_enabled:
-        # El OCR tiene dos mitades: el grupo Python (lectura y rasterizado del
-        # PDF) y el binario del motor, que pip no instala. Con EXTRAS que
-        # incluya "ocr", el Dockerfile trae las dos.
-        if not _importable("pypdfium2"):
-            faltan.append("ocr (pypdfium2) <- NORMARAG_OCR_ENABLED=true")
-        if not _binary_available(settings.ocr_engine):
-            faltan.append(
-                f"ocr (binario {settings.ocr_engine} en el PATH) <- NORMARAG_OCR_ENABLED=true"
-            )
     return faltan
-
-
-def _binary_available(command: str) -> bool:
-    """``True`` si el ejecutable está en el PATH."""
-    return shutil.which(command) is not None
 
 
 def ensure_extras(settings: Settings) -> None:
@@ -87,8 +75,7 @@ def ensure_extras(settings: Settings) -> None:
             "Faltan grupos opcionales que la configuración da por instalados "
             "(NORMARAG_REQUIRE_EXTRAS=true): "
             + "; ".join(faltan)
-            + ". Construye la imagen con EXTRAS=embed-cpu,ratelimit,obs,rerank (más "
-            "'ocr' si activas el OCR) o desactiva la capacidad correspondiente de "
-            "forma explícita."
+            + ". Construye la imagen con EXTRAS=embed-cpu,ratelimit,obs,rerank o "
+            "desactiva la capacidad correspondiente de forma explícita."
         )
     logger.info("Grupos opcionales exigidos por la configuración: todos presentes")

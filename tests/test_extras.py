@@ -65,35 +65,17 @@ def test_el_backend_de_embeddings_configurado_es_el_que_se_exige(
 _TODOS = ("slowapi", "prometheus_client", "sentence_transformers", "fastembed")
 
 
-def test_el_ocr_activo_exige_el_grupo_python_y_el_binario(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Dos mitades que pip no instala juntas: pypdfium2 (grupo ``ocr``) y tesseract."""
+def test_la_api_no_exige_el_ocr_aunque_este_activo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """La API no reconoce documentos: sin pypdfium2 ni tesseract arranca igual.
+
+    Antes ``missing_extras`` exigía el grupo y el binario con
+    ``NORMARAG_OCR_ENABLED=true``, y compose pasa la misma configuración a api,
+    worker y scheduler. El OCR lo comprueba el worker (test_worker.py).
+    """
     _instalados(monkeypatch, *_TODOS)
-    monkeypatch.setattr(extras, "_binary_available", lambda command: False)
-    assert extras.missing_extras(_settings(ocr_enabled=True)) == [
-        "ocr (pypdfium2) <- NORMARAG_OCR_ENABLED=true",
-        "ocr (binario tesseract en el PATH) <- NORMARAG_OCR_ENABLED=true",
-    ]
-
-
-def test_con_el_ocr_completo_no_falta_nada(monkeypatch: pytest.MonkeyPatch) -> None:
-    _instalados(monkeypatch, *_TODOS, "pypdfium2")
-    monkeypatch.setattr(extras, "_binary_available", lambda command: command == "tesseract")
+    monkeypatch.setattr("shutil.which", lambda command: None)
     assert extras.missing_extras(_settings(ocr_enabled=True)) == []
-
-
-def test_el_ocr_apagado_no_exige_nada(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Por defecto el OCR está apagado: la imagen sin el grupo arranca igual que antes."""
-    _instalados(monkeypatch, *_TODOS)
-    monkeypatch.setattr(extras, "_binary_available", lambda command: False)
-    assert extras.missing_extras(_settings()) == []
-
-
-def test_binary_available_consulta_el_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        extras.shutil, "which", lambda command: "/usr/bin/x" if command == "x" else None
-    )
-    assert extras._binary_available("x") is True
-    assert extras._binary_available("tesseract") is False
+    extras.ensure_extras(_settings(ocr_enabled=True, require_extras=True))
 
 
 def test_un_modulo_que_no_se_puede_inspeccionar_cuenta_como_ausente(
