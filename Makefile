@@ -20,7 +20,8 @@ install-rerank:
 install-ocr:
 	pip install -e ".[dev,embed-cpu,ocr]"
 
-## secrets: genera un .env con credenciales aleatorias (no sobrescribe uno existente)
+## secrets: genera un .env con credenciales aleatorias (no sobrescribe uno existente;
+## en uno existente, rellena NORMARAG_TELEMETRY_HASH_KEY si falta o esta vacia)
 secrets:
 	@if [ -f .env ]; then \
 	  echo ".env ya existe: no se regenera."; \
@@ -29,9 +30,20 @@ secrets:
 	    printf 'NORMARAG_QDRANT_API_KEY=%s\n' "$$K" >> .env; \
 	    echo "Anadido NORMARAG_QDRANT_API_KEY (lo necesitan los scripts del host)."; \
 	  fi; \
-	  if ! grep -q '^NORMARAG_TELEMETRY_HASH_KEY=' .env; then \
-	    printf 'NORMARAG_TELEMETRY_HASH_KEY=%s\n' "$$(openssl rand -hex 32)" >> .env; \
-	    echo "Anadida NORMARAG_TELEMETRY_HASH_KEY (clave de las huellas de la telemetria)."; \
+	  V=$$(grep '^NORMARAG_TELEMETRY_HASH_KEY=' .env | tail -n 1 | cut -d= -f2- | tr -d "\"' \r"); \
+	  if [ -z "$$V" ]; then \
+	    K=$$(openssl rand -hex 32); \
+	    if grep -q '^NORMARAG_TELEMETRY_HASH_KEY=' .env; then \
+	      sed -i "s/^NORMARAG_TELEMETRY_HASH_KEY=.*/NORMARAG_TELEMETRY_HASH_KEY=$$K/" .env; \
+	      echo "Rellenada NORMARAG_TELEMETRY_HASH_KEY, que estaba vacia (clave de las huellas de la telemetria)."; \
+	    else \
+	      printf 'NORMARAG_TELEMETRY_HASH_KEY=%s\n' "$$K" >> .env; \
+	      echo "Anadida NORMARAG_TELEMETRY_HASH_KEY (clave de las huellas de la telemetria)."; \
+	    fi; \
+	  elif [ $${#V} -lt 32 ]; then \
+	    echo "AVISO: NORMARAG_TELEMETRY_HASH_KEY tiene $${#V} caracteres; usa al menos 32"; \
+	    echo "(openssl rand -hex 32 da 64). Cambiarla cambia las huellas y seudonimos e"; \
+	    echo "invalida la cache de respuestas."; \
 	  fi; \
 	else \
 	  { \
