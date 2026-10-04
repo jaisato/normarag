@@ -34,8 +34,17 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
-from opentelemetry.trace import StatusCode  # noqa: E402
+from opentelemetry.trace import (  # noqa: E402
+    Link,
+    NonRecordingSpan,
+    SpanContext,
+    StatusCode,
+    TraceFlags,
+    TraceState,
+    set_span_in_context,
+)
 
+import normarag  # noqa: E402
 from normarag import observability, privacy  # noqa: E402
 from normarag.api import app as app_module  # noqa: E402
 from normarag.api.app import create_app  # noqa: E402
@@ -293,26 +302,62 @@ def test_el_filtro_limpia_los_spans_de_otras_instrumentaciones(captura: bool) ->
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(PrivacySpanExporter(exporter)))
     tracer = provider.get_tracer("otra.instrumentacion")
-    with pytest.raises(RuntimeError), tracer.start_as_current_span("POST /ask") as span:
+    # Contexto con tracestate (lo puede escribir el cliente) y un enlace a otra traza.
+    remoto = SpanContext(
+        trace_id=0x0AF7651916CD43DD8448EB211C80319C,
+        span_id=0xB7AD6B7169203331,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_state=TraceState([("dni", PII["[DNI]"].lower())]),
+    )
+    padre = set_span_in_context(NonRecordingSpan(remoto))
+    enlace = Link(remoto, {"url.path": f"/x/{CONSULTA}", "http.route": "/x"})
+    with (
+        pytest.raises(RuntimeError),
+        tracer.start_as_current_span("POST /ask", context=padre, links=[enlace]) as span,
+    ):
         span.set_attributes(
             {
                 "url.query": f"q={CONSULTA}",
                 "url.full": f"http://api/ask?q={CONSULTA}",
+                "url.path": f"/consulta/{CONSULTA}",
+                "server.address": f"{CONSULTA.lower()}.example.com",
+                "http.request.method_original": CONSULTA,
                 "client.address": "203.0.113.7",
                 "user_agent.original": "Mozilla/5.0",
                 "http.request.header.authorization": "Bearer secreto",
                 "gen_ai.prompt.0.content": PREGUNTA,
+                "input.value": PREGUNTA,
+                "output.value": TEXTO_RESPUESTA,
+                "traceloop.entity.input": PREGUNTA,
+                "langfuse.observation.input": PREGUNTA,
+                "baggage.user.email": PII["[EMAIL]"],
                 "normarag.query.text": PREGUNTA,
                 "http.route": "/ask",
+                "http.request.method": "POST",
+                "http.response.status_code": 500,
+                "error.type": "RuntimeError",
             }
         )
+        span.add_event("gen_ai.content.prompt", {"gen_ai.prompt": PREGUNTA})
+        span.add_event("normarag.ask", {"normarag.n_citations": 1, "input.value": PREGUNTA})
         raise RuntimeError(f"{CONSULTA} {PII['[DNI]']}")
     [limpio] = exporter.get_finished_spans()
     attrs = dict(limpio.attributes)
-    assert attrs.pop("http.route") == "/ask"
     texto_capturado = attrs.pop("normarag.query.text", None)
-    assert attrs == {}, "el resto no sale nunca"
-    [evento] = limpio.events
+    assert attrs == {
+        "http.route": "/ask",
+        "http.request.method": "POST",
+        "http.response.status_code": 500,
+        "error.type": "RuntimeError",
+    }, "lista blanca: el resto no sale nunca"
+    assert len(limpio.context.trace_state) == 0 and len(limpio.parent.trace_state) == 0
+    [enlace_limpio] = limpio.links
+    assert len(enlace_limpio.context.trace_state) == 0
+    assert dict(enlace_limpio.attributes) == {"http.route": "/x"}
+    assert [e.name for e in limpio.events] == ["normarag.ask", "exception"], "sin eventos GenAI"
+    assert dict(limpio.events[0].attributes) == {"normarag.n_citations": 1}
+    evento = limpio.events[1]
     assert evento.attributes["exception.type"] == "RuntimeError"
     if captura:
         assert texto_capturado is not None and PII["[DNI]"] not in texto_capturado
@@ -440,6 +485,83 @@ def test_la_telemetria_nativa_de_fastapi_queda_bajo_control() -> None:
         assert config["exclude"]({"type": "http", "path": "/health"})
         assert not config["exclude"]({"type": "http", "path": "/ask"})
     assert app_module._telemetry_config(proveedor)["tracer_provider"] is proveedor
+
+
+def test_la_telemetria_nativa_de_fastapi_no_saca_la_ruta_la_query_ni_el_host(
+    spans: InMemorySpanExporter,
+) -> None:
+    """``url.path`` (una ruta inexistente la escribe el cliente), ``url.query``,
+    ``server.address`` (la cabecera Host) y el método tal como llegó: la lista
+    blanca solo deja la plantilla de la ruta, el método normalizado y el estado."""
+    with _cliente(captura=False) as client:
+        client.get(f"/consulta/{CONSULTA} {PII['[DNI]']}?q={CONSULTA}")
+        client.request("PROPFIND", f"/search?q={CONSULTA}")
+        client.post(
+            f"/search?q={CONSULTA}",
+            json={"query": PREGUNTA},
+            headers={"host": f"{CONSULTA.lower()}.example.com"},
+        )
+    exportado = _exportado(spans)
+    for prohibido in (CONSULTA, CONSULTA.lower(), PII["[DNI]"]):
+        assert prohibido not in exportado
+    claves = {clave for span in spans.get_finished_spans() for clave in span.attributes}
+    for clave in ("url.path", "url.query", "server.address", "http.request.method_original"):
+        assert clave not in claves
+    assert _span(spans, "POST /search").attributes["http.route"] == "/search"
+
+
+@pytest.mark.parametrize("muestreo", ["01", "00"])
+def test_la_api_ignora_el_contexto_de_traza_del_cliente(
+    spans: InMemorySpanExporter, muestreo: str
+) -> None:
+    """Con ``traceparent`` el cliente elegía el trace_id y, con ``-00``, suprimía
+    todos los spans de la petición; ``tracestate`` y ``baggage`` viajaban con ellos."""
+    trace_id = "0af7651916cd43dd8448eb211c80319c"
+    with _cliente(captura=False) as client:
+        respuesta = client.post(
+            "/search",
+            json={"query": "plazo para recurrir"},
+            headers={
+                "traceparent": f"00-{trace_id}-b7ad6b7169203331-{muestreo}",
+                "tracestate": f"dni={PII['[DNI]'].lower()}",
+                "baggage": f"user.email={PII['[EMAIL]']}",
+            },
+        )
+    assert respuesta.status_code == 200
+    servidor = _span(spans, "POST /search")
+    assert servidor.parent is None, "una traza raíz, no hija del cliente"
+    assert format(servidor.context.trace_id, "032x") != trace_id
+    assert _span(spans, "normarag.search").context.trace_id == servidor.context.trace_id
+    assert all(len(s.context.trace_state) == 0 for s in spans.get_finished_spans())
+    exportado = _exportado(spans)
+    assert PII["[DNI]"].lower() not in exportado and PII["[EMAIL]"] not in exportado
+
+
+def test_el_resource_respeta_las_variables_otel_del_entorno(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)
+    monkeypatch.setenv(
+        "OTEL_RESOURCE_ATTRIBUTES", "service.namespace=juridico,deployment.environment=pre"
+    )
+    provider = build_tracer_provider(
+        service_name="normarag-api", exporter=InMemorySpanExporter(), batch=False
+    )
+    attrs = provider.resource.attributes
+    assert attrs["service.namespace"] == "juridico", "el entorno manda"
+    assert attrs["deployment.environment"] == "pre"
+    assert attrs["service.name"] == "normarag-api", "lo demás, por defecto"
+    assert attrs["service.version"] == normarag.__version__
+    provider.shutdown()
+
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "normarag-vps")
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES")
+    provider = build_tracer_provider(
+        service_name="normarag-api", exporter=InMemorySpanExporter(), batch=False
+    )
+    assert provider.resource.attributes["service.name"] == "normarag-vps"
+    assert provider.resource.attributes["service.namespace"] == "normarag"
+    provider.shutdown()
 
 
 def test_sin_el_grupo_otel_las_trazas_quedan_apagadas_con_un_aviso(

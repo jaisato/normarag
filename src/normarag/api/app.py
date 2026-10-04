@@ -24,6 +24,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, s
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from fastapi.telemetry import TelemetryConfig
+from starlette.types import Receive, Scope, Send
 
 from normarag import __version__, observability, privacy
 from normarag.api import deps, ratelimit
@@ -73,6 +74,37 @@ _UNTRACED_PATHS = frozenset(
 
 def _untraced(scope: MutableMapping[str, Any]) -> bool:
     return scope.get("path") in _UNTRACED_PATHS
+
+
+#: Cabeceras de contexto de traza (W3C Trace Context y Baggage).
+_TRACE_CONTEXT_HEADERS = frozenset({b"traceparent", b"tracestate", b"baggage"})
+
+
+class NormaRagApi(FastAPI):
+    """La aplicación FastAPI, que descarta el contexto de traza que manda el cliente.
+
+    La telemetría nativa de FastAPI lo extrae de las cabeceras antes de
+    cualquier middleware, así que se quita aquí, al entrar: con ``traceparent``
+    el cliente elegía el ``trace_id`` de la petición y, con el indicador de
+    muestreo a ``00``, suprimía todos sus spans; ``tracestate`` y ``baggage``
+    viajaban con ellos. Cada petición es una traza raíz con un ``trace_id`` del
+    proceso. Para no reenviarlas tampoco a otros servicios, el proxy puede
+    quitarlas antes (README > Observabilidad y privacidad).
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            headers = scope.get("headers") or []
+            if any(name.lower() in _TRACE_CONTEXT_HEADERS for name, _ in headers):
+                scope = {
+                    **scope,
+                    "headers": [
+                        (name, value)
+                        for name, value in headers
+                        if name.lower() not in _TRACE_CONTEXT_HEADERS
+                    ],
+                }
+        await super().__call__(scope, receive, send)
 
 
 def _telemetry_config(provider: TracerProvider | None) -> TelemetryConfig:
@@ -193,7 +225,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if owned_tracer_provider is not None:
                 await run_in_threadpool(owned_tracer_provider.shutdown)
 
-    app = FastAPI(
+    app = NormaRagApi(
         title="NormaRAG API",
         version=__version__,
         description="RAG normativo con búsqueda híbrida (Qdrant), reranking y citas verificables",

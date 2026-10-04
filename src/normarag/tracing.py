@@ -13,19 +13,19 @@ y ``OTEL_TRACES_SAMPLER``. OTLP/HTTP y no gRPC: no arrastra ``grpcio`` y es el
 
 :class:`PrivacySpanExporter` es la segunda barrera. La primera son los propios
 spans, que nacen sin contenido (:mod:`normarag.observability`); esta filtra lo
-que añadan otras instrumentaciones antes de que salga del proceso. En
-boe-rag-observability-starter ese papel lo hacían los procesadores
-``attributes/privacy`` y ``transform/privacy_events`` del OpenTelemetry
-Collector; aquí no hay Collector, así que el filtro va dentro.
+que añadan otras instrumentaciones antes de que salga del proceso, con una
+lista blanca: de lo que no es ``normarag.*`` solo sale un conjunto explícito de
+atributos (:data:`ALLOWED_KEYS`). En boe-rag-observability-starter ese papel lo
+hacían los procesadores ``attributes/privacy`` y ``transform/privacy_events``
+del OpenTelemetry Collector; aquí no hay Collector, así que el filtro va dentro.
 """
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Mapping, Sequence
 
-from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.resources import OTELResourceDetector, Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import (
     BatchSpanProcessor,
@@ -33,47 +33,42 @@ from opentelemetry.sdk.trace.export import (
     SpanExporter,
     SpanExportResult,
 )
-from opentelemetry.trace import Status, StatusCode
+from opentelemetry.trace import Link, SpanContext, Status, StatusCode, TraceState
 
 from normarag import __version__, privacy
 
-#: Atributos que nunca salen: URL con su query, cuerpos, SQL, la IP y el
-#: navegador del cliente e identificadores de usuario o sesión.
-_DROPPED_KEYS = frozenset(
+#: Atributos de otras instrumentaciones (la telemetría nativa de FastAPI, sobre
+#: todo) que pueden salir: la plantilla de la ruta, el método normalizado, el
+#: estado, el tipo de error y los nombres de función. Nada más: ni la ruta real
+#: (``url.path``) ni la query, ni el host (``server.address``, lo escribe el
+#: cliente), ni el método tal como llegó, cabeceras, cuerpos, IP o navegador
+#: del cliente, SQL, ni el contenido de instrumentaciones de LLM (``gen_ai.*``,
+#: ``input.value``/``output.value``, ``traceloop.*``, ``langfuse.*``...).
+ALLOWED_KEYS = frozenset(
     {
-        "url.full",
-        "url.query",
-        "http.url",
-        "http.target",
-        "http.request.body",
-        "http.response.body",
-        "db.statement",
-        "db.query.text",
-        "client.address",
-        "client.port",
-        "net.peer.ip",
-        "net.peer.port",
-        "net.sock.peer.addr",
-        "net.sock.peer.port",
-        "http.client_ip",
-        "user_agent.original",
-        "http.user_agent",
-        "enduser.id",
-        "user.id",
-        "session.id",
+        "http.route",
+        "http.request.method",
+        "http.response.status_code",
+        "url.scheme",
+        "network.protocol.version",
+        "error.type",
+        "exception.type",
+        "exception.escaped",
+        "code.function.name",
     }
 )
-#: Cabeceras HTTP y prompts/completions de instrumentaciones de LLM.
-_DROPPED_PATTERN = re.compile(
-    r"^(?:http\.(?:request|response)\.header\."
-    r"|gen_ai\.(?:prompt|completion|input|output|system_instructions)"
-    r"|llm\.(?:prompt|completion|input|output|messages|content))"
-)
+#: Prefijos de atributos que también salen (configuración del servicio).
+ALLOWED_PREFIXES = ("service.",)
+#: Atributos propios: la primera barrera (``observe_span``) ya decidió qué llevan.
+_OWN_PREFIX = "normarag."
 #: Atributos de contenido de normarag: solo existen con la captura activa.
 _CONTENT_PATTERN = re.compile(r"^normarag\..+\.(?:text|previews)$")
 #: Mensaje y traza de una excepción: pueden llevar la consulta, una ruta o la
 #: respuesta de un proveedor. ``exception.type`` sí sale.
 _EXCEPTION_TEXT_KEYS = frozenset({"exception.message", "exception.stacktrace"})
+#: Eventos que salen: los del pipeline (``trace_event``) y el de una excepción.
+#: Ninguno más (los de instrumentaciones de LLM llevan prompts y respuestas).
+_ALLOWED_EVENT = re.compile(r"^(?:normarag\..+|exception)$")
 #: Descripción de estado aceptable: un nombre de tipo (``RuntimeError``).
 _TYPE_NAME = re.compile(r"^[A-Za-z_][\w.]*$")
 
@@ -86,19 +81,42 @@ def _redacted(value: object) -> object:
     return value
 
 
+def _allowed(key: str) -> bool:
+    return key.startswith(_OWN_PREFIX) or key in ALLOWED_KEYS or key.startswith(ALLOWED_PREFIXES)
+
+
 def clean_attributes(attributes: Mapping[str, object] | None) -> dict[str, object]:
     """Los atributos que pueden salir, con la política vigente de captura."""
     capture = privacy.capture_content_enabled()
     clean: dict[str, object] = {}
     for key, value in (attributes or {}).items():
-        if key in _DROPPED_KEYS or _DROPPED_PATTERN.match(key):
-            continue
         if _CONTENT_PATTERN.match(key) or key in _EXCEPTION_TEXT_KEYS:
-            if not capture:
-                continue
-            value = _redacted(value)
-        clean[key] = value
+            if capture:
+                clean[key] = _redacted(value)
+        elif _allowed(key):
+            clean[key] = value
     return clean
+
+
+def _clean_context(context: SpanContext | None) -> SpanContext | None:
+    """El contexto sin ``tracestate``: lo puede escribir el cliente (o cualquier
+    servicio por el que pase la traza) y viaja con cada span."""
+    if context is None:
+        return None
+    return SpanContext(
+        trace_id=context.trace_id,
+        span_id=context.span_id,
+        is_remote=context.is_remote,
+        trace_flags=context.trace_flags,
+        trace_state=TraceState(),
+    )
+
+
+def _clean_links(links: Sequence[Link]) -> list[Link]:
+    return [
+        Link(_clean_context(link.context), clean_attributes(link.attributes))  # type: ignore[arg-type]
+        for link in links
+    ]
 
 
 def _clean_status(status: Status) -> Status:
@@ -113,19 +131,24 @@ def _clean_status(status: Status) -> Status:
 
 
 def sanitize_span(span: ReadableSpan) -> ReadableSpan:
-    """Copia de ``span`` sin lo que no puede salir del proceso."""
+    """Copia de ``span`` sin lo que no puede salir del proceso.
+
+    El resource (``service.*`` y ``OTEL_RESOURCE_ATTRIBUTES``) es configuración
+    del operador y sale tal cual.
+    """
     events = [
         Event(event.name, clean_attributes(event.attributes), event.timestamp)
         for event in span.events
+        if _ALLOWED_EVENT.match(event.name)
     ]
     return ReadableSpan(
         name=span.name,
-        context=span.context,
-        parent=span.parent,
+        context=_clean_context(span.context),
+        parent=_clean_context(span.parent),
         resource=span.resource,
         attributes=clean_attributes(span.attributes),  # type: ignore[arg-type]
         events=events,
-        links=span.links,
+        links=_clean_links(span.links),
         kind=span.kind,
         status=_clean_status(span.status),
         start_time=span.start_time,
@@ -159,27 +182,35 @@ def build_tracer_provider(
     """Proveedor de trazas con el filtro de privacidad delante del exportador.
 
     Args:
-        service_name: ``service.name`` por defecto; ``OTEL_SERVICE_NAME`` manda.
+        service_name: ``service.name`` por defecto.
         exporter: destino de los spans. Por defecto, OTLP/HTTP configurado por
             las variables ``OTEL_EXPORTER_OTLP_*``. Los tests pasan uno en memoria.
         batch: exportación en segundo plano por lotes (producción) o síncrona
             span a span (tests: lo exportado se puede leer nada más terminar).
 
+    ``service.name``, ``service.namespace`` (``normarag``) y ``service.version``
+    son valores por defecto: ``OTEL_SERVICE_NAME`` y ``OTEL_RESOURCE_ATTRIBUTES``
+    mandan sobre ellos, como en cualquier otro servicio.
+
     El muestreo es el del SDK (``parentbased_always_on``, ajustable con
     ``OTEL_TRACES_SAMPLER``): un colector con muestreo de cola necesita recibir
-    todas las trazas para decidir cuáles guarda.
+    todas las trazas para decidir cuáles guarda. La API descarta el contexto de
+    traza que manda el cliente (``normarag.api.app``), así que cada petición es
+    una traza raíz con un ``trace_id`` del proceso.
     """
     if exporter is None:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
         exporter = OTLPSpanExporter()
-    resource = Resource.create(
-        {
-            "service.name": os.getenv("OTEL_SERVICE_NAME") or service_name,
-            "service.namespace": "normarag",
-            "service.version": __version__,
-        }
-    )
+    defaults = {
+        "service.name": service_name,
+        "service.namespace": "normarag",
+        "service.version": __version__,
+    }
+    # Resource.create pone sus atributos por encima de los del entorno: se le
+    # pasan los de normarag con los del entorno ya encima.
+    from_environment = dict(OTELResourceDetector().detect().attributes)
+    resource = Resource.create({**defaults, **from_environment})
     provider = TracerProvider(resource=resource)
     target = PrivacySpanExporter(exporter)
     provider.add_span_processor(
