@@ -24,13 +24,16 @@ def _pdf_string(text: str) -> bytes:
     return b"(" + raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)") + b")"
 
 
-def build_pdf(pages: Sequence[Sequence[str]]) -> bytes:
+def build_pdf(
+    pages: Sequence[Sequence[str]], *, media_box: tuple[int, int] = (595, 842)
+) -> bytes:
     """PDF 1.4 mínimo y válido (xref correcta) con una página por elemento.
 
     Cada página es una secuencia de líneas de texto en Helvetica; una secuencia
     vacía produce una página **sin capa de texto**, que es como se ve un escaneo
-    para pypdfium2. Se escribe a mano para no añadir una dependencia de escritura
-    de PDF solo para la suite.
+    para pypdfium2. ``media_box`` es el tamaño de página en puntos (A4 por
+    defecto). Se escribe a mano para no añadir una dependencia de escritura de
+    PDF solo para la suite.
     """
     objects: list[bytes] = []
 
@@ -54,9 +57,9 @@ def build_pdf(pages: Sequence[Sequence[str]]) -> bytes:
         content = add(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
         page_ids.append(
             add(
-                b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 595 842] "
+                b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] "
                 b"/Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>"
-                % (pages_id, font, content)
+                % (pages_id, media_box[0], media_box[1], font, content)
             )
         )
     kids = b" ".join(b"%d 0 R" % page_id for page_id in page_ids)
