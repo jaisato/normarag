@@ -27,11 +27,14 @@ def approx_tokens(text: str) -> int:
 def citation_label(articulo: str) -> str:
     """Convierte la etiqueta del payload al formato exacto del contrato de cita.
 
-    ``"Artículo 21"`` -> ``"art. 21"``. Importa porque el modelo copia el formato
-    que ve: mostrarle ``[BOE-A-2015-10565, Artículo 21]`` le hacía escribir citas
-    que el extractor no sabía leer.
+    ``"Artículo 21"`` -> ``"art. 21"``; ``"Página 3"`` (unidad de un documento
+    local sin articulado) -> ``"pág. 3"``. Importa porque el modelo copia el
+    formato que ve: mostrarle ``[BOE-A-2015-10565, Artículo 21]`` le hacía
+    escribir citas que el extractor no sabía leer.
     """
     number = normalize_article(articulo)
+    if number.startswith("pagina "):
+        return f"pág. {number.removeprefix('pagina ')}"
     return f"art. {number}" if number else ""
 
 

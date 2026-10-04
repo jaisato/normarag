@@ -46,15 +46,18 @@ def ask(question: str, top_k: int) -> tuple[str, str]:
         return f"Error llamando a la API: {exc}", ""
     body = response.json()
     citations = body.get("citations", [])
-    lines = ["### Citas"] + (
-        [
-            f"- [{c['doc_id']}{', art. ' + c['articulo'] if c.get('articulo') else ''}]"
-            f"({c['url_oficial']})"
-            for c in citations
-        ]
-        or ["- (sin citas)"]
-    )
+    lines = ["### Citas"] + ([_citation_line(c) for c in citations] or ["- (sin citas)"])
     return body.get("answer", ""), "\n".join(lines)
+
+
+def _citation_line(cita: dict) -> str:
+    """Una cita en Markdown: "pág. N" en documentos locales, sin enlace si no hay URL."""
+    unidad = cita.get("articulo") or ""
+    if unidad and not unidad.startswith("pág."):
+        unidad = f"art. {unidad}"
+    etiqueta = f"{cita['doc_id']}, {unidad}" if unidad else cita["doc_id"]
+    url = cita.get("url_oficial")
+    return f"- [{etiqueta}]({url})" if url else f"- {etiqueta}"
 
 
 with gr.Blocks(title="NormaRAG Demo") as demo:
