@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
+import traceback
 from pathlib import Path
 
 import pytest
@@ -150,11 +152,33 @@ def test_un_job_que_revienta_anota_el_error_y_lo_propaga(
 ) -> None:
     """Propagar es lo que activa el Retry de RQ; anotar, lo que ve el planificador."""
     _pipeline_falso(monkeypatch, error=ConnectionError("boe.es no responde"))
-    with pytest.raises(ConnectionError):
+    with pytest.raises(worker.IngestJobError, match="^ConnectionError$"):
         worker.ingest_job("boe", "2026-08-20")
     assert registro.run_statuses("boe", [dt.date(2026, 8, 20)])[dt.date(2026, 8, 20)].status == (
         RUN_ERROR
     )
+
+
+def test_lo_que_sale_de_un_job_solo_lleva_el_tipo(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RQ escribe en su log la traza de lo que sale del job (mensaje incluido) y la
+    guarda en Redis: un error de uso nombraba la ruta del buzón."""
+    ruta = "/app/data/inbox/CENTINELA_CARPETA"
+    _pipeline_falso(monkeypatch, error=FileNotFoundError(2, "No such file or directory", ruta))
+    with (
+        caplog.at_level(logging.ERROR, logger="normarag.ingestion.worker"),
+        pytest.raises(worker.IngestJobError) as fallo,
+    ):
+        worker.ingest_job("local", paths=[ruta])
+
+    assert str(fallo.value) == "FileNotFoundError"
+    assert fallo.value.__cause__ is None and fallo.value.__suppress_context__
+    assert "CENTINELA" not in "".join(traceback.format_exception(fallo.value))
+    # La traza saneada queda en el log de normarag.
+    assert "La ingesta local falló" in caplog.text
+    assert "FileNotFoundError: [Errno 2] No such file or directory" in caplog.text
+    assert "CENTINELA" not in caplog.text
 
 
 def test_las_ingestas_sin_dia_no_se_anotan(

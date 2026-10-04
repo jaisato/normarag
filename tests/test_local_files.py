@@ -153,6 +153,26 @@ def test_discover_ignora_enlaces_que_salen_de_la_raiz(
     assert "fuera de" in caplog.text
 
 
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="requiere enlaces simbólicos")
+def test_un_enlace_en_bucle_se_ignora_sin_abortar_el_lote(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``resolve()`` lanza RuntimeError (Python 3.12) u OSError con un enlace que
+    apunta a sí mismo: abortaba el descubrimiento y el mensaje llevaba la ruta."""
+    inbox = _inbox(tmp_path) / "CENTINELA_CARPETA"
+    inbox.mkdir()
+    (inbox / "bueno.pdf").write_bytes(b"%PDF")
+    bucle = inbox / "bucle CENTINELA.pdf"
+    bucle.symlink_to(bucle)
+
+    with caplog.at_level(logging.WARNING, logger="normarag.ingestion.local"):
+        encontrados = discover_local_files([inbox])
+
+    assert [f.path.name for f in encontrados] == ["bueno.pdf"]
+    assert "no se puede resolver" in caplog.text and "ruta:" in caplog.text
+    assert "CENTINELA" not in caplog.text
+
+
 def test_discover_no_repite_un_fichero_pasado_dos_veces(tmp_path: Path) -> None:
     inbox = _inbox(tmp_path)
     encontrados = discover_local_files([inbox / "b.pdf", inbox, str(inbox / "b.pdf")])

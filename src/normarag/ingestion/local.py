@@ -23,8 +23,9 @@ borre (ver README > Ingesta local y OCR).
 **Recorrido**: no entra en directorios ocultos (``.git``, ``.Trash``...), no
 sigue enlaces simbólicos a directorios, ignora los ficheros que, resueltos,
 caen fuera de la raíz (un enlace en el buzón no puede traer ficheros de otra
-parte del servidor) y lee cada fichero sin seguir enlaces y comprobando su
-tamaño antes de cargarlo (:func:`read_local_file`).
+parte del servidor) o que no se pueden resolver (un enlace en bucle), y lee
+cada fichero sin seguir enlaces y comprobando su tamaño antes de cargarlo
+(:func:`read_local_file`).
 
 **Logs**: ni rutas ni nombres de fichero, que en un buzón de documentos suelen
 ser datos personales (``clientes/Ana García/nómina.pdf``). Un fichero aparece
@@ -45,7 +46,13 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
-from normarag.privacy import capture_content_enabled, describe_path, redact_pii, safe_id
+from normarag.privacy import (
+    capture_content_enabled,
+    describe_path,
+    error_type,
+    redact_pii,
+    safe_id,
+)
 from normarag.processing.ocr import SUPPORTED_SUFFIXES, InvalidDocumentError
 
 logger = logging.getLogger("normarag.ingestion.local")
@@ -178,8 +185,22 @@ def _walk(base: Path, *, recursive: bool) -> Iterator[Path]:
             if filename.startswith(".") or Path(filename).suffix.lower() not in SUPPORTED_SUFFIXES:
                 continue
             candidate = Path(dirpath) / filename
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(base):
+            try:
+                resolved = candidate.resolve()
+                inside = resolved.is_relative_to(base)
+                # is_file() descarta enlaces rotos, FIFOs y dispositivos.
+                regular = inside and resolved.is_file()
+            except (OSError, RuntimeError) as exc:
+                # Un enlace en bucle (RuntimeError en Python 3.12, OSError ELOOP
+                # después) o un fichero que no se puede consultar: se avisa y se
+                # sigue. Abortaba el lote, y el mensaje llevaba la ruta.
+                logger.warning(
+                    "Se ignora %s: no se puede resolver (%s)",
+                    describe_path(candidate),
+                    error_type(exc),
+                )
+                continue
+            if not inside:
                 logger.warning(
                     "Se ignora %s: es un enlace a %s, fuera de %s",
                     describe_path(candidate),
@@ -187,8 +208,7 @@ def _walk(base: Path, *, recursive: bool) -> Iterator[Path]:
                     describe_path(base),
                 )
                 continue
-            # is_file() descarta enlaces rotos, FIFOs y dispositivos.
-            if resolved.is_file():
+            if regular:
                 yield resolved
 
 

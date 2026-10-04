@@ -307,11 +307,50 @@ def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
 
 
 # --- Configuración -------------------------------------------------------------
-def configure_privacy(settings: Settings) -> None:
-    """Aplica ``NORMARAG_TELEMETRY_CAPTURE_CONTENT`` a todo el proceso.
+#: Bibliotecas que escriben en INFO la URL de cada petición (con su query) y en
+#: DEBUG lo que envían. Nunca por debajo de WARNING, con o sin captura: su log
+#: no pasa por la redacción de PII.
+_HTTP_CLIENT_LOGGERS = ("httpx", "httpcore")
+#: Loggers de RQ: el del worker registra cada job que revienta con sus
+#: argumentos en ``extra`` (rutas del buzón, consulta de arXiv).
+_RQ_LOGGERS = ("rq.worker", "rq.job", "rq.queue", "rq.registry", "rq.scheduler")
 
-    La llaman los puntos de entrada (API, worker, CLI) antes de emitir nada.
+
+class RqJobArgumentsFilter(logging.Filter):
+    """Quita los argumentos del job (``arguments`` y ``kwargs``) de los registros de RQ.
+
+    ``Worker.handle_exception`` los pasa en ``extra``: el formato por defecto no
+    los imprime, pero un formateador JSON o un handler que exporte los atributos
+    del registro sí. La traza del mensaje ya va limpia (:class:`IngestJobError`
+    en :mod:`normarag.ingestion.worker`).
     """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.__dict__.pop("arguments", None)
+        record.__dict__.pop("kwargs", None)
+        return True
+
+
+def _apply_logging_policy() -> None:
+    """Lo que la telemetría de terceros puede escribir en los logs del proceso."""
+    for name in _HTTP_CLIENT_LOGGERS:
+        library_logger = logging.getLogger(name)
+        if library_logger.level == logging.NOTSET or library_logger.level < logging.WARNING:
+            library_logger.setLevel(logging.WARNING)
+    for name in _RQ_LOGGERS:
+        rq_logger = logging.getLogger(name)
+        if not any(isinstance(f, RqJobArgumentsFilter) for f in rq_logger.filters):
+            rq_logger.addFilter(RqJobArgumentsFilter())
+
+
+def configure_privacy(settings: Settings) -> None:
+    """Aplica la política de privacidad de la telemetría a todo el proceso.
+
+    ``NORMARAG_TELEMETRY_CAPTURE_CONTENT`` y lo que pueden escribir en los logs
+    las bibliotecas de terceros (httpx, RQ). La llaman los puntos de entrada
+    (API, worker, planificador y CLI) antes de emitir nada.
+    """
+    _apply_logging_policy()
     privacy.set_capture_content(settings.telemetry_capture_content)
     if settings.telemetry_capture_content:
         logger.warning(

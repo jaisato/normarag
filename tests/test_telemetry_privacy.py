@@ -19,8 +19,10 @@ import re
 import subprocess
 import sys
 import textwrap
+import traceback
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -610,6 +612,102 @@ def test_un_fichero_ilegible_con_un_nombre_que_repr_escapa_no_sale_en_el_log(
     assert "PermissionError: [Errno 13] Permission denied" in texto
     assert "centinela" not in texto.lower(), "ni el nombre ni la carpeta, escapados o no"
     assert str(tmp_path) not in texto
+
+
+# --- Worker de RQ e ingesta de arXiv -----------------------------------------
+class RegistrosDelWorker(logging.Handler):
+    """Cada registro entero, con los atributos de ``extra``: lo que vería un
+    formateador JSON o un handler que exporte los atributos del registro."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.setFormatter(logging.Formatter("%(levelname)s %(name)s :: %(message)s"))
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def text(self) -> str:
+        return "\n".join(self.format(record) for record in self.records)
+
+    def attributes(self) -> str:
+        return json.dumps([{k: repr(v) for k, v in vars(r).items()} for r in self.records])
+
+
+@pytest.fixture()
+def log_del_worker() -> Iterator[RegistrosDelWorker]:
+    """La configuración de logs de ``worker.main`` (raíz en INFO) en un proceso
+    nuevo: httpx y RQ como vienen de fábrica, sin la política de normarag."""
+    import httpcore  # noqa: F401 - registra su logger
+
+    tocados = ("httpx", "httpcore", *observability._RQ_LOGGERS)
+    antes = {n: (logging.getLogger(n).level, list(logging.getLogger(n).filters)) for n in tocados}
+    for nombre in tocados:
+        logging.getLogger(nombre).setLevel(logging.NOTSET)
+        logging.getLogger(nombre).filters.clear()
+    handler = RegistrosDelWorker()
+    root = logging.getLogger()
+    nivel = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    yield handler
+    root.removeHandler(handler)
+    root.setLevel(nivel)
+    for nombre, (level, filtros) in antes.items():
+        logging.getLogger(nombre).setLevel(level)
+        logging.getLogger(nombre).filters[:] = filtros
+
+
+def test_la_consulta_de_arxiv_no_sale_en_los_logs_del_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_del_worker: RegistrosDelWorker
+) -> None:
+    """httpx registraba en INFO cada petición con su URL (y la consulta iba en la
+    query); un 4xx salía del job como HTTPStatusError, con la URL en el mensaje, y
+    RQ lo escribía con los argumentos del job en ``extra`` y lo guardaba en Redis."""
+    import httpx
+    import respx
+    from rq.worker import Worker
+
+    from normarag.ingestion import worker
+
+    monkeypatch.setenv("NORMARAG_POSTGRES_DSN", f"sqlite:///{tmp_path / 'registro.db'}")
+    monkeypatch.setenv("NORMARAG_DATA_DIR", str(tmp_path / "data"))
+    settings = Settings(_env_file=None)
+    observability.configure_privacy(settings)  # como worker.main
+    consulta = f"{CONSULTA} despido DNI {PII['[DNI]']}"
+    argumentos = ("arxiv", None, consulta, None, 25, True)
+    feed = b'<feed xmlns="http://www.w3.org/2005/Atom"></feed>'
+
+    with respx.mock:
+        respx.post(settings.arxiv_base_url).mock(return_value=httpx.Response(200, content=feed))
+        assert worker.ingest_job(*argumentos)["processed"] == 0
+    with respx.mock:
+        respx.post(settings.arxiv_base_url).mock(return_value=httpx.Response(400, text="mal"))
+        with pytest.raises(worker.IngestJobError) as fallo:
+            worker.ingest_job(*argumentos)
+
+    # Lo que hace RQ con un job que revienta (rq/worker/base.py, handle_exception).
+    job = SimpleNamespace(
+        id="job-1",
+        origin=worker.QUEUE_NAME,
+        func_name="normarag.ingestion.worker.ingest_job",
+        args=argumentos,
+        kwargs={},
+    )
+    rq_worker = SimpleNamespace(name="w1", log=logging.getLogger("rq.worker"), _exc_handlers=[])
+    exc_info = (type(fallo.value), fallo.value, fallo.value.__traceback__)
+    Worker.handle_exception(rq_worker, job, *exc_info)  # type: ignore[arg-type]
+    guardado = "".join(traceback.format_exception(*exc_info))  # lo que RQ guarda en Redis
+
+    texto = log_del_worker.text()
+    assert "exception raised while executing" in texto, "RQ registró el fallo"
+    assert "IngestJobError: normarag.ingestion.arxiv.ArxivError" in texto
+    assert "ArxivError: arXiv respondió 400" in texto, "la traza saneada de normarag"
+    assert not [r for r in log_del_worker.records if r.name.startswith(("httpx", "httpcore"))]
+    for prohibido in (CONSULTA, PII["[DNI]"]):
+        assert prohibido not in texto, f"{prohibido!r} en el log"
+        assert prohibido not in log_del_worker.attributes(), f"{prohibido!r} en el extra"
+        assert prohibido not in guardado, f"{prohibido!r} en lo que RQ guarda"
 
 
 def test_configure_tracing_exporta_por_el_filtro_y_cierra_al_apagar() -> None:

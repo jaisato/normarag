@@ -13,6 +13,8 @@ import logging
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from normarag import privacy
+
 if TYPE_CHECKING:
     from normarag.config import Settings
 
@@ -25,6 +27,16 @@ RETRY_MAX = 3
 RETRY_INTERVALS_SECONDS = (60, 300, 900)
 
 logger = logging.getLogger("normarag.ingestion.worker")
+
+
+class IngestJobError(privacy.SafeMessageError):
+    """Lo que sale de un job de ingesta que revienta: solo el tipo del fallo.
+
+    RQ escribe en el log del worker la traza completa de lo que sale de un job
+    (mensaje incluido) junto a sus argumentos, y la guarda en Redis. El mensaje
+    de la excepción original puede llevar una ruta del buzón o la consulta de
+    arXiv; su traza saneada queda en el log de normarag.
+    """
 
 
 def _record_run(source: str, date_iso: str | None, status: str, **campos: object) -> None:
@@ -62,11 +74,16 @@ def ingest_job(
     día: ``processed`` si terminó sin errores (también con cero documentos: un
     domingo sin boletín está ingerido), ``error`` si algún documento falló o el
     job reventó. Es lo que decide si el planificador vuelve sobre ese día.
+
+    Raises:
+        IngestJobError: si el pipeline revienta (activa el ``Retry`` de RQ). Solo
+            lleva el tipo de la excepción original; la traza saneada va al log.
     """
     from normarag.ingestion.pipeline import run_ingest_sync
     from normarag.ingestion.registry import RUN_ERROR, RUN_PROCESSED, RUN_RUNNING
 
     _record_run(source, date_iso, RUN_RUNNING)
+    fallo: Exception | None = None
     try:
         report = run_ingest_sync(
             source,
@@ -77,9 +94,19 @@ def ingest_job(
             skip_index=skip_index,
             paths=paths,
         )
-    except Exception as exc:
-        _record_run(source, date_iso, RUN_ERROR, detail=f"{type(exc).__name__}: {exc}")
-        raise
+    except Exception as exc:  # noqa: BLE001 - se registra y sale como IngestJobError
+        fallo = exc
+    if fallo is not None:
+        # Fuera del except: una excepción que salte aquí (el corte por tiempo de
+        # RQ, p. ej.) no lleva la original encadenada como contexto.
+        _record_run(source, date_iso, RUN_ERROR, detail=f"{type(fallo).__name__}: {fallo}")
+        privacy.log_exception(
+            logger,
+            f"La ingesta {source} falló",
+            fallo,
+            secrets=[query or "", *(paths or [])],
+        )
+        raise IngestJobError(privacy.error_type(fallo)) from None
     procesados = int(report.get("processed", 0))  # type: ignore[call-overload]
     errores = int(report.get("errors", 0))  # type: ignore[call-overload]
     if errores:
