@@ -143,6 +143,18 @@ def spans() -> Iterator[InMemorySpanExporter]:
 
 
 @pytest.fixture()
+def spans_sin_filtro() -> Iterator[InMemorySpanExporter]:
+    """Los spans tal como los crea normarag, sin la segunda barrera: lo que decide
+    la primera (``observe_span``) por sí sola."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    observability.use_tracer_provider(provider)
+    yield exporter
+    provider.shutdown()
+
+
+@pytest.fixture()
 def logs() -> Iterator[InMemoryLogExporter]:
     """Todos los logs del proceso, desde DEBUG."""
     exporter = InMemoryLogExporter()
@@ -306,8 +318,9 @@ def test_configure_tracing_avisa_si_ya_hay_un_proveedor_global(
     ajeno.shutdown()
 
 
-def test_un_str_sin_marcar_sale_como_contenido(spans: InMemorySpanExporter) -> None:
-    """Fallar del lado seguro: quien pase un texto sin Content no lo filtra."""
+def test_un_str_sin_marcar_sale_como_contenido(spans_sin_filtro: InMemorySpanExporter) -> None:
+    """Fallar del lado seguro: quien pase un texto sin Content no lo filtra (la
+    primera barrera, sin la segunda)."""
     with observe_span("search", query=PREGUNTA, top_k=3) as span:
         span.set(
             respuesta=TEXTO_RESPUESTA,
@@ -317,7 +330,7 @@ def test_un_str_sin_marcar_sale_como_contenido(spans: InMemorySpanExporter) -> N
             numeros=(1, 2.5),
             mixto=Content([CONSULTA, None, 7]),
         )
-    [exportado] = spans.get_finished_spans()
+    [exportado] = spans_sin_filtro.get_finished_spans()
     assert exportado.attributes["normarag.query.length"] == len(PREGUNTA)
     assert exportado.attributes["normarag.respuesta.length"] == len(TEXTO_RESPUESTA)
     assert exportado.attributes["normarag.numeros"] == (1, 2.5)
@@ -326,6 +339,73 @@ def test_un_str_sin_marcar_sale_como_contenido(spans: InMemorySpanExporter) -> N
         assert f"normarag.{descartado}" not in exportado.attributes
     for prohibido in PROHIBIDO:
         assert prohibido not in exportado.to_json()
+
+
+def test_la_segunda_barrera_solo_deja_los_atributos_propios_que_emite_el_codigo(
+    spans: InMemorySpanExporter,
+) -> None:
+    """De lo que lleva ``normarag.``, solo la lista explícita y con el tipo esperado:
+    cualquier instrumentación puede poner un atributo con ese prefijo."""
+    proveedor = observability.active_tracer_provider()
+    assert proveedor is not None
+    tracer = proveedor.get_tracer("otra.instrumentacion")
+    with tracer.start_as_current_span("cliente") as span:
+        span.set_attributes(
+            {
+                "normarag.campo": PREGUNTA,  # clave que el código no emite
+                "normarag.respuesta.length": 7,  # tampoco (aunque sea un número)
+                "normarag.query.hash": CONSULTA,  # no es una huella
+                "normarag.query.length": "42",  # no es un entero
+                "normarag.doc_ids": [privacy.safe_id(DOC_LOCAL), "nomina_ana_garcia.pdf"],
+                "normarag.filters": "fuente,fecha_desde",
+                "normarag.parent_ids": [privacy.safe_id(DOC_LOCAL) + "#art-56", "BOE-A-2015-10565"],
+                "normarag.top_k": 5,
+            }
+        )
+        span.add_event("normarag.ask", {"normarag.n_citations": 1, "normarag.campo": PREGUNTA})
+        span.add_event("normarag.evento_ajeno", {"normarag.n_citations": 1})
+    [limpio] = spans.get_finished_spans()
+    assert dict(limpio.attributes) == {
+        "normarag.filters": "fuente,fecha_desde",
+        "normarag.parent_ids": (privacy.safe_id(DOC_LOCAL) + "#art-56", "BOE-A-2015-10565"),
+        "normarag.top_k": 5,
+    }
+    assert [e.name for e in limpio.events] == ["normarag.ask"]
+    assert dict(limpio.events[0].attributes) == {"normarag.n_citations": 1}
+    assert CONSULTA not in limpio.to_json() and "nomina" not in limpio.to_json()
+
+
+def test_la_lista_de_atributos_propios_cubre_todo_lo_que_emite_el_codigo(
+    spans_sin_filtro: InMemorySpanExporter,
+) -> None:
+    """Sin la segunda barrera, todo lo ``normarag.*`` de las consultas (con las
+    etapas del retriever y los eventos) está en la lista y pasa su comprobación:
+    un atributo nuevo que no se añada a la lista se perdería en silencio."""
+    from normarag.tracing import OWN_ATTRIBUTES, OWN_EVENTS
+
+    _consultar_todo(_cliente(captura=False))
+    with observe_span("retrieval", query=Content(PREGUNTA)):
+        _retriever_con_etapas().search(PREGUNTA, expand_parents=True)
+    with observe_span("retrieval"):
+        for kind, payload in (
+            ("ask_no_evidence", {"n_results": 0}),
+            ("ask_cache_hit", {}),
+            ("ask_empty_generation", {}),
+            ("admin_ingest", {"source": observability.Label("arxiv"), "enqueue": True}),
+        ):
+            observability.trace_event(kind, payload)
+    claves: dict[str, object] = {}
+    eventos: set[str] = set()
+    for span in spans_sin_filtro.get_finished_spans():
+        for fuente in (span.attributes, *(e.attributes for e in span.events)):
+            claves.update({k: v for k, v in fuente.items() if k.startswith("normarag.")})
+        eventos.update(e.name for e in span.events)
+    assert len(claves) >= 25, sorted(claves)
+    fuera = sorted(k for k in claves if k not in OWN_ATTRIBUTES)
+    assert not fuera, f"atributos que la segunda barrera descartaría: {fuera}"
+    invalidos = sorted(k for k, v in claves.items() if not OWN_ATTRIBUTES[k](v))
+    assert not invalidos, f"valores que no pasan su comprobación: {invalidos}"
+    assert eventos and eventos <= OWN_EVENTS, eventos - OWN_EVENTS
 
 
 @pytest.mark.parametrize("captura", [False, True])
@@ -1010,13 +1090,8 @@ def test_configure_tracing_exporta_por_el_filtro_y_cierra_al_apagar() -> None:
     assert result.stdout.strip().endswith("OK")
 
 
-def test_las_etapas_del_retriever_son_spans_hijos_sin_texto(
-    spans: InMemorySpanExporter,
-) -> None:
-    """Candidatos (embeddings + Qdrant), reranking y expansión a artículos: dónde
-    se va el tiempo de una recuperación, con recuentos y sin texto."""
-    from types import SimpleNamespace
-
+def _retriever_con_etapas():
+    """El retriever híbrido de verdad, con Qdrant, embebedor y reranker dobles."""
     from normarag.retrieval.hybrid import HybridRetriever
 
     payloads = [
@@ -1032,7 +1107,8 @@ def test_las_etapas_del_retriever_son_spans_hijos_sin_texto(
     class Client:
         def query_points(self, **kwargs):
             puntos = [
-                SimpleNamespace(id=f"p{i}", score=0.5 - i / 10, payload=p)
+                SimpleNamespace(id=f"{i}" * 8 + "-1111-5111-8111-111111111111",
+                                score=0.5 - i / 10, payload=p)
                 for i, p in enumerate(payloads)
             ]
             return SimpleNamespace(points=puntos)
@@ -1044,14 +1120,21 @@ def test_las_etapas_del_retriever_son_spans_hijos_sin_texto(
         def rerank(self, query, chunks, top_k):
             return list(chunks[:top_k]), True
 
-    retriever = HybridRetriever(
+    return HybridRetriever(
         Settings(_env_file=None, top_k=2),
         client=Client(),
         embedder=Embedder(),
         reranker=Reranker(),  # type: ignore[arg-type]
     )
+
+
+def test_las_etapas_del_retriever_son_spans_hijos_sin_texto(
+    spans: InMemorySpanExporter,
+) -> None:
+    """Candidatos (embeddings + Qdrant), reranking y expansión a artículos: dónde
+    se va el tiempo de una recuperación, con recuentos y sin texto."""
     with observe_span("retrieval", query=Content(PREGUNTA)):
-        chunks, reranked = retriever.search(PREGUNTA, expand_parents=True)
+        chunks, reranked = _retriever_con_etapas().search(PREGUNTA, expand_parents=True)
 
     assert reranked and len(chunks) == 1, "dos fragmentos del mismo artículo, expandidos"
     padre = _span(spans, "normarag.retrieval")
@@ -1073,10 +1156,12 @@ def test_las_etapas_del_retriever_son_spans_hijos_sin_texto(
         assert prohibido not in _exportado(spans)
 
 
-def test_los_eventos_del_pipeline_van_al_span_en_curso(spans: InMemorySpanExporter) -> None:
+def test_los_eventos_del_pipeline_van_al_span_en_curso(
+    spans_sin_filtro: InMemorySpanExporter,
+) -> None:
     with observe_span("retrieval"):
         observability.trace_event("ask", {"n_citations": 2, "texto": PREGUNTA})
-    [span] = spans.get_finished_spans()
+    [span] = spans_sin_filtro.get_finished_spans()
     [evento] = span.events
     assert evento.name == "normarag.ask"
     assert evento.attributes["normarag.n_citations"] == 2
@@ -1562,3 +1647,33 @@ def test_los_avisos_de_la_ruta_de_consulta_no_llevan_el_mensaje_ajeno(
     assert texto.count("RuntimeError: <mensaje omitido>") == 4
     for prohibido in PROHIBIDO:
         assert prohibido not in texto, f"{prohibido!r} en los logs"
+
+
+@pytest.mark.parametrize(
+    ("error_type", "descripcion", "sale"),
+    [
+        (None, "nomina_CENTINELA_ana.pdf", None),  # una palabra que no es el tipo
+        ("RuntimeError", "nomina_CENTINELA_ana.pdf", None),
+        ("RuntimeError", "RuntimeError", "RuntimeError"),
+        ("RuntimeError", f"RuntimeError: {CONSULTA}", "RuntimeError"),  # como el SDK
+        ("ValueError", f"RuntimeError: {CONSULTA}", None),
+        (None, "RuntimeError", None),
+    ],
+)
+def test_la_descripcion_de_estado_solo_sale_si_es_el_error_type_del_span(
+    spans: InMemorySpanExporter, error_type: str | None, descripcion: str, sale: str | None
+) -> None:
+    """La descripción la escribe la instrumentación: una sola palabra podía ser el
+    nombre de un fichero (``Status(ERROR, "nomina_CENTINELA.pdf")``)."""
+    from opentelemetry.trace import Status
+
+    proveedor = observability.active_tracer_provider()
+    assert proveedor is not None
+    with proveedor.get_tracer("otra").start_as_current_span("cliente") as span:
+        if error_type:
+            span.set_attribute("error.type", error_type)
+        span.set_status(Status(StatusCode.ERROR, descripcion))
+    [limpio] = spans.get_finished_spans()
+    assert limpio.status.status_code is StatusCode.ERROR
+    assert limpio.status.description == sale
+    assert "CENTINELA" not in limpio.to_json()
