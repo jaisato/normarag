@@ -482,3 +482,46 @@ def test_admin_ingest_encolado(api) -> None:
     assert response.status_code == 202
     assert response.json() == {"status": "enqueued", "job_id": "job-42"}
     assert runner.enqueued == [("arxiv", None, "cat:cs.CL", 10)]
+
+
+@pytest.mark.parametrize("fecha", ["ayer", "2026-13-45", "2026-02-30"])
+def test_ingesta_con_fecha_invalida_da_422_sin_encolar(api, fecha) -> None:
+    """Antes se aceptaba (202) y el job reventaba en el worker, con reintentos."""
+    client, _, runner = api
+    response = client.post(
+        "/admin/ingest",
+        json={"source": "boe", "date": fecha, "enqueue": True},
+        headers={"X-API-Key": "clave-test"},
+    )
+    assert response.status_code == 422
+    assert runner.enqueued == []
+
+
+def test_las_sondas_no_consumen_la_cuota_de_inferencia() -> None:
+    """/health y /ready quedan fuera de la cuota por IP; /search no."""
+    pytest.importorskip("slowapi")
+
+    class SondaLista:
+        def check(self):
+            return True, {"qdrant": "ok", "registro": "ok"}
+
+        def close(self) -> None:
+            pass
+
+    settings = Settings(
+        _env_file=None, rate_limit="2/minute", min_score_threshold=0.0, metrics_enabled=False
+    )
+    app = create_app(settings)
+    app.state.readiness = SondaLista()
+    retriever = FakeRetriever()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: retriever
+    with TestClient(app) as client:
+        for _ in range(5):
+            assert client.get("/health").status_code == 200
+            assert client.get("/ready").status_code == 200
+        codigos = [
+            client.post("/search", json={"query": "plazo para resolver"}).status_code
+            for _ in range(3)
+        ]
+    assert codigos == [200, 200, 429]
