@@ -960,6 +960,10 @@ def test_configure_privacy_fija_la_politica_de_logs_de_terceros(
         observability.configure_privacy(Settings(_env_file=None))
     for nombre in observability._QUIET_LOGGERS:
         assert logging.getLogger(nombre).level == logging.WARNING, nombre
+        filtros = logging.getLogger(nombre).filters
+        assert [type(f) for f in filtros].count(observability.ThirdPartyLogFilter) == 1, nombre
+    # También sin configure_logging (quien configura el raíz por su cuenta).
+    assert [type(f) for f in log_del_worker.filters] == [observability.ThirdPartyLogFilter]
     for nombre in observability._RQ_LOGGERS:
         filtros = logging.getLogger(nombre).filters
         assert [type(f) for f in filtros].count(observability.RqJobArgumentsFilter) == 1
@@ -1347,12 +1351,26 @@ def test_la_politica_de_terceros_va_en_los_handlers_y_deja_pasar_los_avisos(
 
 
 # --- Avisos, hilos, asyncio y arranque ----------------------------------------
+@contextmanager
+def _sin_filtros(*nombres: str) -> Iterator[None]:
+    """Los loggers sin los filtros que les hayan puesto tests anteriores: el
+    test comprueba que los pone la configuración que llama, no otra."""
+    antes = {n: list(logging.getLogger(n).filters) for n in nombres}
+    for nombre in nombres:
+        logging.getLogger(nombre).filters.clear()
+    try:
+        yield
+    finally:
+        for nombre, filtros in antes.items():
+            logging.getLogger(nombre).filters[:] = filtros
+
+
 def test_los_avisos_de_python_van_al_log_sin_su_mensaje(logs: InMemoryLogExporter) -> None:
     """Un aviso lo escribe quien avisa, y una biblioteca puede incluir la consulta."""
     import warnings
 
-    observability.configure_logging()
-    with warnings.catch_warnings():
+    with _sin_filtros("py.warnings"), warnings.catch_warnings():
+        observability.configure_logging()
         warnings.simplefilter("always")
         warnings.warn(f"aviso de la biblioteca con {PREGUNTA}", UserWarning, stacklevel=1)
     texto = logs.text()
@@ -1499,7 +1517,6 @@ def test_un_fallo_al_arrancar_llega_a_uvicorn_sin_su_mensaje(
 def test_el_handshake_websocket_no_saca_la_query(logs: InMemoryLogExporter) -> None:
     """``uvicorn.error`` escribe ``IP - "WebSocket RUTA?QUERY" 403``. La imagen
     arranca uvicorn con ``--ws none``; el filtro cubre un uvicorn sin la opción."""
-    observability.configure_privacy(Settings(_env_file=None))
     registro = logging.LogRecord(
         "uvicorn.error",
         logging.INFO,
@@ -1509,7 +1526,9 @@ def test_el_handshake_websocket_no_saca_la_query(logs: InMemoryLogExporter) -> N
         ("203.0.113.7:5000", f"/ws?q={CONSULTA}", 403),
         None,
     )
-    assert logging.getLogger("uvicorn.error").filter(registro)
+    with _sin_filtros("uvicorn.error"):
+        observability.configure_privacy(Settings(_env_file=None))
+        assert logging.getLogger("uvicorn.error").filter(registro)
     assert registro.getMessage() == '203.0.113.7:5000 - "WebSocket /ws" 403'
 
 
