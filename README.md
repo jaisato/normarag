@@ -448,23 +448,56 @@ clave del VPS es el secreto más sensible), hace `compose pull && up -d` de
 `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` en `/opt/normarag`, consulta
 `/health` con reintentos y, si no responde, vuelve a la imagen anterior. Los
 servicios de datos (Qdrant, Postgres, MinIO, Redis) no se tocan en un
-despliegue; sus imágenes se actualizan a mano.
+despliegue; sus imágenes se actualizan a mano. Solo despliega un tag `v*` de
+este repositorio (nunca el `workflow_run` de una PR, tampoco desde un fork),
+de uno en uno (`concurrency`) y sin volver atrás: si la imagen de un tag
+termina después que la de un tag posterior, ese despliegue se omite.
 
-- **`IMAGE_TAG`**: `compose.yaml` referencia la imagen como
-  `ghcr.io/jaisato/normarag:${IMAGE_TAG:-latest}`, así que el VPS necesita el
-  `compose.yaml` del repositorio (o uno que lea esa variable). El despliegue la
-  exporta solo en su sesión; para operar a mano con la versión desplegada,
-  exporta la misma etiqueta (`IMAGE_TAG=v1.2.0 docker compose up -d`, la que
-  muestra `docker compose ps`) o fíjala en el `.env` del VPS. Sin ella compose
-  vuelve a `:latest` y, si esa etiqueta no está en el VPS, el `build:` (que
-  existe para `make up` en local) intentaría construir la imagen allí.
 - **`/health` y no `/ready`**: `/ready` responde 503 mientras la colección de
   Qdrant no exista, así que un primer despliegue (antes de ingerir) fallaría
   siempre y el rollback no tendría a qué volver. La comprobación usa la sonda
-  de vida; el `HEALTHCHECK` de la imagen sí consulta `/ready`, de modo que
-  `docker compose ps` muestra si el servicio puede atender de verdad. Con
-  `NORMARAG_PRELOAD_MODELS=true`, `/health` tampoco responde hasta que los
-  modelos están cargados, y la sonda cubre también ese arranque.
+  de vida, con 60 intentos cada 5 s: con `NORMARAG_PRELOAD_MODELS=true`,
+  `/health` no responde hasta tener los modelos cargados, y con la caché de
+  modelos vacía (VPS nuevo o volumen borrado) la descarga puede superar los
+  2,5 min de los 30 intentos por defecto y el rollback revertiría un
+  despliegue válido.
+- **Lo que esa comprobación no ve**: una versión que arranca pero no alcanza
+  Qdrant o Postgres (configuración o credenciales rotas) responde en `/health`
+  y se queda desplegada, y `worker` y `scheduler` no se comprueban (un worker
+  que muere en bucle no provoca rollback). Tras desplegar, revisa
+  `docker compose ps`: el `HEALTHCHECK` de la imagen sí consulta `/ready` y
+  marca `api` como `unhealthy` si no puede atender, y un `worker` o un
+  `scheduler` en `Restarting` delatan una versión rota.
+
+#### Operar a mano en el VPS (`IMAGE_TAG`)
+
+`compose.yaml` referencia la imagen como
+`ghcr.io/jaisato/normarag:${IMAGE_TAG:-latest}`, así que el VPS necesita el
+`compose.yaml` del repositorio (o uno que lea esa variable). El despliegue hace
+`pull` de `:<tag>` y exporta `IMAGE_TAG` **solo en su sesión**: la etiqueta
+**`:latest` del VPS no es necesariamente lo desplegado**. Se queda en la última
+imagen que se bajó o se construyó con ese nombre (en un VPS que ya existía, la
+de antes de adoptar este flujo), así que un `docker compose up -d` a secas
+—por ejemplo, para aplicar un cambio del `.env` como `FORWARDED_ALLOW_IPS`—
+recrea `api`, `worker` y `scheduler` con esa versión vieja **sin avisar** (y si
+`:latest` no existe, compose intentaría bajarla de GHCR o construirla con el
+`build:` pensado para `make up` en local). Para operar a mano, reutiliza la
+etiqueta de lo que está en marcha (con `api` arrancado):
+
+```bash
+cd /opt/normarag
+IMAGE_TAG=$(docker inspect -f '{{.Config.Image}}' $(docker compose ps -q api) | cut -d: -f2) docker compose up -d
+```
+
+No fijes `IMAGE_TAG` en el `.env` del VPS: cada despliegue exporta su propia
+etiqueta, que manda sobre el `.env`, así que el valor fijado se queda atrás en
+la siguiente versión y el siguiente `docker compose up -d` a mano volvería a
+ella. A partir de la versión del reutilizable `deploy-vps` que lo incluya, el
+despliegue reetiquetará como `:latest` la versión desplegada tras pasar la
+comprobación de salud y un `docker compose up -d` a secas volverá a usar lo
+desplegado; mientras tanto, usa el comando de arriba. Para volver a propósito a
+una versión anterior, `IMAGE_TAG=v1.2.0 docker compose up -d` en el VPS: el
+workflow no despliega un tag anterior al último publicado.
 
 ### Extras de la imagen y cabeceras de proxy
 
@@ -493,8 +526,10 @@ Dos ajustes de red que antes estaban fijos en la imagen:
   `CMD` llevaba `--forwarded-allow-ips "*"`, y con el puerto publicado
   cualquier cliente podía falsear su IP. En el VPS, con Traefik en la red de
   compose, pon en el `.env` la IP o la red del proxy, p. ej.
-  `FORWARDED_ALLOW_IPS=172.16.0.0/12`. Sin esto la cuota sigue activa, pero
-  cuenta a todos los clientes como uno solo (la IP de Traefik).
+  `FORWARDED_ALLOW_IPS=172.16.0.0/12`, y aplícalo con la versión en marcha
+  ([comando de `IMAGE_TAG`](#operar-a-mano-en-el-vps-image_tag)), no con un
+  `docker compose up -d` a secas. Sin esto la cuota sigue activa, pero cuenta a
+  todos los clientes como uno solo (la IP de Traefik).
 - **`API_BIND`** (por defecto `127.0.0.1`): interfaz del host en la que se
   publica `8010`. Traefik alcanza el puerto `8000` del contenedor por la red de
   compose y el smoke test del despliegue usa `localhost`, así que no hace falta
@@ -516,9 +551,19 @@ en modo degradado sin romper el build.
 
 ### Secrets de GitHub
 
-Secrets del repositorio (*Settings → Secrets and variables → Actions*); el job
+Secrets del repositorio (*Settings → Secrets and variables → Actions*). El job
 de despliegue corre en el environment `production`, que GitHub crea en la
-primera ejecución y donde se pueden exigir revisores o limitar las ramas.
+primera ejecución. Dos límites antes de configurarlo:
+
+- **Revisores obligatorios**: en un repositorio privado solo existen con GitHub
+  Enterprise (con Free, Pro o Team, los revisores y el temporizador de espera
+  son exclusivos de los repositorios públicos). Sin ellos no hay aprobación
+  manual del despliegue: lo que lo acota es que solo lo dispara un tag `v*` de
+  este repositorio.
+- **Ramas y tags permitidos**: el despliegue corre por `workflow_run`, que
+  GitHub ejecuta sobre la rama por defecto (`master`) aunque la imagen venga de
+  un tag. Si se limita el environment, tiene que admitir `master`: restringirlo
+  a tags `v*` bloquearía todos los despliegues.
 
 | Secret | Usado por | Descripción |
 |---|---|---|
@@ -547,7 +592,7 @@ ancladas al SHA del commit con la versión en un comentario, y
 | [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | `python-ci` reutilizable: ruff estricto (`src tests scripts training ui space`), mypy, pytest con cobertura mínima del 70 %, pip-audit informativo y build de validación de la imagen (sin push). Job propio: smoke de `eval_retrieval.py --self-test` |
 | [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` y `eval_generation.py` con umbrales (quality gates) en el runner `[self-hosted, gpu]`. Sin ejecución programada: para tenerla hay que registrar ese runner y reactivar el `schedule` comentado en el workflow |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag:<tag>` y `:latest` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK | `deploy-vps` reutilizable: SSH nativo con huella fijada → `compose pull && up -d` de `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` → `/health` con reintentos y rollback a la imagen anterior |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK (solo tags de este repositorio) | de uno en uno y sin volver a un tag anterior; `deploy-vps` reutilizable: SSH nativo con huella fijada → `compose pull && up -d` de `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` → `/health` con reintentos (60 × 5 s) y rollback a la imagen anterior |
 | [`deploy-hf.yml`](.github/workflows/deploy-hf.yml) | tag `v*` / manual | sube `space/` al Space `Jaisato/normarag-demo` |
 
 ## Puntos de extensión
@@ -593,7 +638,7 @@ normarag/
 │   ├── api/                  # app.py (FastAPI+SSE), schemas.py, deps.py, readiness.py, extras.py
 │   └── evaluation/           # retrieval_metrics.py, ragas_suite.py
 ├── training/                 # train_embeddings.py (MNRL), train_reranker.py (stub)
-├── scripts/eval_retrieval.py # gate de CI con umbrales
+├── scripts/eval_retrieval.py # quality gate con umbrales (eval.yml, bajo demanda)
 ├── evals/golden.jsonl        # golden set (10 preguntas reales BOE)
 ├── ui/app.py                 # Gradio contra la API
 ├── space/                    # demo standalone para HF Spaces

@@ -124,7 +124,10 @@ services:
     # registro o namespace (la comparten api, worker y scheduler). IMAGE_TAG es
     # la etiqueta que despliega deploy-vps.yml (la versión del tag, p. ej.
     # v1.2.0) y la que usa su rollback; en local, sin definirla, `latest`, que
-    # es lo que `make up` construye con el build: de arriba.
+    # es lo que `make up` construye con el build: de arriba. En el VPS, `latest`
+    # NO es necesariamente lo desplegado: un `docker compose up -d` a mano sin
+    # IMAGE_TAG recrea los servicios con otra versión (README > Operar a mano en
+    # el VPS).
     image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:${IMAGE_TAG:-latest}
     environment:
       <<: *app-env

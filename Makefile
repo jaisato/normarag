@@ -86,7 +86,7 @@ lint:
 ingest:
 	python -m normarag.ingestion.run --date $(DATE) --source boe
 
-## eval: métricas de recuperación con umbrales (gate de CI)
+## eval: métricas de recuperación con umbrales (quality gate; eval.yml lo ejecuta bajo demanda)
 eval:
 	python scripts/eval_retrieval.py --golden $(GOLDEN)
 
