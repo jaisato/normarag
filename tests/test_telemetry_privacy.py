@@ -273,6 +273,39 @@ def test_un_error_sale_como_su_tipo_sin_mensaje_ni_traza(
     assert "CONFIDENTIAL_PROMPT_SENTINEL" not in span.to_json()
 
 
+def test_el_error_type_de_normarag_y_el_de_fastapi_casan(spans: InMemorySpanExporter) -> None:
+    """El mismo formato en los dos: el nombre a secas en las excepciones de Python
+    y con su módulo en el resto (``json.decoder.JSONDecodeError``)."""
+    from fastapi.telemetry._api import _exception_type
+
+    fallo = json.JSONDecodeError("CENTINELA", "", 0)
+    with pytest.raises(json.JSONDecodeError), observe_span("generation"):
+        raise fallo
+    [span] = spans.get_finished_spans()
+    assert span.attributes["error.type"] == _exception_type(fallo)
+    assert span.attributes["error.type"] == "json.decoder.JSONDecodeError"
+    assert span.status.description == "json.decoder.JSONDecodeError"
+
+
+def test_configure_tracing_avisa_si_ya_hay_un_proveedor_global(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Con opentelemetry-instrument, el proveedor global es el suyo: lo que otras
+    instrumentaciones exporten por él no pasa por el filtro de privacidad."""
+    from opentelemetry import trace
+
+    ajeno = TracerProvider()
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: ajeno)
+    with caplog.at_level(logging.WARNING, logger="normarag.observability"):
+        propio = observability.configure_tracing(Settings(_env_file=None, tracing_enabled=True))
+    assert propio is not None and propio is not ajeno
+    assert observability.active_tracer_provider() is propio
+    assert "Ya hay un proveedor de trazas global" in caplog.text
+    assert "opentelemetry.sdk.trace.TracerProvider" in caplog.text
+    propio.shutdown()
+    ajeno.shutdown()
+
+
 def test_un_str_sin_marcar_sale_como_contenido(spans: InMemorySpanExporter) -> None:
     """Fallar del lado seguro: quien pase un texto sin Content no lo filtra."""
     with observe_span("search", query=PREGUNTA, top_k=3) as span:

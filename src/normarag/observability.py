@@ -217,9 +217,12 @@ def _tracer() -> Tracer:
 def _mark_error(span: Span, exc: BaseException) -> None:
     # El tipo es accionable y de cardinalidad baja; el mensaje y la traza
     # pueden llevar la consulta, un fragmento o la respuesta de un proveedor.
+    # Con el formato de la telemetría nativa de FastAPI (el módulo, salvo en
+    # las de Python), para que el error.type de los spans de las dos case.
     if span.is_recording():
-        span.set_attribute("error.type", type(exc).__name__)
-        span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+        tipo = privacy.error_type(exc)
+        span.set_attribute("error.type", tipo)
+        span.set_status(Status(StatusCode.ERROR, tipo))
 
 
 class SpanRecorder:
@@ -430,8 +433,19 @@ def configure_tracing(
     use_tracer_provider(provider)
     # Global solo si nadie lo fijó antes: así otras instrumentaciones que lo
     # usen exportan por el mismo filtro de privacidad.
-    if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
+    global_provider = trace.get_tracer_provider()
+    if isinstance(global_provider, trace.ProxyTracerProvider):
         trace.set_tracer_provider(provider)
+    elif not isinstance(global_provider, trace.NoOpTracerProvider):
+        logger.warning(
+            "Ya hay un proveedor de trazas global (%s.%s; p. ej. de opentelemetry-instrument): "
+            "los spans de normarag y de FastAPI salen por el de normarag, con el filtro de "
+            "privacidad, pero lo que otras instrumentaciones exporten por el global NO "
+            "pasa por ese filtro. Para que todo pase por él, arranca la API sin la "
+            "autoinstrumentación.",
+            type(global_provider).__module__,
+            type(global_provider).__qualname__,
+        )
     logger.info("Trazas OpenTelemetry activas (OTLP/HTTP, servicio %s)", service_name)
     return provider
 
