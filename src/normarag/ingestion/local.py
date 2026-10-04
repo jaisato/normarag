@@ -25,6 +25,12 @@ sigue enlaces simbólicos a directorios, ignora los ficheros que, resueltos,
 caen fuera de la raíz (un enlace en el buzón no puede traer ficheros de otra
 parte del servidor) y lee cada fichero sin seguir enlaces y comprobando su
 tamaño antes de cargarlo (:func:`read_local_file`).
+
+**Logs**: ni rutas ni nombres de fichero, que en un buzón de documentos suelen
+ser datos personales (``clientes/Ana García/nómina.pdf``). Un fichero aparece
+como su id sin el nombre (``local:1a2b3c4d``, que lo localiza en el registro)
+y una ruta, como su hash (:func:`normarag.privacy.describe_path`). Con
+``NORMARAG_TELEMETRY_CAPTURE_CONTENT``, con la PII básica redactada.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
+from normarag.privacy import capture_content_enabled, describe_path, redact_pii, safe_id
 from normarag.processing.ocr import SUPPORTED_SUFFIXES, InvalidDocumentError
 
 logger = logging.getLogger("normarag.ingestion.local")
@@ -108,6 +115,25 @@ class LocalFile:
         """
         return self.doc_id.removeprefix(f"{SOURCE}:")
 
+    @property
+    def log_label(self) -> str:
+        """Cómo aparece el fichero en logs: ``local:1a2b3c4d (.pdf)``.
+
+        El id sin el nombre (el registro guarda el id completo y el nombre) y la
+        extensión. Con la captura de contenido activa, el id completo y la ruta
+        relativa a la raíz, con la PII básica redactada.
+        """
+        if capture_content_enabled():
+            return f"{redact_pii(self.doc_id)} ({redact_pii(self.relative or self.name)})"
+        return f"{safe_id(self.doc_id)} ({self.suffix or 'sin extensión'})"
+
+    @property
+    def private_strings(self) -> tuple[str, ...]:
+        """Lo que identifica al fichero y no puede salir en una traza de error:
+        su ruta, su ruta relativa, su nombre y su título (y el id completo, que
+        lleva el nombre)."""
+        return (str(self.path), self.relative, self.name, self.title, self.doc_id)
+
 
 def local_doc_id(relative: str | PurePath) -> str:
     """``local:<slug del nombre>-<8 hex del sha256 de la ruta relativa>``.
@@ -129,7 +155,7 @@ def local_doc_id(relative: str | PurePath) -> str:
 
 
 def _log_walk_error(error: OSError) -> None:
-    logger.warning("No se puede recorrer %s: %s", error.filename, error.strerror)
+    logger.warning("No se puede recorrer %s: %s", describe_path(error.filename), error.strerror)
 
 
 def _walk(base: Path, *, recursive: bool) -> Iterator[Path]:
@@ -146,9 +172,9 @@ def _walk(base: Path, *, recursive: bool) -> Iterator[Path]:
             if not resolved.is_relative_to(base):
                 logger.warning(
                     "Se ignora %s: es un enlace a %s, fuera de %s",
-                    printable_name(str(candidate)),
-                    printable_name(str(resolved)),
-                    printable_name(str(base)),
+                    describe_path(candidate),
+                    describe_path(resolved),
+                    describe_path(base),
                 )
                 continue
             # is_file() descarta enlaces rotos, FIFOs y dispositivos.
@@ -181,7 +207,7 @@ def discover_local_files(paths: Iterable[str | Path], *, recursive: bool = True)
                 for path in _walk(base, recursive=recursive)
             ]
             if not candidates:
-                logger.warning("Sin ficheros admitidos en %s", printable_name(str(root)))
+                logger.warning("Sin ficheros admitidos en %s", describe_path(root))
         elif root.is_file():
             if root.suffix.lower() not in SUPPORTED_SUFFIXES:
                 raise ValueError(

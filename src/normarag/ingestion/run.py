@@ -93,6 +93,13 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
     )
+    from normarag.config import get_settings
+    from normarag.observability import configure_privacy
+
+    # Qué pueden llevar los logs (NORMARAG_TELEMETRY_CAPTURE_CONTENT). El
+    # informe que se imprime al final es la salida del comando, no un log: sí
+    # lleva los ids completos.
+    configure_privacy(get_settings())
 
     if args.enqueue:
         from normarag.ingestion.worker import enqueue_ingest

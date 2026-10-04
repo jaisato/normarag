@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from sqlalchemy import DateTime, Integer, String, Text, create_engine, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+from normarag.privacy import capture_content_enabled
+
 STATUS_PENDING = "pending"
 STATUS_PROCESSED = "processed"
 STATUS_ERROR = "error"
@@ -113,7 +115,17 @@ class IngestionRegistry:
         # pool_pre_ping descarta conexiones muertas antes de usarlas: sin él, un
         # reinicio de Postgres deja el pool con conexiones que fallan en la
         # primera consulta de la siguiente ingesta.
-        self._engine = create_engine(dsn, future=True, pool_pre_ping=True)
+        # hide_parameters: el mensaje de un error de SQLAlchemy incluye los
+        # parámetros de la sentencia (el título, que en un fichero local es su
+        # nombre, o un detalle de error con su ruta), y esos errores acaban en
+        # el log de la ingesta y en el del worker. Solo se muestran con la
+        # captura de contenido activa (ver normarag.privacy).
+        self._engine = create_engine(
+            dsn,
+            future=True,
+            pool_pre_ping=True,
+            hide_parameters=not capture_content_enabled(),
+        )
         Base.metadata.create_all(self._engine)
 
     def should_process(

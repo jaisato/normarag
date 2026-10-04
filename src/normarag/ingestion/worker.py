@@ -96,6 +96,26 @@ def ingest_job(
     return report
 
 
+def job_description(
+    source: str, date_iso: str | None, *, query: str | None = None, n_paths: int = 0
+) -> str:
+    """Descripción del job, que el worker de RQ escribe en su log al empezar y
+    al terminar cada uno (y que muestran ``rq info`` y los paneles de RQ).
+
+    Por defecto RQ la compone con la llamada entera, argumentos incluidos: las
+    rutas del buzón de la ingesta local y la consulta de arXiv acababan en el
+    log del worker. Aquí solo van la fuente, el día y cuántas rutas hay.
+    """
+    partes = [f"ingesta {source}"]
+    if date_iso:
+        partes.append(date_iso)
+    if query:
+        partes.append("con consulta")
+    if n_paths:
+        partes.append(f"{n_paths} ruta(s)")
+    return " ".join(partes)
+
+
 def enqueue_ingest(
     source: str,
     *,
@@ -122,7 +142,8 @@ def enqueue_ingest(
     settings = get_settings()
     connection = Redis.from_url(settings.redis_url)
     queue = Queue(QUEUE_NAME, connection=connection)
-    extra: dict[str, object] = {"paths": [str(p) for p in paths]} if paths else {}
+    rutas = [str(p) for p in paths] if paths else []
+    extra: dict[str, object] = {"paths": rutas} if rutas else {}
     job = queue.enqueue(
         ingest_job,
         source,
@@ -134,6 +155,7 @@ def enqueue_ingest(
         **extra,
         job_timeout=3600,
         retry=Retry(max=RETRY_MAX, interval=list(RETRY_INTERVALS_SECONDS)),
+        description=job_description(source, date_iso, query=query, n_paths=len(rutas)),
     )
     logger.info("Job de ingesta encolado: %s (%s)", job.id, source)
     return str(job.id)
@@ -167,11 +189,14 @@ def main() -> None:
     from rq import Queue, Worker
 
     from normarag.config import get_settings
+    from normarag.observability import configure_privacy
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
     )
     settings = get_settings()
+    # Antes del primer job: RQ hace fork por job y el hijo hereda la política.
+    configure_privacy(settings)
     check_ocr(settings)
     connection = Redis.from_url(settings.redis_url)
     worker = Worker([Queue(QUEUE_NAME, connection=connection)], connection=connection)
