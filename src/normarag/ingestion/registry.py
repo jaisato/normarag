@@ -1,8 +1,11 @@
 """Registro de ingesta idempotente en Postgres/SQLite (SQLAlchemy 2.0).
 
-Tabla ``documents``: identificador BOE/arXiv, hash del contenido, estado y
-fechas. Relanzar una ingesta no duplica trabajo: un documento solo se procesa
-si es nuevo, si cambió su hash (consolidación) o si quedó en error.
+Tabla ``documents``: identificador BOE/arXiv/local, hash del contenido,
+estado y fechas. Relanzar una ingesta no duplica trabajo: un documento solo se
+procesa si es nuevo, si cambió su hash (consolidación) o si quedó en error. La
+ingesta local, donde reprocesar cuesta OCR, tampoco vuelve sobre los
+documentos vacíos o rechazados mientras no cambie su huella (contenido +
+configuración de extracción).
 
 Tabla ``ingest_runs``: una fila por (fuente, día) con el estado de la ingesta
 de ese boletín. Es la memoria del planificador: sin ella solo sabía encolar
@@ -14,7 +17,7 @@ no consten como ingeridos.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import DateTime, Integer, String, Text, create_engine, func, select
@@ -30,6 +33,13 @@ STATUS_PARSED = "parsed"
 #: Parseado sin producir ningún chunk (XML que el parser no reconoce). Tampoco es
 #: terminal: antes se contaba como éxito y el documento nunca llegaba al índice.
 STATUS_NO_CONTENT = "sin_contenido"
+#: Fichero local que no se puede leer o que supera los límites de la ingesta
+#: (corrupto, cifrado, no es una imagen, demasiado grande o con demasiadas
+#: páginas). Depende solo del contenido y de la configuración, así que la
+#: ingesta local no vuelve sobre él mientras no cambie ninguno de los dos
+#: (``--force`` lo reintenta igualmente, p. ej. tras subir un límite). Un fallo
+#: ajeno al fichero (Qdrant, embeddings, almacén) sigue siendo ``error``.
+STATUS_REJECTED = "rechazado"
 
 #: Estados de la ingesta de un día (tabla ``ingest_runs``). Solo ``processed``
 #: es terminal; los demás hacen que el planificador vuelva a encolar el día.
@@ -106,17 +116,27 @@ class IngestionRegistry:
         self._engine = create_engine(dsn, future=True, pool_pre_ping=True)
         Base.metadata.create_all(self._engine)
 
-    def should_process(self, doc_id: str, sha256: str) -> bool:
+    def should_process(
+        self,
+        doc_id: str,
+        sha256: str,
+        *,
+        terminal_statuses: Collection[str] = (STATUS_PROCESSED,),
+    ) -> bool:
         """Decide si un documento debe (re)procesarse.
 
         Procesar si: no existe, cambió el hash (consolidación/corrección) o el
-        último intento terminó en error.
+        último intento no terminó en uno de ``terminal_statuses``. Por defecto
+        solo ``processed`` es terminal (BOE y arXiv reintentan errores y
+        documentos vacíos en cada pasada); la ingesta local añade
+        ``sin_contenido`` y ``rechazado``, que con la misma huella darían lo
+        mismo tras repetir el OCR.
         """
         with Session(self._engine) as session:
             record = session.get(DocumentRecord, doc_id)
             if record is None:
                 return True
-            return record.sha256 != sha256 or record.status != STATUS_PROCESSED
+            return record.sha256 != sha256 or record.status not in terminal_statuses
 
     def register_pending(
         self, doc_id: str, *, source: str, sha256: str, title: str = "", published_at: str = ""
@@ -135,13 +155,17 @@ class IngestionRegistry:
             record.error_detail = ""
             session.commit()
 
-    def mark_processed(self, doc_id: str) -> None:
-        """Marca el documento como procesado con éxito **e indexado**."""
-        self._set_status(doc_id, STATUS_PROCESSED, "")
+    def mark_processed(self, doc_id: str, detail: str = "") -> None:
+        """Marca el documento como procesado con éxito **e indexado**.
 
-    def mark_parsed(self, doc_id: str) -> None:
+        ``detail`` guarda un aviso que no impidió indexarlo (p. ej. páginas cuyo
+        OCR agotó su tiempo).
+        """
+        self._set_status(doc_id, STATUS_PROCESSED, detail[:2000])
+
+    def mark_parsed(self, doc_id: str, detail: str = "") -> None:
         """Marca el documento como procesado pero sin indexar (``--skip-index``)."""
-        self._set_status(doc_id, STATUS_PARSED, "")
+        self._set_status(doc_id, STATUS_PARSED, detail[:2000])
 
     def mark_no_content(self, doc_id: str, detail: str = "") -> None:
         """Marca un documento que se parseó sin producir ningún chunk."""
@@ -150,6 +174,10 @@ class IngestionRegistry:
     def mark_error(self, doc_id: str, detail: str) -> None:
         """Marca el documento como fallido, guardando el detalle del error."""
         self._set_status(doc_id, STATUS_ERROR, detail[:2000])
+
+    def mark_rejected(self, doc_id: str, detail: str) -> None:
+        """Marca un fichero local ilegible o fuera de límites, con el motivo."""
+        self._set_status(doc_id, STATUS_REJECTED, detail[:2000])
 
     def _set_status(self, doc_id: str, status: str, detail: str) -> None:
         with Session(self._engine) as session:

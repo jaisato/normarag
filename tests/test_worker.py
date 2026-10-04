@@ -12,8 +12,8 @@ from normarag.ingestion import worker
 from normarag.ingestion.registry import RUN_ERROR, RUN_PROCESSED, IngestionRegistry
 
 
-def test_enqueue_lleva_reintentos_y_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Un fallo transitorio (BOE o Postgres caídos un rato) ya no deja el job en failed."""
+def _cola_falsa(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Sustituye Redis y la cola RQ por dobles que capturan lo encolado."""
     import redis
     import rq
 
@@ -33,6 +33,14 @@ def test_enqueue_lleva_reintentos_y_timeout(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(redis.Redis, "from_url", classmethod(lambda cls, url: object()))
     monkeypatch.setattr(rq, "Queue", FakeQueue)
+    return capturado
+
+
+def test_enqueue_lleva_reintentos_y_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un fallo transitorio (BOE o Postgres caídos un rato) ya no deja el job en failed."""
+    import rq
+
+    capturado = _cola_falsa(monkeypatch)
 
     job_id = worker.enqueue_ingest("boe", date_iso="2026-08-20", sections=["1", "3"])
 
@@ -41,10 +49,24 @@ def test_enqueue_lleva_reintentos_y_timeout(monkeypatch: pytest.MonkeyPatch) -> 
     assert capturado["f"] is worker.ingest_job
     assert capturado["args"] == ("boe", "2026-08-20", None, ["1", "3"], None, False)
     assert capturado["kwargs"]["job_timeout"] == 3600
+    assert "paths" not in capturado["kwargs"], "un job del BOE no cambia de forma"
     retry = capturado["kwargs"]["retry"]
     assert isinstance(retry, rq.Retry)
     assert retry.max == 3
     assert retry.intervals == [60, 300, 900]
+
+
+def test_enqueue_local_envia_las_rutas_como_argumento_con_nombre(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Las rutas viajan aparte y solo cuando las hay: un worker anterior sigue
+    entendiendo los jobs del BOE, y el de ``local`` las recibe por su nombre."""
+    capturado = _cola_falsa(monkeypatch)
+
+    worker.enqueue_ingest("local", paths=[Path("/app/data/inbox"), "/app/data/otro.pdf"])
+
+    assert capturado["args"] == ("local", None, None, None, None, False)
+    assert capturado["kwargs"]["paths"] == ["/app/data/inbox", "/app/data/otro.pdf"]
 
 
 @pytest.fixture()
@@ -129,6 +151,17 @@ def test_las_ingestas_sin_dia_no_se_anotan(
     assert registro.last_successful_run_date("boe") is None
 
 
+def test_el_job_local_entrega_las_rutas_al_pipeline(
+    monkeypatch: pytest.MonkeyPatch, registro: IngestionRegistry
+) -> None:
+    informe = {"source": "local", "processed": 1, "errors": 0}
+    llamadas = _pipeline_falso(monkeypatch, informe)
+    assert worker.ingest_job("local", paths=["/app/data/inbox"]) == informe
+    assert llamadas[0][0] == "local"
+    assert llamadas[0][2]["paths"] == ["/app/data/inbox"]
+    assert registro.last_successful_run_date("local") is None, "sin día, nada que anotar"
+
+
 def test_un_registro_inaccesible_no_altera_el_resultado_del_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -137,3 +170,51 @@ def test_un_registro_inaccesible_no_altera_el_resultado_del_job(
     informe = {"source": "boe", "processed": 1, "errors": 0}
     _pipeline_falso(monkeypatch, informe)
     assert worker.ingest_job("boe", "2026-08-20") == informe
+
+
+# --- comprobación del OCR al arrancar el worker ------------------------------------
+
+
+def _ocr_settings(**kwargs: object):
+    from normarag.config import Settings
+
+    return Settings(_env_file=None, **kwargs)
+
+
+def test_el_worker_no_arranca_con_ocr_activo_sin_tesseract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """En la imagen (REQUIRE_EXTRAS=true) un OCR configurado e imposible es un
+    fallo de arranque del worker, no un error en cada documento."""
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: None)
+    with pytest.raises(ocr.OcrUnavailableError, match="binario tesseract"):
+        worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=True))
+
+
+def test_en_desarrollo_el_worker_solo_avisa(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: None)
+    with caplog.at_level("WARNING", logger="normarag.ingestion.worker"):
+        worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=False))
+    assert "binario tesseract" in caplog.text
+
+
+def test_con_el_ocr_apagado_el_worker_no_exige_nada(monkeypatch: pytest.MonkeyPatch) -> None:
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: None)
+    worker.check_ocr(_ocr_settings(require_extras=True))
+
+
+def test_el_worker_comprueba_tambien_el_idioma(monkeypatch: pytest.MonkeyPatch) -> None:
+    from normarag.processing import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(ocr, "tesseract_languages", lambda command="tesseract": {"eng", "osd"})
+    with pytest.raises(ocr.OcrUnavailableError, match="tesseract-ocr-spa"):
+        worker.check_ocr(_ocr_settings(ocr_enabled=True, require_extras=True))

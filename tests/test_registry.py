@@ -34,6 +34,30 @@ def test_error_permite_reproceso(tmp_path: Path) -> None:
     assert counts.get("error") == 1
 
 
+def test_los_estados_terminales_son_configurables(tmp_path: Path) -> None:
+    """La ingesta local no repite el OCR de un documento vacío o rechazado con la
+    misma huella; el BOE sigue reintentándolo todo salvo lo procesado."""
+    registry = _registry(tmp_path)
+    locales = ("processed", "sin_contenido", "rechazado")
+    for doc_id, marcar in (
+        ("local:vacio-00000001", lambda d: registry.mark_no_content(d, "sin texto")),
+        ("local:roto-00000002", lambda d: registry.mark_rejected(d, "PDF ilegible")),
+    ):
+        registry.register_pending(doc_id, source="local", sha256="b" * 64)
+        marcar(doc_id)
+        assert registry.should_process(doc_id, "b" * 64) is True  # semántica del BOE
+        assert registry.should_process(doc_id, "b" * 64, terminal_statuses=locales) is False
+        assert registry.should_process(doc_id, "c" * 64, terminal_statuses=locales) is True
+    assert registry.counts_by_status() == {"sin_contenido": 1, "rechazado": 1}
+
+
+def test_un_aviso_se_guarda_aunque_el_documento_se_procese(tmp_path: Path) -> None:
+    registry = _registry(tmp_path)
+    registry.register_pending("local:x-00000003", source="local", sha256="d" * 64)
+    registry.mark_processed("local:x-00000003", "OCR sin terminar en la página 2")
+    assert registry.should_process("local:x-00000003", "d" * 64) is False
+
+
 # --- ingesta programada por día (tabla ingest_runs) --------------------------
 
 

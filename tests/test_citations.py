@@ -7,7 +7,9 @@ from typing import Any
 import pytest
 
 from normarag.generation.citations import (
+    Citation,
     article_base,
+    canonical_doc_id,
     extract_and_verify,
     extract_citations,
     normalize_article,
@@ -155,3 +157,45 @@ def test_verificacion_sin_chunks_no_verifica_nada() -> None:
 def test_url_oficial_derivada_del_doc_id() -> None:
     citations = extract_citations("[BOE-A-2015-10565, art. 21]")
     assert citations[0].url_oficial.endswith("id=BOE-A-2015-10565")
+
+
+# --- documentos de la ingesta local ----------------------------------------------
+
+
+def test_extrae_citas_de_documentos_locales() -> None:
+    texto = (
+        "Vigencia de dos años [LOCAL:Convenio-2024-1a2b3c4d, art. 3] y prórroga "
+        "[local:informe-9f8e7d6c, pág. 3]; también [local:informe-9f8e7d6c, página 4]."
+    )
+    assert [(c.doc_id, c.articulo) for c in extract_citations(texto)] == [
+        ("local:convenio-2024-1a2b3c4d", "3"),
+        ("local:informe-9f8e7d6c", "pág. 3"),
+        ("local:informe-9f8e7d6c", "pág. 4"),
+    ]
+
+
+def test_las_citas_locales_se_verifican_por_articulo_y_por_pagina() -> None:
+    chunks = [
+        _chunk("local:convenio-2024-1a2b3c4d", "Artículo 3"),
+        _chunk("local:informe-9f8e7d6c", "Página 3"),
+    ]
+    citas = extract_citations(
+        "[local:convenio-2024-1a2b3c4d, art. 3] [local:informe-9f8e7d6c, pág. 3] "
+        "[local:informe-9f8e7d6c, pág. 30] [local:otro-00000000, art. 3]"
+    )
+    assert [c.verificada for c in verify_citations(citas, chunks)] == [True, True, False, False]
+
+
+def test_una_cita_local_no_tiene_url_del_boe() -> None:
+    assert Citation(doc_id="local:informe-9f8e7d6c").url_oficial == ""
+    assert canonical_doc_id(" local:Informe-9F8E7D6C ") == "local:informe-9f8e7d6c"
+    assert canonical_doc_id("boe-a-2015-10565") == "BOE-A-2015-10565"
+
+
+@pytest.mark.parametrize(
+    ("entrada", "esperado"),
+    [("Página 3", "pagina 3"), ("pág. 3", "pagina 3"), ("pag 12", "pagina 12")],
+)
+def test_normaliza_las_paginas_sin_colapsarlas(entrada: str, esperado: str) -> None:
+    assert normalize_article(entrada) == esperado
+    assert article_base(esperado) == esperado, "la página 3 no es la página 30"

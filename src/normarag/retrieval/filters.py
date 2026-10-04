@@ -13,8 +13,8 @@ if TYPE_CHECKING:  # Evita importar qdrant en módulos que solo usan el dataclas
 class RetrievalFilters:
     """Filtros soportados en /search y /ask (todos opcionales, se combinan en AND)."""
 
-    fuente: str | None = None  #: "boe" | "arxiv"
-    tipo_norma: str | None = None  #: "legislacion" | "articulo_cientifico"
+    fuente: str | None = None  #: "boe" | "arxiv" | "local"
+    tipo_norma: str | None = None  #: "legislacion" | "articulo_cientifico" | "documento"
     rango: str | None = None  #: "Ley", "Real Decreto"...
     fecha_desde: str | None = None  #: ISO AAAA-MM-DD (inclusive)
     fecha_hasta: str | None = None  #: ISO AAAA-MM-DD (inclusive)

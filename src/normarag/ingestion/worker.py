@@ -11,6 +11,10 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from normarag.config import Settings
 
 QUEUE_NAME = "normarag-ingest"
 #: Reintentos de un job que revienta (BOE o Postgres caídos un rato). Los
@@ -50,6 +54,7 @@ def ingest_job(
     sections: list[str] | None = None,
     max_docs: int | None = None,
     skip_index: bool = False,
+    paths: list[str] | None = None,
 ) -> dict[str, object]:
     """Función ejecutada por el worker RQ (importable por ruta punteada).
 
@@ -70,6 +75,7 @@ def ingest_job(
             sections=sections,
             max_docs=max_docs,
             skip_index=skip_index,
+            paths=paths,
         )
     except Exception as exc:
         _record_run(source, date_iso, RUN_ERROR, detail=f"{type(exc).__name__}: {exc}")
@@ -98,8 +104,16 @@ def enqueue_ingest(
     sections: Iterable[str] | None = None,
     max_docs: int | None = None,
     skip_index: bool = False,
+    paths: Iterable[str] | None = None,
 ) -> str:
-    """Encola un trabajo de ingesta en RQ y devuelve el id del job."""
+    """Encola un trabajo de ingesta en RQ y devuelve el id del job.
+
+    ``paths`` (fuente ``local``) son rutas **del worker**: en compose, api y
+    worker comparten el volumen ``/app/data``, así que un buzón como
+    ``/app/data/inbox`` vale para los dos. Viaja como argumento con nombre y
+    solo cuando hay rutas, para que un worker con la versión anterior siga
+    entendiendo los jobs del BOE.
+    """
     from redis import Redis
     from rq import Queue, Retry
 
@@ -108,6 +122,7 @@ def enqueue_ingest(
     settings = get_settings()
     connection = Redis.from_url(settings.redis_url)
     queue = Queue(QUEUE_NAME, connection=connection)
+    extra: dict[str, object] = {"paths": [str(p) for p in paths]} if paths else {}
     job = queue.enqueue(
         ingest_job,
         source,
@@ -116,11 +131,34 @@ def enqueue_ingest(
         list(sections) if sections else None,
         max_docs,
         skip_index,
+        **extra,
         job_timeout=3600,
         retry=Retry(max=RETRY_MAX, interval=list(RETRY_INTERVALS_SECONDS)),
     )
     logger.info("Job de ingesta encolado: %s (%s)", job.id, source)
     return str(job.id)
+
+
+def check_ocr(settings: Settings) -> None:
+    """Comprueba al arrancar que el OCR configurado puede funcionar aquí.
+
+    Es el worker, y no la API, quien reconoce documentos (jobs de ``--source
+    local``). Con ``NORMARAG_REQUIRE_EXTRAS=true`` (la imagen Docker), si el OCR
+    está activo y falta el grupo ``ocr``, el binario o alguno de sus idiomas,
+    el worker no arranca y el mensaje dice qué falta; en desarrollo, solo avisa.
+    Con el OCR apagado no se exige nada.
+
+    Raises:
+        OcrUnavailableError: si falta algo y ``require_extras`` está activo.
+    """
+    from normarag.processing.ocr import OcrUnavailableError, ensure_ocr_available
+
+    try:
+        ensure_ocr_available(settings)
+    except OcrUnavailableError as exc:
+        if settings.require_extras:
+            raise
+        logger.warning("%s", exc)
 
 
 def main() -> None:
@@ -134,6 +172,7 @@ def main() -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s :: %(message)s"
     )
     settings = get_settings()
+    check_ocr(settings)
     connection = Redis.from_url(settings.redis_url)
     worker = Worker([Queue(QUEUE_NAME, connection=connection)], connection=connection)
     logger.info("Worker RQ escuchando la cola '%s'", QUEUE_NAME)

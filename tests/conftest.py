@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,79 @@ import pytest
 from normarag.processing.parser import ParsedDocument, parse_boe_document
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+#: Constructor de PDF para los tests de la ingesta local.
+PdfBuilder = Callable[[Sequence[Sequence[str]]], bytes]
+
+
+def _pdf_string(text: str) -> bytes:
+    """Cadena literal PDF en WinAnsiEncoding (cp1252), con los escapes obligatorios."""
+    raw = text.encode("cp1252")
+    return b"(" + raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)") + b")"
+
+
+def build_pdf(
+    pages: Sequence[Sequence[str]], *, media_box: tuple[int, int] = (595, 842)
+) -> bytes:
+    """PDF 1.4 mínimo y válido (xref correcta) con una página por elemento.
+
+    Cada página es una secuencia de líneas de texto en Helvetica; una secuencia
+    vacía produce una página **sin capa de texto**, que es como se ve un escaneo
+    para pypdfium2. ``media_box`` es el tamaño de página en puntos (A4 por
+    defecto). Se escribe a mano para no añadir una dependencia de escritura de
+    PDF solo para la suite.
+    """
+    objects: list[bytes] = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    font = add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+    )
+    # Cada página son dos objetos (contenido + página); el nodo /Pages va detrás.
+    pages_id = len(objects) + 1 + 2 * len(pages)
+    page_ids: list[int] = []
+    for lines in pages:
+        stream = b""
+        if lines:
+            ops = [b"BT /F1 12 Tf 72 760 Td 14 TL"]
+            ops.extend(_pdf_string(line) + b" Tj T*" for line in lines)
+            ops.append(b"ET")
+            stream = b"\n".join(ops)
+        content = add(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
+        page_ids.append(
+            add(
+                b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] "
+                b"/Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>"
+                % (pages_id, media_box[0], media_box[1], font, content)
+            )
+        )
+    kids = b" ".join(b"%d 0 R" % page_id for page_id in page_ids)
+    assert add(b"<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(page_ids))) == pages_id
+    catalog = add(b"<< /Type /Catalog /Pages %d 0 R >>" % pages_id)
+
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(out.tell())
+        out.write(b"%d 0 obj\n%s\nendobj\n" % (number, body))
+    xref = out.tell()
+    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    out.writelines(b"%010d 00000 n \n" % offset for offset in offsets)
+    out.write(
+        b"trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+        % (len(objects) + 1, catalog, xref)
+    )
+    return out.getvalue()
+
+
+@pytest.fixture(scope="session")
+def pdf_builder() -> PdfBuilder:
+    """Constructor de PDF mínimos: ``pdf_builder([["línea 1", "línea 2"], []])``."""
+    return build_pdf
 
 
 @pytest.fixture(autouse=True)

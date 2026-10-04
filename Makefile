@@ -1,8 +1,9 @@
 # NormaRAG — atajos de desarrollo (ejecutar desde WSL2/Linux).
-.PHONY: install install-rerank up down test lint ingest eval demo clean secrets rotate-secrets
+.PHONY: install install-rerank install-ocr up down test lint ingest ingest-local eval demo clean secrets rotate-secrets
 
 DATE ?= $(shell date +%F)
 GOLDEN ?= evals/golden.jsonl
+INBOX ?= data/inbox
 
 ## install: entorno editable con dev + embeddings CPU (sin torch)
 ## El reranker vive en el grupo "rerank" (arrastra torch): sin él la API degrada
@@ -13,6 +14,11 @@ install:
 ## install-rerank: añade el reranker cross-encoder (descarga torch, ~2 GB)
 install-rerank:
 	pip install -e ".[dev,embed-cpu,rerank]"
+
+## install-ocr: añade la lectura de PDF e imágenes locales (pypdfium2 + Pillow).
+## El motor OCR es el binario del sistema: apt-get install tesseract-ocr tesseract-ocr-spa
+install-ocr:
+	pip install -e ".[dev,embed-cpu,ocr]"
 
 ## secrets: genera un .env con credenciales aleatorias (no sobrescribe uno existente)
 secrets:
@@ -85,6 +91,11 @@ lint:
 ## ingest: ingesta del BOE del día DATE (make ingest DATE=2026-07-30)
 ingest:
 	python -m normarag.ingestion.run --date $(DATE) --source boe
+
+## ingest-local: PDF e imágenes de INBOX (make ingest-local INBOX=data/inbox).
+## Los escaneos pasan por el OCR solo con NORMARAG_OCR_ENABLED=true.
+ingest-local:
+	python -m normarag.ingestion.run --source local --path $(INBOX)
 
 ## eval: métricas de recuperación con umbrales (quality gate; eval.yml lo ejecuta bajo demanda)
 eval:

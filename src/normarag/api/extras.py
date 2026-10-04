@@ -14,6 +14,10 @@ Con ``NORMARAG_REQUIRE_EXTRAS=true`` (activo en la imagen Docker) una
 capacidad que la configuración da por activa y cuyo grupo no está instalado es
 un error de arranque, no un aviso. El desarrollo local (``pip install
 -e ".[dev]"``) no lo activa y conserva la degradación elegante.
+
+El OCR no se comprueba aquí: la API no reconoce documentos, y exigirle el
+binario de Tesseract la tumbaba por una capacidad que no usa. Lo comprueba el
+worker al arrancar (``ingestion/worker.py``), idioma incluido.
 """
 
 from __future__ import annotations

@@ -34,6 +34,21 @@ def test_citation_label_usa_el_formato_del_contrato() -> None:
     assert citation_label("Artículo 21") == "art. 21"
     assert citation_label("Artículo 14 bis") == "art. 14 bis"
     assert citation_label("") == ""
+    # Unidad de un documento local sin articulado.
+    assert citation_label("Página 3") == "pág. 3"
+
+
+def test_el_bloque_de_un_documento_local_se_cita_y_se_verifica() -> None:
+    """Lo que el modelo ve en la cabecera del fragmento es lo que el extractor lee."""
+    from normarag.generation.citations import extract_and_verify
+
+    chunk = _chunk(doc_id="local:informe-9f8e7d6c", articulo="Página 3")
+    chunk.payload["url_oficial"] = ""
+    bloque = format_chunk_block(chunk)
+    assert "[local:informe-9f8e7d6c, pág. 3]" in bloque
+    (cita,) = extract_and_verify(bloque, [chunk])
+    assert (cita.doc_id, cita.articulo) == ("local:informe-9f8e7d6c", "pág. 3")
+    assert cita.verificada is True
 
 
 def test_el_bloque_muestra_el_formato_que_exige_el_prompt() -> None:

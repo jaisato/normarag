@@ -8,6 +8,12 @@ El proyecto promete citación verificable, y eso son dos cosas distintas:
 Sin el paso 2, una alucinación del modelo (``[BOE-A-2015-99999, art. 300]``)
 sale de la API con una URL de boe.es construida a partir del identificador
 inventado, indistinguible de una cita real.
+
+Los documentos de la ingesta local se citan igual, con su identificador:
+``[local:convenio-colectivo-1a2b3c4d, art. 14]`` o, si no tienen articulado,
+``[local:informe-9f8e7d6c, pág. 3]`` (cada página es su unidad citable). Sin
+esto, ninguna respuesta sobre ellos llegaba a ``grounded``: el extractor solo
+reconocía identificadores ``BOE-A-``.
 """
 
 from __future__ import annotations
@@ -29,16 +35,40 @@ from typing import Any, Protocol
 #: ponía delante del modelo en cada bloque.
 _ARTICLE_PREFIX = r"(?:arts?\b\.?|art[íi]culos?\b)"
 
-#: [BOE-A-2015-10565] o [BOE-A-2015-10565, art. 21] (también "arts." y bis/ter).
+#: Prefijo de página ("pág.", "pag.", "página") de los documentos sin articulado.
+_PAGE_PREFIX = r"(?:p[áa]gs?\b\.?|p[áa]ginas?\b)"
+#: Identificadores citables: BOE (``BOE-A-2015-10565``) e ingesta local
+#: (``local:<slug>-<8 hex>``, ver ``ingestion/local.py``).
+_DOC_ID = r"BOE-A-\d{4}-\d+|local:[a-z0-9][a-z0-9-]*"
+
+#: [BOE-A-2015-10565] o [BOE-A-2015-10565, art. 21] (también "arts." y bis/ter),
+#: y lo mismo con un identificador local o con "pág. N" en lugar del artículo.
+#: Grupos: 1, identificador; 2, artículo; 3, página.
 CITATION_RE = re.compile(
-    r"\[(BOE-A-\d{4}-\d+)"
-    rf"(?:\s*,\s*{_ARTICLE_PREFIX}\s*([^\]]+?))?"
+    rf"\[({_DOC_ID})"
+    rf"(?:\s*,\s*(?:{_ARTICLE_PREFIX}\s*([^\]]+?)|{_PAGE_PREFIX}\s*(\d+)))?"
     r"\s*\]",
     re.IGNORECASE,
 )
 
 #: Número/ordinal dentro de una etiqueta de artículo ("Artículo 14 bis" -> "14 bis").
 _ARTICLE_NUMBER_RE = re.compile(rf"^\s*{_ARTICLE_PREFIX}\s*", re.IGNORECASE)
+#: Etiqueta de página: "Página 3" (payload) o "pág. 3" (cita).
+_PAGE_LABEL_RE = re.compile(rf"^\s*{_PAGE_PREFIX}\s*(\d+)\s*$", re.IGNORECASE)
+#: Forma normalizada de una página, para comparar la cita con el payload.
+_PAGE_KEY = "pagina"
+
+
+def canonical_doc_id(doc_id: str) -> str:
+    """Identificador en su forma canónica: BOE en mayúsculas, local en minúsculas.
+
+    Los ids del BOE se escriben en mayúsculas y los locales en minúsculas (así
+    los genera la ingesta); el modelo puede citar con otra caja.
+    """
+    doc_id = doc_id.strip()
+    if doc_id.lower().startswith("local:"):
+        return doc_id.lower()
+    return doc_id.upper()
 
 
 class _ChunkLike(Protocol):
@@ -59,7 +89,9 @@ class Citation:
 
     @property
     def url_oficial(self) -> str:
-        """URL oficial del documento en boe.es."""
+        """URL oficial del documento en boe.es (vacía para un documento local)."""
+        if self.doc_id.startswith("local:"):
+            return ""
         return f"https://www.boe.es/diario_boe/txt.php?id={self.doc_id}"
 
 
@@ -79,11 +111,14 @@ def article_base(normalized: str) -> str:
     el subapartado vive dentro del artículo recuperado.
 
     ``"21 3"`` -> ``"21"``; ``"47 1 a"`` -> ``"47"``; ``"14 bis"`` -> ``"14 bis"``
-    (bis/ter... son artículos distintos y se conservan).
+    (bis/ter... son artículos distintos y se conservan); ``"pagina 3"`` ->
+    ``"pagina 3"`` (cada página es una unidad distinta).
     """
     tokens = normalized.split()
     if not tokens:
         return ""
+    if tokens[0] == _PAGE_KEY:
+        return " ".join(tokens[:2])
     base = [tokens[0]]
     if len(tokens) > 1 and tokens[1] in _LATIN_ORDINALS:
         base.append(tokens[1])
@@ -96,10 +131,14 @@ def normalize_article(label: str | None) -> str:
     El payload guarda la etiqueta completa (``"Artículo 21"``) y la cita extrae
     solo el número (``"21"``); sin normalizar, ninguna comparación cuadra.
 
-    ``"Artículo 21"``, ``"art. 21"`` y ``"21"`` dan todos ``"21"``.
+    ``"Artículo 21"``, ``"art. 21"`` y ``"21"`` dan todos ``"21"``; ``"Página 3"``
+    y ``"pág. 3"``, ``"pagina 3"``.
     """
     if not label:
         return ""
+    page = _PAGE_LABEL_RE.match(label)
+    if page:
+        return f"{_PAGE_KEY} {int(page.group(1))}"
     text = _ARTICLE_NUMBER_RE.sub("", label.strip(), count=1)
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
@@ -114,8 +153,11 @@ def extract_citations(text: str) -> list[Citation]:
     seen: set[tuple[str, str | None]] = set()
     citations: list[Citation] = []
     for match in CITATION_RE.finditer(text):
-        doc_id = match.group(1).upper()
-        articulo = match.group(2).strip() if match.group(2) else None
+        doc_id = canonical_doc_id(match.group(1))
+        if match.group(3):
+            articulo: str | None = f"pág. {int(match.group(3))}"
+        else:
+            articulo = match.group(2).strip() if match.group(2) else None
         key = (doc_id, articulo)
         if key in seen:
             continue
@@ -129,7 +171,7 @@ def _evidence_index(chunks: Iterable[_ChunkLike]) -> dict[str, set[str]]:
     index: dict[str, set[str]] = {}
     for chunk in chunks:
         payload = chunk.payload or {}
-        doc_id = str(payload.get("doc_id", "")).upper()
+        doc_id = canonical_doc_id(str(payload.get("doc_id", "")))
         if not doc_id:
             continue
         index.setdefault(doc_id, set()).add(
