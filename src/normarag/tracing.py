@@ -258,7 +258,9 @@ def sanitize_span(span: ReadableSpan) -> ReadableSpan:
     del operador y sale tal cual.
     """
     events = [
-        Event(event.name, clean_attributes(event.attributes), event.timestamp)
+        # Mismo caso que ``attributes`` abajo: clean_attributes solo filtra
+        # claves de un mapeo que ya cumplía el tipo de atributos de OTel.
+        Event(event.name, clean_attributes(event.attributes), event.timestamp)  # type: ignore[arg-type]
         for event in span.events
         if _event_allowed(event.name)
     ]
