@@ -134,6 +134,23 @@ def get_ingest_runner(settings: Annotated[Settings, Depends(get_settings)]) -> I
     return DefaultIngestRunner(settings)
 
 
+def _api_key_matches(received: str, expected: str) -> bool:
+    """Compara la cabecera recibida con la clave configurada, como bytes.
+
+    ``compare_digest`` con dos ``str`` lanza ``TypeError`` si alguno no es ASCII:
+    una cabecera con un byte no ASCII (Starlette las decodifica como latin-1)
+    acababa en un 500 en vez de un 401, y una clave configurada con una ñ
+    rompía todas las peticiones. Los bytes de la cabecera se recuperan con
+    latin-1 y se comparan con la clave en UTF-8, que es como la envían curl,
+    httpx y los navegadores.
+    """
+    try:
+        raw = received.encode("latin-1")
+    except UnicodeEncodeError:  # pragma: no cover - Starlette solo produce latin-1
+        return False
+    return secrets.compare_digest(raw, expected.encode("utf-8"))
+
+
 def require_admin_key(
     settings: Annotated[Settings, Depends(get_settings)],
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
@@ -146,7 +163,7 @@ def require_admin_key(
         )
     # compare_digest evita filtrar la clave por el tiempo de comparación: `!=`
     # corta en el primer byte distinto y permite adivinarla carácter a carácter.
-    if not secrets.compare_digest(x_api_key or "", settings.admin_api_key):
+    if not _api_key_matches(x_api_key or "", settings.admin_api_key):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="API key inválida o ausente"
         )
