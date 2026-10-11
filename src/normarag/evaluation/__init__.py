@@ -1,1 +1,1 @@
-"""Evaluación: métricas de recuperación puras (gate CI) y suite RAGAS (nightly)."""
+"""Evaluación: métricas de recuperación puras (quality gate) y suite RAGAS, ambas bajo demanda."""

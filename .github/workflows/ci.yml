@@ -1,8 +1,12 @@
-# CI en cada push/PR: lint estricto (ruff), tipos, tests con cobertura y el
-# smoke de las métricas de evaluación.
+# CI en cada push a master y en cada PR. La parte Python (ruff, mypy, pytest con
+# cobertura mínima, pip-audit y build de validación de la imagen) la ejecuta el
+# workflow reutilizable de jaisato/.github; aquí solo queda lo propio de este
+# repositorio, que ningún reutilizable cubre: el smoke del gate de evaluación y
+# la imagen con OCR (EXTRAS con "ocr") probada con tesseract de verdad.
 name: ci
 
-# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan.
+# Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan. Un
+# workflow llamado no puede ampliar lo que se le concede aquí.
 permissions:
   contents: read
 
@@ -12,12 +16,42 @@ on:
   pull_request:
 
 jobs:
-  quality:
+  python:
+    name: Python
+    uses: jaisato/.github/.github/workflows/python-ci.yml@main
+    with:
+      python-versions: '["3.12"]'
+      install-command: pip install -e ".[dev]"
+      # ui/ y space/ se despliegan (Gradio y el Space público) y quedaban fuera
+      # de todas las comprobaciones.
+      ruff-paths: src tests scripts training ui space
+      # `ruff format --check` nunca se ha exigido y hoy no pasa (30 ficheros):
+      # se activará cuando el repositorio se formatee en un cambio propio.
+      ruff-format: false
+      run-mypy: true
+      mypy-paths: src
+      # Umbral por debajo de la cobertura actual (77 % con ramas): un cambio
+      # no puede hundirla sin que el CI avise. Subirlo cuando crezca.
+      coverage-min: 70
+      coverage-source: normarag
+      extra-test-args: -q
+      # Informativo (pip-audit-strict=false): una CVE sin parche aguas arriba
+      # no bloquea el CI, pero queda visible en el job.
+      run-pip-audit: true
+      # Construye la imagen de producción sin publicarla, con la misma caché de
+      # capas en GHA que docker.yml: un Dockerfile roto se ve en la PR, no al
+      # etiquetar la release.
+      docker-build: true
+
+  eval-smoke:
+    name: Smoke del gate de evaluación
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
@@ -25,26 +59,42 @@ jobs:
       - name: Instalar dependencias (core + dev)
         run: pip install -e ".[dev]"
 
-      # ui/ y space/ se despliegan (Gradio y el Space público) y quedaban fuera
-      # de todas las comprobaciones.
-      - name: Ruff (lint estricto)
-        run: ruff check src tests scripts training ui space
-
-      - name: Mypy
-        run: mypy src
-
-      - name: Pytest con cobertura
-        run: pytest -q --cov=normarag --cov-report=term-missing --cov-report=xml
-
       # El self-test verifica el cableado de las métricas sin necesitar Qdrant.
-      # Existía desde el principio y ningún workflow lo ejecutaba.
       - name: Smoke del gate de evaluación
         run: python scripts/eval_retrieval.py --self-test
 
-      - name: Publicar cobertura como artefacto
-        uses: actions/upload-artifact@v4
-        if: always()
+  # El build del reutilizable usa el EXTRAS por defecto, sin "ocr": la rama del
+  # Dockerfile que instala tesseract (y su apt-get condicional) no la ejercitaba
+  # nadie, y el CI no tiene tesseract para los tests. Aquí se construye la
+  # variante que el README indica para la ingesta local y se pasa un smoke con
+  # el binario real dentro de la imagen.
+  docker-ocr:
+    name: Imagen con OCR (tesseract real)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: coverage
-          path: coverage.xml
-          if-no-files-found: ignore
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: normarag-ocr:ci
+          # El conjunto de producción más "ocr", con un espacio a propósito: el
+          # Dockerfile tiene que tolerarlo (con "rerank, ocr" el case del
+          # apt-get no casaba y la imagen salía sin tesseract).
+          build-args: |
+            EXTRAS=embed-cpu,ratelimit,obs,rerank, ocr
+          # Caché propia: la del build por defecto es otra variante y se
+          # pisarían en cada ejecución.
+          cache-from: type=gha,scope=docker-ocr
+          cache-to: type=gha,mode=max,scope=docker-ocr
+
+      # La comprobación de arranque del worker (grupo, binario e idioma) y el
+      # OCR de una imagen y de un PDF escaneado con tesseract dentro de la imagen.
+      - name: Smoke del OCR dentro de la imagen
+        run: docker run --rm normarag-ocr:ci python scripts/ocr_smoke.py

@@ -202,6 +202,64 @@ def test_ask_articulo_correcto_pero_documento_no_recuperado(settings: Settings) 
     assert body["grounded"] is False
 
 
+def test_ask_sobre_documentos_locales_queda_fundamentada(settings: Settings) -> None:
+    """Regresión: ``/ask`` nunca marcaba ``grounded`` las respuestas sobre
+    documentos de la ingesta local, porque el extractor de citas solo
+    reconocía identificadores ``BOE-A-``."""
+
+    def _local(doc_id: str, articulo: str) -> RetrievedChunk:
+        return RetrievedChunk(
+            id=f"id-{articulo}",
+            score=0.9,
+            payload={
+                "texto": "El convenio tendrá una vigencia de dos años.",
+                "doc_id": doc_id,
+                "parent_id": f"{doc_id}#x",
+                "articulo": articulo,
+                "titulo_norma": "Documento local",
+                "url_oficial": "",
+                "fuente": "local",
+            },
+        )
+
+    class CitaLocales:
+        def answer(self, question, chunks) -> str:
+            return (
+                "Dos años [local:Convenio-2024-1a2b3c4d, art. 3], prorrogables "
+                "[local:informe-9f8e7d6c, pág. 3]."
+            )
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield "irrelevante"
+
+    chunks = [
+        _local("local:convenio-2024-1a2b3c4d", "Artículo 3"),
+        _local("local:informe-9f8e7d6c", "Página 3"),
+    ]
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever(chunks)
+    app.dependency_overrides[get_generator] = lambda: CitaLocales()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿Cuánto dura el convenio?"}).json()
+
+    assert body["grounded"] is True
+    assert body["citations"] == [
+        {
+            "doc_id": "local:convenio-2024-1a2b3c4d",
+            "articulo": "3",
+            "url_oficial": "",
+            "verificada": True,
+        },
+        {
+            "doc_id": "local:informe-9f8e7d6c",
+            "articulo": "pág. 3",
+            "url_oficial": "",
+            "verificada": True,
+        },
+    ]
+
+
 def test_ask_sin_evidencia(settings: Settings) -> None:
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: settings

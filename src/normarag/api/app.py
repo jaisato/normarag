@@ -8,23 +8,28 @@ Endpoints:
 * ``POST /ask/stream``    — ídem en streaming SSE.
 * ``POST /admin/ingest``  — dispara/encola una ingesta (protegido por API key).
 
-Arranque local: ``uvicorn normarag.api.app:app --port 8010``.
+Arranque local: ``uvicorn normarag.api.app:app --port 8010 --ws none`` (la API no
+usa WebSocket: sin ``--ws none``, uvicorn acepta el handshake y lo registra).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from fastapi.telemetry import TelemetryConfig
+from opentelemetry import propagate, trace
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from normarag import __version__
+from normarag import __version__, observability, privacy
 from normarag.api import deps, ratelimit
 from normarag.api.deps import (
     GeneratorLike,
@@ -54,10 +59,182 @@ from normarag.generation.cache import AnswerCache
 from normarag.generation.citations import extract_and_verify
 from normarag.generation.grounding import answer_is_abstention, is_grounded
 from normarag.generation.prompts import NO_EVIDENCE_ANSWER
-from normarag.observability import observe_span, setup_metrics, trace_event
+from normarag.observability import Content, Ids, Label, observe_span, setup_metrics, trace_event
 from normarag.retrieval.hybrid import RetrievedChunk
 
+if TYPE_CHECKING:
+    from opentelemetry.trace import TracerProvider
+
 logger = logging.getLogger("normarag.api")
+
+#: Rutas sin trazas: sondas, métricas y documentación (en boe-rag-observability-
+#: starter, OTEL_PYTHON_FASTAPI_EXCLUDED_URLS). Un HEALTHCHECK cada 30 s no es
+#: tráfico que interese ver, y ahogaría las trazas de verdad.
+_UNTRACED_PATHS = frozenset(
+    {"/health", "/ready", "/metrics", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
+)
+
+
+def _untraced(scope: MutableMapping[str, Any]) -> bool:
+    return scope.get("path") in _UNTRACED_PATHS
+
+
+#: Cabeceras de contexto de traza (W3C Trace Context y Baggage).
+_TRACE_CONTEXT_HEADERS = frozenset({b"traceparent", b"tracestate", b"baggage"})
+
+
+def _trace_context_headers() -> frozenset[bytes]:
+    """Las cabeceras de las que se extrae el contexto de traza: las W3C y las de
+    cualquier propagador configurado (``OTEL_PROPAGATORS=b3,jaeger``...), que es
+    con lo que lee la petición la telemetría de FastAPI."""
+    try:
+        fields = propagate.get_global_textmap().fields
+    except Exception:  # noqa: BLE001 - un propagador roto no puede tumbar la petición
+        fields = set()
+    return _TRACE_CONTEXT_HEADERS | {field.lower().encode("latin-1") for field in fields}
+
+
+class NormaRagApi(FastAPI):
+    """La aplicación FastAPI, que descarta el contexto de traza que manda el cliente.
+
+    La telemetría nativa de FastAPI lo extrae de las cabeceras antes de
+    cualquier middleware, así que se quita aquí, al entrar: con ``traceparent``
+    el cliente elegía el ``trace_id`` de la petición y, con el indicador de
+    muestreo a ``00``, suprimía todos sus spans; ``tracestate`` y ``baggage``
+    viajaban con ellos. Lo mismo con las de los propagadores que se configuren
+    (B3, Jaeger...). Cada petición es una traza raíz con un ``trace_id`` del
+    proceso. Para no reenviarlas tampoco a otros servicios, el proxy puede
+    quitarlas antes (README > Observabilidad y privacidad).
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            headers = scope.get("headers") or []
+            trace_headers = _trace_context_headers()
+            if any(name.lower() in trace_headers for name, _ in headers):
+                scope = {
+                    **scope,
+                    "headers": [
+                        (name, value)
+                        for name, value in headers
+                        if name.lower() not in trace_headers
+                    ],
+                }
+        await super().__call__(scope, receive, send)
+
+
+def _record_server_error(scope: Scope, exc: Exception) -> None:
+    """El tipo de ``exc`` en el span de servidor, en lugar de ``error.type="500"``.
+
+    La telemetría nativa de FastAPI calcula ``error.type`` al terminar la
+    respuesta con las excepciones que ha visto pasar, y esta no llega a verla
+    (no sale de :class:`SanitizedErrorsMiddleware`): se le entrega con su
+    propio registro de excepciones, que solo guarda la excepción (los logs de
+    esa telemetría están apagados, ver ``_telemetry_config``). El atributo se
+    pone además en el span en curso, para otras instrumentaciones.
+    """
+    trace.get_current_span().set_attribute("error.type", privacy.error_type(exc))
+    try:
+        from fastapi.telemetry._asgi import _exception as register_exception
+
+        register_exception(scope=scope, exc=exc)
+    except Exception:  # noqa: BLE001 # pragma: no cover - otra versión de FastAPI
+        # Es una función interna: si cambia, el span vuelve a decir "500", pero
+        # la respuesta de error no puede romperse por la telemetría.
+        pass
+
+
+class SanitizedErrorsMiddleware:
+    """Registra saneada una excepción no controlada y responde 500, sin propagarla.
+
+    Starlette la vuelve a lanzar después de responder para que la registre el
+    servidor, y uvicorn escribía entonces la traza original, mensaje incluido:
+    el de un proveedor LLM puede repetir el prompt y el de Qdrant, un filtro de
+    la petición. Aquí se registra con :func:`normarag.privacy.log_exception` y
+    no sale de la aplicación. La respuesta es la misma que la de Starlette
+    (``500 Internal Server Error``); si ya había empezado, se corta. El span de
+    servidor lleva el tipo de la excepción en ``error.type``, no ``"500"``.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracking_send)
+        except Exception as exc:  # noqa: BLE001 - es justo lo que no puede llegar a uvicorn
+            route = getattr(scope.get("route"), "path", None)
+            privacy.log_exception(
+                logger,
+                f"Excepción no controlada en {scope.get('method', '?')} {route or '(sin ruta)'}",
+                exc,
+            )
+            _record_server_error(scope, exc)
+            if not started:
+                await PlainTextResponse("Internal Server Error", status_code=500)(
+                    scope, receive, send
+                )
+
+
+def _telemetry_config(provider: TracerProvider | None) -> TelemetryConfig:
+    """Telemetría nativa de FastAPI (>= 0.142), siempre explícita.
+
+    Por defecto viene activa: traza, mide y registra en cuanto hay un proveedor
+    global de OpenTelemetry y, con ``OTEL_EXPORTER_OTLP_ENDPOINT`` definido y el
+    SDK instalado, se autoconfigura al arrancar: añade sus propios exportadores
+    (que se saltarían el filtro de privacidad de normarag.tracing) y exporta un
+    log por cada excepción no controlada con su mensaje y su traza. Aquí solo
+    traza, con el proveedor de normarag y cuando las trazas están activas: sin
+    ``auto_configure``, sin sus logs y sin métricas OTel (las de la API son las
+    de Prometheus en /metrics). Sus spans no llevan cuerpos, cabeceras ni la IP
+    del cliente.
+    """
+    return TelemetryConfig(
+        tracing=provider is not None,
+        tracer_provider=provider,
+        metrics=False,
+        logs=False,
+        auto_configure=False,
+        exclude=_untraced,
+    )
+
+
+def _filter_names(filters: Any) -> Label | None:
+    """Qué filtros trae la petición (sus nombres, no sus valores: los escribe el usuario)."""
+    if filters is None:
+        return None
+    usados = sorted(k for k, v in filters.model_dump().items() if v is not None)
+    return Label(",".join(usados)) if usados else None
+
+
+def _retrieval_attributes(chunks: Sequence[RetrievedChunk], reranked: bool) -> dict[str, Any]:
+    """Atributos de una recuperación: ids, puntuaciones y tamaños, nunca el texto."""
+    return {
+        "results": len(chunks),
+        "reranked": reranked,
+        "top_score": max((c.score for c in chunks), default=None),
+        "scores": [round(c.score, 4) for c in chunks],
+        "point_ids": Ids(c.id for c in chunks),
+        "doc_ids": Ids(str(c.payload.get("doc_id", "")) for c in chunks),
+        "parent_ids": Ids(str(c.payload.get("parent_id", "")) for c in chunks),
+        "chunks": Content([str(c.payload.get("texto", "")) for c in chunks]),
+    }
+
+
+def _content_of(question: str, chunks: Sequence[RetrievedChunk]) -> list[str]:
+    """Textos que no pueden aparecer en un log de error (ver privacy.log_exception)."""
+    return [question, *(str(c.payload.get("texto", "")) for c in chunks)]
 
 
 def _to_chunk_result(chunk: RetrievedChunk) -> ChunkResult:
@@ -99,15 +276,22 @@ _describe_check_error = describe_check_error
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Crea la aplicación (factory: facilita tests con dependency_overrides)."""
+    # uvicorn configura sus loggers, no el raíz: sin esto, los de normarag solo
+    # salían desde WARNING y sin nivel ni logger (el handler de último recurso).
+    observability.configure_logging()
     settings = settings or get_settings()
     # Antes de construir nada: en producción, un grupo opcional ausente es un
     # fallo de arranque (ver api/extras.py), no un aviso enterrado en el log.
     ensure_extras(settings)
+    # Antes de emitir nada: qué puede llevar la telemetría (normarag.privacy) y,
+    # si están activas, adónde van las trazas. El proveedor que se cree aquí es
+    # de la app y se cierra (vaciando lo pendiente) en el apagado.
+    observability.configure_privacy(settings)
+    owned_tracer_provider = observability.configure_tracing(settings)
     # Sonda de /ready: motor y cliente compartidos, cerrados en el apagado.
     readiness = ReadinessProbe(settings, ttl_seconds=settings.ready_cache_ttl_seconds)
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def startup() -> None:
         if settings.preload_models:
             # En un hilo: la carga es síncrona y larga, y aunque aún no hay
             # tráfico, no conviene bloquear el bucle de eventos del arranque.
@@ -115,13 +299,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with observe_span("preload_models"):
                 await run_in_threadpool(deps.preload_models, settings)
             logger.info("Modelos precargados")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # El manejador por defecto de asyncio escribe el repr de la tarea que
+        # falla sin que nadie recoja su excepción, mensaje incluido.
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(observability.asyncio_exception_handler)
+        try:
+            await startup()
+        except Exception as exc:
+            # uvicorn registra la traza de lo que salga de aquí, mensaje incluido
+            # (la ruta de un modelo que no se puede leer, p. ej.): sale saneada
+            # y uvicorn solo ve el tipo.
+            privacy.log_exception(logger, "Fallo al arrancar la API", exc)
+            loop.set_exception_handler(previous_handler)
+            raise RuntimeError(f"fallo al arrancar: {privacy.error_type(exc)}") from None
         try:
             yield
         finally:
             probe = getattr(app.state, "readiness", readiness)
             await run_in_threadpool(probe.close)
+            if owned_tracer_provider is not None:
+                await run_in_threadpool(owned_tracer_provider.shutdown)
+            loop.set_exception_handler(previous_handler)
 
-    app = FastAPI(
+    app = NormaRagApi(
         title="NormaRAG API",
         version=__version__,
         description="RAG normativo con búsqueda híbrida (Qdrant), reranking y citas verificables",
@@ -131,10 +335,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/docs" if settings.docs_enabled else None,
         redoc_url="/redoc" if settings.docs_enabled else None,
         openapi_url="/openapi.json" if settings.docs_enabled else None,
+        telemetry=_telemetry_config(observability.active_tracer_provider()),
     )
     app.state.readiness = readiness
     # Cuota por IP para los endpoints anónimos que disparan inferencia.
     ratelimit.install(app, settings)
+    # El último añadido envuelve a los demás middlewares de la aplicación.
+    app.add_middleware(SanitizedErrorsMiddleware)
     # Caché exacta de respuestas de /ask (no aplica al streaming).
     answer_cache = AnswerCache(settings)
 
@@ -195,9 +402,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> SearchResponse:
         """Búsqueda híbrida: devuelve los chunks más relevantes con sus scores."""
         filters = body.filters.to_retrieval_filters() if body.filters else None
-        chunks, reranked = retriever.search(body.query, top_k=body.top_k, filters=filters)
-        # No se registra la consulta: es contenido del usuario y puede ser
-        # sensible (un ciudadano preguntando por su propia situación jurídica).
+        # La consulta no sale tal cual en ninguna señal: es contenido del usuario
+        # y puede ser sensible (un ciudadano preguntando por su propia situación
+        # jurídica). Solo su longitud y su huella (ver normarag.privacy).
+        with observe_span(
+            "search",
+            query=Content(body.query),
+            top_k=body.top_k,
+            filters=_filter_names(body.filters),
+        ) as span:
+            chunks, reranked = retriever.search(body.query, top_k=body.top_k, filters=filters)
+            span.set(**_retrieval_attributes(chunks, reranked))
         trace_event("search", {"n_results": len(chunks), "reranked": reranked})
         return SearchResponse(
             query=body.query, reranked=reranked, chunks=[_to_chunk_result(c) for c in chunks]
@@ -222,11 +437,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cacheada is not None:
             trace_event("ask_cache_hit", {})
             return AskResponse(**cacheada)
-        with observe_span("retrieval"):
+        with observe_span(
+            "retrieval",
+            query=Content(body.question),
+            top_k=body.top_k,
+            filters=_filter_names(body.filters),
+        ) as span:
             chunks, reranked = retriever.search(
                 body.question, top_k=body.top_k, filters=filters, expand_parents=True
             )
-        if not is_grounded(chunks, settings, reranked=reranked):
+            hay_evidencia = is_grounded(chunks, settings, reranked=reranked)
+            span.set(**_retrieval_attributes(chunks, reranked), evidence=hay_evidencia)
+        if not hay_evidencia:
             trace_event("ask_no_evidence", {"n_results": len(chunks)})
             return AskResponse(
                 answer=NO_EVIDENCE_ANSWER,
@@ -235,8 +457,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 chunks=[_to_chunk_result(c) for c in chunks],
                 model=settings.llm_model,
             )
-        with observe_span("generation"):
-            answer = generator.answer(body.question, chunks)
+        fallo: Exception | None = None
+        with observe_span("generation", model=Label(settings.llm_model), streaming=False) as span:
+            try:
+                answer = generator.answer(body.question, chunks)
+            except Exception as exc:  # noqa: BLE001 - se registra saneado y es un 500
+                # El mensaje lo escribe el proveedor y puede repetir el prompt:
+                # sin capturarla aquí, uvicorn registraba la traza original.
+                span.fail(exc)
+                privacy.log_exception(
+                    logger,
+                    "Fallo al generar la respuesta",
+                    exc,
+                    secrets=_content_of(body.question, chunks),
+                )
+                fallo = exc
+            else:
+                span.set(
+                    answer=Content(answer, limit=privacy.ANSWER_PREVIEW_CHARS),
+                    empty=not answer.strip(),
+                )
+        if fallo is not None:
+            # Fuera del span, que ya lleva el tipo del fallo (no el de la HTTPException).
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="No se pudo generar la respuesta; reintenta la consulta.",
+            ) from None
         if not answer.strip():
             # Un modelo que devuelve vacío (presupuesto agotado en razonamiento
             # interno, backend degradado) es un fallo de generación, no una
@@ -298,37 +544,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # sobre 50 candidatos). Ejecutarla aquí, en una corrutina, congelaba el
         # bucle de eventos y con él todo el proceso: ninguna otra petición
         # progresaba mientras tanto.
-        chunks, reranked = await run_in_threadpool(
-            partial(
-                retriever.search,
-                body.question,
-                top_k=body.top_k,
-                filters=filters,
-                expand_parents=True,
+        with observe_span(
+            "retrieval",
+            query=Content(body.question),
+            top_k=body.top_k,
+            filters=_filter_names(body.filters),
+        ) as span:
+            chunks, reranked = await run_in_threadpool(
+                partial(
+                    retriever.search,
+                    body.question,
+                    top_k=body.top_k,
+                    filters=filters,
+                    expand_parents=True,
+                )
             )
-        )
+            hay_evidencia = is_grounded(chunks, settings, reranked=reranked)
+            span.set(**_retrieval_attributes(chunks, reranked), evidence=hay_evidencia)
 
         async def event_stream() -> AsyncIterator[str]:
-            if not is_grounded(chunks, settings, reranked=reranked):
+            if not hay_evidencia:
                 yield _sse({"delta": NO_EVIDENCE_ANSWER})
                 yield _sse({"event": "done", "grounded": False, "citations": []})
                 return
             collected: list[str] = []
-            try:
-                async for token in generator.stream_answer(body.question, chunks):
-                    collected.append(token)
-                    yield _sse({"delta": token})
-            except Exception:
-                # La respuesta ya salió con 200 y las cabeceras están enviadas:
-                # no se puede cambiar el código de estado, solo avisar en banda.
-                logger.exception("Fallo durante el streaming de la respuesta")
-                yield _sse(
-                    {
-                        "event": "error",
-                        "detail": "La generación se interrumpió; la respuesta está incompleta.",
-                    }
+            # current=False: el span vive dentro de un generador asíncrono, que
+            # Starlette puede cerrar desde otra tarea si el cliente se desconecta.
+            with observe_span(
+                "generation", current=False, model=Label(settings.llm_model), streaming=True
+            ) as span:
+                try:
+                    async for token in generator.stream_answer(body.question, chunks):
+                        collected.append(token)
+                        yield _sse({"delta": token})
+                except Exception as exc:
+                    # La respuesta ya salió con 200 y las cabeceras están
+                    # enviadas: no se puede cambiar el código de estado, solo
+                    # avisar en banda. El mensaje de la excepción lo escribe el
+                    # proveedor y puede repetir el prompt: la traza va saneada.
+                    span.fail(exc)
+                    privacy.log_exception(
+                        logger,
+                        "Fallo durante el streaming de la respuesta",
+                        exc,
+                        secrets=[*_content_of(body.question, chunks), "".join(collected)],
+                    )
+                    yield _sse(
+                        {
+                            "event": "error",
+                            "detail": "La generación se interrumpió; la respuesta está incompleta.",
+                        }
+                    )
+                    return
+                span.set(
+                    answer=Content("".join(collected), limit=privacy.ANSWER_PREVIEW_CHARS),
+                    empty=not "".join(collected).strip(),
                 )
-                return
             citations = [
                 {
                     "doc_id": c.doc_id,
@@ -364,7 +635,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dentro de un hilo del threadpool de la API, así que queda restringida a
         desarrollo: en un despliegue con cola disponible hay que usar ``enqueue``.
         """
-        trace_event("admin_ingest", {"source": body.source, "enqueue": body.enqueue})
+        # La fuente es de un conjunto cerrado (boe|arxiv, validado en el esquema);
+        # la consulta de arXiv, en cambio, la escribe quien llama y no sale.
+        trace_event("admin_ingest", {"source": Label(body.source), "enqueue": body.enqueue})
         if body.enqueue:
             job_id = runner.enqueue(body.source, body.date, body.query, body.max_docs)
             return IngestResponse(status="enqueued", job_id=job_id)

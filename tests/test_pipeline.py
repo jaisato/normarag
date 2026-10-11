@@ -159,6 +159,30 @@ async def test_un_documento_fallido_no_tumba_el_lote(
 
 
 @respx.mock
+async def test_el_timeout_de_rq_corta_el_job_en_vez_de_contar_como_error(
+    settings: Settings,
+    indexer: FakeIndexer,
+    boe_summary: dict,
+    boe_xml_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """El ``except Exception`` por documento se tragaba el JobTimeoutException
+    con el que RQ corta un job, y el job seguía sin límite con el resto."""
+    from rq.timeouts import JobTimeoutException
+
+    def _corta(chunks, **kwargs):
+        raise JobTimeoutException("Task exceeded maximum timeout value (3600 seconds)")
+
+    monkeypatch.setattr(indexer, "index_chunks", _corta)
+    _mock_boe(boe_summary, boe_xml_bytes)
+
+    with pytest.raises(JobTimeoutException):
+        await ingest_boe_date(dt.date(2026, 7, 30), settings, max_docs=2)
+    # El documento en curso queda pendiente para el reintento, no en error.
+    assert IngestionRegistry(settings.postgres_dsn).counts_by_status() == {"pending": 1}
+
+
+@respx.mock
 async def test_dia_sin_boletin_no_es_error(settings: Settings, indexer: FakeIndexer) -> None:
     respx.get(SUMMARY_URL).mock(return_value=httpx.Response(404, json={}))
     report = await ingest_boe_date(dt.date(2026, 7, 30), settings)

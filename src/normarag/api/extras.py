@@ -14,6 +14,10 @@ Con ``NORMARAG_REQUIRE_EXTRAS=true`` (activo en la imagen Docker) una
 capacidad que la configuración da por activa y cuyo grupo no está instalado es
 un error de arranque, no un aviso. El desarrollo local (``pip install
 -e ".[dev]"``) no lo activa y conserva la degradación elegante.
+
+El OCR no se comprueba aquí: la API no reconoce documentos, y exigirle el
+binario de Tesseract la tumbaba por una capacidad que no usa. Lo comprueba el
+worker al arrancar (``ingestion/worker.py``), idioma incluido.
 """
 
 from __future__ import annotations
@@ -46,6 +50,14 @@ def missing_extras(settings: Settings) -> list[str]:
         faltan.append("ratelimit (slowapi) <- NORMARAG_RATE_LIMIT_ENABLED=true")
     if settings.metrics_enabled and not _importable("prometheus_client"):
         faltan.append("obs (prometheus-client) <- NORMARAG_METRICS_ENABLED=true")
+    if settings.tracing_enabled and not (
+        _importable("opentelemetry.sdk")
+        and _importable("opentelemetry.exporter.otlp.proto.http")
+    ):
+        faltan.append(
+            "otel (opentelemetry-sdk, opentelemetry-exporter-otlp-proto-http) "
+            "<- NORMARAG_TRACING_ENABLED=true"
+        )
     if settings.rerank_enabled and not (
         _importable("sentence_transformers") or _importable("FlagEmbedding")
     ):
@@ -71,7 +83,8 @@ def ensure_extras(settings: Settings) -> None:
             "Faltan grupos opcionales que la configuración da por instalados "
             "(NORMARAG_REQUIRE_EXTRAS=true): "
             + "; ".join(faltan)
-            + ". Construye la imagen con EXTRAS=embed-cpu,ratelimit,obs,rerank o "
-            "desactiva la capacidad correspondiente de forma explícita."
+            + ". Construye la imagen con EXTRAS=embed-cpu,ratelimit,obs,rerank (más otel "
+            "si activas las trazas) o desactiva la capacidad correspondiente de forma "
+            "explícita."
         )
     logger.info("Grupos opcionales exigidos por la configuración: todos presentes")

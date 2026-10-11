@@ -37,9 +37,12 @@ RUN mkdir -p /deps/src/normarag \
     && pip install --no-cache-dir --prefix=/install . \
     # Driver Postgres: fuera de las deps core mínimas a propósito (ver README).
     && pip install --no-cache-dir --prefix=/install "psycopg[binary]>=3.1" \
-    && if [ -n "$EXTRAS" ]; then \
+    # Sin espacios: "embed-cpu, ocr" vale lo mismo que "embed-cpu,ocr" aquí y
+    # en la etapa runtime, que decide con este mismo valor si instala tesseract.
+    && extras="$(printf '%s' "$EXTRAS" | tr -d '[:space:]')" \
+    && if [ -n "$extras" ]; then \
          pip install --no-cache-dir --prefix=/install \
-           ${TORCH_INDEX_URL:+--extra-index-url "$TORCH_INDEX_URL"} ".[${EXTRAS}]"; \
+           ${TORCH_INDEX_URL:+--extra-index-url "$TORCH_INDEX_URL"} ".[${extras}]"; \
        fi
 
 # Capa 2 — el código real, con sus dependencias ya resueltas arriba.
@@ -53,9 +56,24 @@ LABEL org.opencontainers.image.source="https://github.com/jaisato/normarag" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.description="NormaRAG: RAG normativo con Qdrant híbrido y RAGAS"
 
-# curl para el HEALTHCHECK.
-RUN apt-get update \
+# Mismo ARG que en el builder (un ARG no cruza etapas): decide si se instala
+# el binario de Tesseract.
+ARG EXTRAS="embed-cpu,ratelimit,obs,rerank"
+
+# curl para el HEALTHCHECK. Tesseract (motor OCR de la ingesta local, con el
+# idioma español; tesseract-ocr trae además eng y osd como dependencias) solo
+# cuando el grupo "ocr" está en EXTRAS: son ~110 MB de binario, modelos de
+# idioma y librerías de imagen que la ingesta del BOE no usa. El mismo EXTRAS
+# instala arriba pypdfium2 + Pillow, así que un único valor (IMAGE_EXTRAS en
+# compose) activa las dos mitades del OCR. Los espacios se quitan antes de
+# comparar, como en el builder: con "rerank, ocr" el case no casaba y la imagen
+# salía con pypdfium2 pero sin tesseract.
+RUN extras="$(printf '%s' "$EXTRAS" | tr -d '[:space:]')" \
+    && apt-get update \
     && apt-get install -y --no-install-recommends curl \
+    && case ",${extras}," in \
+         *,ocr,*) apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-spa ;; \
+       esac \
     && rm -rf /var/lib/apt/lists/*
 
 # Usuario no-root.
@@ -101,5 +119,8 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
 # --proxy-headers es necesario detrás de Traefik para que la IP del cliente
 # llegue correcta (la usa la limitación de tasa); de qué proxies se acepta la
 # cabecera lo decide FORWARDED_ALLOW_IPS (arriba), no un "*" fijo aquí.
+# --ws none: la API no usa WebSocket, y con el soporte activo uvicorn acepta el
+# handshake de cualquier ruta y escribe en su log la ruta con la query
+# ("WebSocket /ws?q=..." 403).
 CMD ["uvicorn", "normarag.api.app:app", \
-     "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+     "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--ws", "none"]

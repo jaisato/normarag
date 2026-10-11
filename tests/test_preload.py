@@ -90,6 +90,9 @@ def test_un_fallo_en_la_precarga_aborta_el_arranque(monkeypatch: pytest.MonkeyPa
         raise RuntimeError("modelo corrupto")
 
     monkeypatch.setattr(deps, "preload_models", _revienta)
-    with pytest.raises(RuntimeError, match="modelo corrupto"):
+    # A uvicorn solo le llega el tipo: el mensaje original queda, saneado, en
+    # el log de normarag (test_telemetry_privacy).
+    with pytest.raises(RuntimeError, match="^fallo al arrancar: RuntimeError$") as fallo:
         with TestClient(create_app(Settings(_env_file=None, preload_models=True))):
             pass
+    assert fallo.value.__cause__ is None and fallo.value.__suppress_context__

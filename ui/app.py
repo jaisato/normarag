@@ -40,8 +40,14 @@ def ask_api(question: str, fuente: str, top_k: int) -> tuple[str, str]:
     sources_lines = ["### Citas"]
     if citations:
         for cit in citations:
-            articulo = f", art. {cit['articulo']}" if cit.get("articulo") else ""
-            sources_lines.append(f"- [{cit['doc_id']}{articulo}]({cit['url_oficial']})")
+            # "pág. N" en los documentos locales sin articulado; "art. N" en el resto.
+            unidad = cit.get("articulo") or ""
+            if unidad and not unidad.startswith("pág."):
+                unidad = f"art. {unidad}"
+            etiqueta = f"{cit['doc_id']}, {unidad}" if unidad else cit["doc_id"]
+            # Un documento local no tiene URL oficial: la cita va sin enlace.
+            url = cit.get("url_oficial")
+            sources_lines.append(f"- [{etiqueta}]({url})" if url else f"- {etiqueta}")
     else:
         sources_lines.append("- (sin citas)")
     sources_lines.append("\n### Fragmentos recuperados")

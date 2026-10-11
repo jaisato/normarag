@@ -10,9 +10,15 @@ Dos decisiones deliberadas:
   embeddings) puede servir la respuesta de una pregunta *parecida pero
   distinta* — "¿plazo para recurrir en alzada?" contra "¿plazo para recurrir en
   reposición?" se parecen mucho y tienen respuestas incompatibles. En un
-  asistente jurídico ese fallo es inaceptable, así que la clave es el hash de
+  asistente jurídico ese fallo es inaceptable, así que la clave es el HMAC de
   la pregunta normalizada (más los parámetros que cambian la respuesta). Menos
   aciertos de caché a cambio de cero respuestas equivocadas por colisión.
+* **Clave con secreto.** El HMAC usa ``NORMARAG_TELEMETRY_HASH_KEY``, la
+  clave de las huellas de la telemetría: con un sha256 sin clave, quien leyera
+  las claves de Redis podía confirmar por diccionario qué se había preguntado
+  («despido de <nombre>»). Cambiar la clave invalida la caché (las entradas
+  anteriores ya no se encuentran y caducan con su TTL); sin clave configurada,
+  cada proceso usa una aleatoria y la caché solo vale dentro de él.
 * **TTL corto por defecto (24 h).** El corpus cambia a diario con la ingesta
   programada; una respuesta cacheada no debe sobrevivir a la norma que cita.
 
@@ -25,7 +31,6 @@ reinicio de la API.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import threading
@@ -33,6 +38,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from normarag import privacy
 from normarag.config import Settings
 
 logger = logging.getLogger("normarag.generation.cache")
@@ -48,13 +54,26 @@ def cache_key(question: str, settings: Settings, extras: str = "") -> str:
 
     Incluye todo lo que cambia la respuesta: el modelo, el top_k y los filtros
     (``extras``). La pregunta se normaliza (espacios, mayúsculas) para que
-    variantes triviales compartan entrada.
+    variantes triviales compartan entrada. Es un HMAC con la clave de las
+    huellas (:func:`normarag.privacy.keyed_digest`): cambiarla invalida la caché.
     """
     normalizada = " ".join(question.split()).lower()
     material = "|".join(
         (normalizada, settings.llm_model, str(settings.top_k), extras)
     )
-    return "normarag:ask:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return "normarag:ask:" + privacy.keyed_digest(
+        material.encode("utf-8", errors="surrogatepass")
+    )
+
+
+def _cached_texts(question: str, respuesta: dict[str, Any]) -> list[str]:
+    """Los textos de una respuesta cacheada que no pueden salir en un log."""
+    chunks = respuesta.get("chunks") or []
+    return [
+        question,
+        str(respuesta.get("answer", "")),
+        *(str(c.get("texto", "")) for c in chunks if isinstance(c, dict)),
+    ]
 
 
 class AnswerCache:
@@ -128,8 +147,16 @@ class AnswerCache:
             data = json.loads(raw)
             logger.debug("Acierto de caché de respuesta")
             return dict(data)
-        except Exception:
-            logger.warning("Fallo leyendo la caché; se genera sin caché", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - la caché nunca impide responder
+            # El error del cliente de Redis puede repetir la orden (GET clave) y
+            # uno de deserialización, el valor guardado: la traza va saneada.
+            privacy.log_exception(
+                logger,
+                "Fallo leyendo la caché; se genera sin caché",
+                exc,
+                level=logging.WARNING,
+                secrets=[question],
+            )
             return None
 
     def set(self, question: str, respuesta: dict[str, Any], extras: str = "") -> None:
@@ -143,5 +170,13 @@ class AnswerCache:
                 self._settings.answer_cache_ttl_seconds,
                 json.dumps(respuesta, ensure_ascii=False),
             )
-        except Exception:
-            logger.warning("Fallo escribiendo la caché", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - la caché nunca impide responder
+            # El error puede repetir la orden (SETEX clave valor): el valor es la
+            # respuesta, con la pregunta y los fragmentos.
+            privacy.log_exception(
+                logger,
+                "Fallo escribiendo la caché",
+                exc,
+                level=logging.WARNING,
+                secrets=_cached_texts(question, respuesta),
+            )

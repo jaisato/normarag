@@ -11,7 +11,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: Idiomas de Tesseract unidos por "+" ("spa", "spa+eng", "script/Latin"). Van
+#: como argumento al binario: nada que empiece por guion ni rutas con "..".
+_OCR_LANGUAGE = r"[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)?"
+_OCR_LANGUAGES_PATTERN = rf"^{_OCR_LANGUAGE}(?:\+{_OCR_LANGUAGE})*$"
 
 
 class Settings(BaseSettings):
@@ -38,6 +44,23 @@ class Settings(BaseSettings):
     #: Expone /metrics en formato Prometheus (grupo opcional "obs"). Sin la
     #: dependencia instalada, los hooks siguen siendo no-op.
     metrics_enabled: bool = True
+    #: Exporta trazas OpenTelemetry de la API por OTLP/HTTP (grupo opcional
+    #: "otel"). El destino se configura con las variables estándar
+    #: (OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS...). Apagado
+    #: por defecto: sin un colector que las reciba solo serían reintentos de
+    #: exportación en el log.
+    tracing_enabled: bool = False
+    #: Añade a trazas y logs el texto de consultas, respuestas y fragmentos y las
+    #: rutas de los ficheros locales, truncado y con la PII básica redactada
+    #: (emails, teléfonos, DNI/NIE, IBAN). Solo para depurar: NO es apto para
+    #: producción, porque la redacción por patrones no reconoce nombres,
+    #: direcciones ni nada que no tenga una forma fija.
+    telemetry_capture_content: bool = False
+    #: Clave del HMAC de las huellas y los seudónimos de la telemetría (huella de
+    #: la consulta, ``local:<hex>``, ``ruta:<hex>``). La misma en la API, el
+    #: worker, el planificador y el CLI, para que casen; ``make secrets`` la
+    #: genera. Sin ella, cada proceso usa una aleatoria (y avisa al arrancar).
+    telemetry_hash_key: str = Field(default="", repr=False)
     #: Permite ejecutar la ingesta dentro del proceso de la API
     #: (``/admin/ingest`` con ``enqueue=false``). Es un pipeline de minutos que
     #: ocupa un hilo del threadpool: solo para desarrollo.
@@ -64,6 +87,12 @@ class Settings(BaseSettings):
     #: DSN SQLAlchemy del registro de ingesta (SQLite en local, Postgres en Docker).
     postgres_dsn: str = "sqlite:///data/normarag.db"
     redis_url: str = "redis://localhost:6379/0"
+    #: Segundos que RQ conserva en Redis un job de ingesta fallido, con sus
+    #: argumentos (la consulta de arXiv, las rutas del buzón) y su traza. RQ los
+    #: guarda un año por defecto; un día basta para revisar el fallo (``rq
+    #: info``, el panel) y relanzarlo. Los reintentos no cuentan: solo caduca
+    #: el job que ya no se va a reintentar.
+    ingest_failure_ttl_seconds: int = Field(default=24 * 3600, gt=0)
     minio_endpoint: str = "http://localhost:9000"
     minio_access_key: str = "normarag"
     minio_secret_key: str = "normarag-secret"
@@ -234,6 +263,44 @@ class Settings(BaseSettings):
     #: idempotente, así que reencolar de más solo cuesta trabajo, no datos.
     ingest_requeue_after_hours: int = 6
     arxiv_base_url: str = "https://export.arxiv.org/api/query"
+
+    # --- OCR (ingesta local de PDF escaneados e imágenes) ---------------------
+    #: Reconoce el texto de las páginas sin capa de texto (escaneos) y de las
+    #: imágenes en ``--source local``. Apagado por defecto: exige el grupo
+    #: opcional ``ocr`` (pypdfium2 + Pillow) y el binario ``tesseract`` con su
+    #: paquete de idioma. Con OCR apagado, los PDF con capa de texto se
+    #: ingieren igual y una página escaneada queda vacía (``no_content`` si lo
+    #: está el documento entero): la ingesta no se cae por una capacidad que
+    #: nadie activó.
+    ocr_enabled: bool = False
+    #: Motor de reconocimiento. Solo Tesseract (binario del sistema, vía
+    #: subprocess): previsible, en CPU y sin arrastrar un framework de deep
+    #: learning a la imagen. Un segundo motor añade aquí su valor.
+    ocr_engine: Literal["tesseract"] = "tesseract"
+    #: Idiomas de Tesseract (``spa``, ``spa+eng``...). Cada uno exige su
+    #: paquete ``tesseract-ocr-<idioma>``: el worker lo comprueba al arrancar.
+    #: Se valida el formato porque el valor llega como argumento al binario.
+    ocr_languages: str = Field(default="spa", pattern=_OCR_LANGUAGES_PATTERN)
+    #: Resolución a la que se rasteriza cada página antes del OCR. 200-300 es
+    #: el rango útil: por encima crece la RAM y el tiempo sin ganar precisión.
+    #: Acotada, y además cada página se limita a ~40 Mpx (una página enorme se
+    #: rasteriza a menos resolución): el tamaño de página lo decide el PDF.
+    ocr_dpi: int = Field(default=220, ge=72, le=600)
+    #: Letras mínimas de la capa de texto de una página para darla por válida.
+    #: Por debajo (un escaneo con solo la cabecera impresa o el número de
+    #: página como texto) la página se rasteriza y pasa por el OCR.
+    ocr_min_chars_per_page: int = Field(default=80, ge=0, le=10_000)
+    #: Tiempo máximo del OCR de UNA página. La página que lo agota se marca
+    #: (registro y log) y el documento sigue con las demás.
+    ocr_page_timeout_seconds: float = Field(default=180.0, gt=0, le=3600)
+
+    # --- Ingesta local (--source local) ----------------------------------------
+    #: Tamaño máximo de un fichero; se comprueba antes de leerlo. Uno mayor
+    #: queda ``rechazado`` en el registro sin cargarlo en memoria.
+    local_max_file_mb: int = Field(default=100, ge=1, le=2048)
+    #: Páginas máximas de un documento (PDF o TIFF multipágina): con OCR, cada
+    #: página son segundos de CPU. Uno mayor queda ``rechazado``.
+    local_max_pages: int = Field(default=1000, ge=1, le=10_000)
 
     # --- Evaluación ---------------------------------------------------------
     #: Juez LLM para RAGAS (vía LiteLLM); vacío => usar llm_model.

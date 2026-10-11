@@ -34,6 +34,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
+from normarag import privacy
 from normarag.config import Settings
 
 if TYPE_CHECKING:
@@ -109,6 +110,11 @@ class CrossEncoderReranker:
         with self._lock:
             if self._predict is not None or self._unavailable:
                 return
+            # Los dos avisos de abajo llevan la traza original (exc_info) a
+            # propósito: cargar el modelo no toca datos de usuario (su nombre es
+            # configuración) y el mensaje (sin red ni caché de Hugging Face,
+            # disco lleno, CUDA) es lo que el operador necesita. Es la única
+            # excepción de tests/test_privacy_lint.py.
             model_name = self._settings.rerank_model
             max_length = self._settings.rerank_max_length
             try:
@@ -229,10 +235,17 @@ class CrossEncoderReranker:
         try:
             with self._slots:
                 scores = self._score_all(pairs)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - se degrada al orden de la fusión
             # Un fallo de inferencia (OOM de GPU, tensor mal formado) no debe
-            # tumbar la búsqueda: se degrada al orden de la fusión.
-            logger.warning("Fallo al puntuar con el reranker; se usa el orden RRF", exc_info=True)
+            # tumbar la búsqueda: se degrada al orden de la fusión. Su mensaje
+            # puede llevar los pares (consulta y pasajes): la traza va saneada.
+            privacy.log_exception(
+                logger,
+                "Fallo al puntuar con el reranker; se usa el orden RRF",
+                exc,
+                level=logging.WARNING,
+                secrets=[query, *(texto for _, texto in pairs)],
+            )
             return list(chunks[:top_k]), False
 
         peso = self._settings.rerank_rrf_blend
