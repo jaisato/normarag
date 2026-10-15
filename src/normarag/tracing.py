@@ -258,7 +258,7 @@ def sanitize_span(span: ReadableSpan) -> ReadableSpan:
     del operador y sale tal cual.
     """
     events = [
-        Event(event.name, clean_attributes(event.attributes), event.timestamp)
+        Event(event.name, clean_attributes(event.attributes), event.timestamp)  # type: ignore[arg-type]
         for event in span.events
         if _event_allowed(event.name)
     ]
