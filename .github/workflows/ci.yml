@@ -69,6 +69,7 @@ jobs:
   # variante que el README indica para la ingesta local y se pasa un smoke con
   # el binario real dentro de la imagen.
   docker-ocr:
+    if: github.event_name != 'pull_request'
     name: Imagen con OCR (tesseract real)
     runs-on: ubuntu-latest
     steps:
