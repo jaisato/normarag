@@ -583,3 +583,36 @@ def test_las_sondas_no_consumen_la_cuota_de_inferencia() -> None:
             for _ in range(3)
         ]
     assert codigos == [200, 200, 429]
+
+
+def test_admin_ingest_clave_no_ascii_es_401_y_no_500(api) -> None:
+    """compare_digest con str no ASCII lanzaba TypeError (500 en vez de 401)."""
+    client, _, runner = api
+    response = client.post(
+        "/admin/ingest",
+        json={"source": "boe", "enqueue": True},
+        headers={"X-API-Key": "clave-ñ".encode()},
+    )
+    assert response.status_code == 401
+    assert runner.enqueued == []
+
+
+def test_admin_ingest_clave_configurada_no_ascii() -> None:
+    app = create_app()
+    runner = FakeIngestRunner()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None, admin_api_key="clave-ñ"
+    )
+    app.dependency_overrides[get_ingest_runner] = lambda: runner
+    with TestClient(app) as client:
+        mala = client.post(
+            "/admin/ingest", json={"source": "boe", "enqueue": True}, headers={"X-API-Key": "x"}
+        )
+        buena = client.post(
+            "/admin/ingest",
+            json={"source": "boe", "enqueue": True},
+            headers={"X-API-Key": "clave-ñ".encode()},
+        )
+    assert mala.status_code == 401
+    assert buena.status_code == 202
+    assert runner.enqueued == [("boe", None, None, None)]
