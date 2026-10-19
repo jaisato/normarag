@@ -354,6 +354,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
+        ratelimit.exempt(metrics)
+
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         """Liveness: el proceso responde. No comprueba dependencias."""
@@ -389,6 +391,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not listo:
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return ReadyResponse(ready=listo, version=__version__, checks=checks)
+
+    # Las sondas no disparan inferencia: fuera de la cuota por IP (ver ratelimit.exempt).
+    ratelimit.exempt(health, ready)
 
     @app.post("/search", response_model=SearchResponse)
     def search(

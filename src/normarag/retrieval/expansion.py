@@ -28,11 +28,18 @@ logger = logging.getLogger("normarag.retrieval.expansion")
 
 def _fetch_siblings(
     client: Any, collection: str, parent_ids: list[str], limit: int
-) -> dict[str, list[dict[str, Any]]]:
-    """Trae todos los fragmentos de los artículos indicados, en una sola consulta."""
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Trae todos los fragmentos de los artículos indicados, en una sola consulta.
+
+    Devuelve ``None`` si la consulta se cortó en ``limit``: el ``scroll`` recorre
+    los puntos por id (UUID, sin relación con el artículo), así que un corte deja
+    a cualquier artículo con un subconjunto arbitrario de sus fragmentos, y
+    "recomponerlo" con ellos sustituía el fragmento recuperado por otros apartados
+    del mismo artículo sin él.
+    """
     from qdrant_client import models
 
-    puntos, _ = client.scroll(
+    puntos, siguiente = client.scroll(
         collection_name=collection,
         scroll_filter=models.Filter(
             must=[
@@ -44,6 +51,8 @@ def _fetch_siblings(
         limit=limit,
         with_payload=True,
     )
+    if siguiente is not None:
+        return None
     por_padre: dict[str, list[dict[str, Any]]] = {}
     for punto in puntos:
         payload = dict(punto.payload or {})
@@ -116,6 +125,13 @@ def expand_to_parents(
             secrets=[*orden_padres, *{padre.split("#", 1)[0] for padre in orden_padres}],
         )
         return list(chunks)
+    if por_padre is None:
+        logger.warning(
+            "Los artículos del top-k suman más de %d fragmentos "
+            "(NORMARAG_PARENT_EXPANSION_SCROLL_LIMIT); se usan los fragmentos sin expandir",
+            settings.parent_expansion_scroll_limit,
+        )
+        return list(chunks)
 
     # Mejor fragmento de cada artículo: los chunks vienen ya ordenados por score.
     mejor: dict[str, RetrievedChunk] = {}
@@ -133,7 +149,15 @@ def expand_to_parents(
             expandidos.append(base)
             continue
         texto = _merge_siblings(hermanos)
-        if not texto or len(texto) > settings.parent_expansion_max_chars:
+        propio = str(base.payload.get("texto", "")).strip()
+        if (
+            not texto
+            or len(texto) > settings.parent_expansion_max_chars
+            # El artículo recompuesto ha de contener el fragmento que se recuperó:
+            # si no está entre los hermanos (índice a medio reindexar, residuos de
+            # otra versión), sustituirlo descartaría justo la evidencia encontrada.
+            or (propio and propio not in texto)
+        ):
             expandidos.append(base)
             continue
         payload = dict(base.payload)

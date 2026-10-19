@@ -60,6 +60,23 @@ def install(app: Any, settings: Settings) -> None:
     app.add_middleware(SlowAPIMiddleware)
 
 
+def exempt(*endpoints: Any) -> None:
+    """Saca de la cuota los endpoints que no disparan inferencia.
+
+    El limitador se instala con ``default_limits``, que el middleware aplica a
+    **todas** las rutas: ``/health``, ``/ready`` y ``/metrics`` consumían la misma
+    cuota por IP que ``/ask``. Esos sondeos llegan siempre desde la misma IP (el
+    HEALTHCHECK y el smoke test desde loopback, Prometheus desde la suya, o todos
+    desde la del proxy si ``FORWARDED_ALLOW_IPS`` no lo cubre), así que agotaban
+    la cuota y ``/ready`` respondía 429: el contenedor pasaba a ``unhealthy`` y el
+    despliegue hacía rollback de una API sana.
+    """
+    if _limiter is None:
+        return
+    for endpoint in endpoints:
+        _limiter.exempt(endpoint)
+
+
 def reset() -> None:
     """Descarta el limitador cacheado (aislamiento entre tests)."""
     global _limiter, _unavailable
