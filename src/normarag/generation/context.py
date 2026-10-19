@@ -10,6 +10,7 @@ padre completo cuando quepa en el presupuesto restante.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from normarag.generation.citations import normalize_article
@@ -17,6 +18,21 @@ from normarag.retrieval.hybrid import RetrievedChunk
 
 _CHARS_PER_TOKEN = 4
 _SEPARATOR = "\n\n---\n\n"
+#: Una etiqueta <fragmento> o </fragmento> (con espacios o mayúsculas) dentro
+#: del contenido de un bloque.
+_FENCE_RE = re.compile(r"<\s*(/?)\s*fragmento\b", re.IGNORECASE)
+
+
+def _neutralize_fences(text: str) -> str:
+    """Impide que el contenido cierre su bloque o abra uno nuevo.
+
+    El texto del BOE y, sobre todo, el de la ingesta local (OCR de cualquier
+    PDF o imagen) llegan sin supervisión. Un ``</fragmento>`` dentro del texto
+    cerraba el bloque antes de tiempo, y lo que venía detrás quedaba fuera de
+    la zona que la regla 6 del prompt marca como evidencia, al mismo nivel que
+    las instrucciones. Se cambia ``<`` por ``‹`` solo en esas etiquetas.
+    """
+    return _FENCE_RE.sub(lambda m: f"‹{m.group(1)}fragmento", text)
 
 
 def approx_tokens(text: str) -> int:
@@ -58,7 +74,9 @@ def format_chunk_block(chunk: RetrievedChunk) -> str:
         header = f"{header} (texto consolidado a {consolidacion})"
     if url:
         header = f"{header}\n{url}"
-    return f"<fragmento>\n{header}\n{payload.get('texto', '')}\n</fragmento>"
+    header = _neutralize_fences(header)
+    texto = _neutralize_fences(str(payload.get("texto", "")))
+    return f"<fragmento>\n{header}\n{texto}\n</fragmento>"
 
 
 def assemble_context(chunks: Sequence[RetrievedChunk], budget_tokens: int) -> str:

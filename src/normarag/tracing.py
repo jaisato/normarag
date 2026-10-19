@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 from opentelemetry.sdk.resources import OTELResourceDetector, Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan, TracerProvider
@@ -37,6 +38,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 from opentelemetry.trace import Link, SpanContext, Status, StatusCode, TraceState
+from opentelemetry.util.types import Attributes
 
 from normarag import __version__, privacy
 
@@ -191,10 +193,14 @@ def _own_value_allowed(key: str, value: object, *, capture: bool) -> bool:
     return check is not None and check(value)
 
 
-def clean_attributes(attributes: Mapping[str, object] | None) -> dict[str, object]:
+def clean_attributes(attributes: Attributes) -> Attributes:
     """Los atributos que pueden salir, con la política vigente de captura."""
     capture = privacy.capture_content_enabled()
-    clean: dict[str, object] = {}
+    # Cada valor sale de ``attributes`` tal cual o redactado (texto o lista), así
+    # que sigue siendo un valor de atributo de OpenTelemetry. ``Any`` y no el
+    # ``AnyValue`` de opentelemetry.util.types: en la 1.45.0 no es un alias que
+    # mypy acepte como tipo, y pyproject admite desde la 1.44.
+    clean: dict[str, Any] = {}
     for key, value in (attributes or {}).items():
         if _CONTENT_PATTERN.match(key) or key in _EXCEPTION_TEXT_KEYS:
             if capture:
@@ -258,6 +264,8 @@ def sanitize_span(span: ReadableSpan) -> ReadableSpan:
     del operador y sale tal cual.
     """
     events = [
+        # Mismo caso que ``attributes`` abajo: clean_attributes solo filtra
+        # claves de un mapeo que ya cumplía el tipo de atributos de OTel.
         Event(event.name, clean_attributes(event.attributes), event.timestamp)  # type: ignore[arg-type]
         for event in span.events
         if _event_allowed(event.name)

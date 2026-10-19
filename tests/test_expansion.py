@@ -26,9 +26,14 @@ def _payload(orden: int, texto: str, parent_id: str = PADRE) -> dict[str, Any]:
 class FakeClient:
     """Cliente Qdrant mínimo: devuelve los hermanos que se le configuren."""
 
-    def __init__(self, payloads: list[dict[str, Any]], falla: bool = False) -> None:
+    def __init__(
+        self, payloads: list[dict[str, Any]], falla: bool = False, cortado: bool = False
+    ) -> None:
         self._payloads = payloads
         self._falla = falla
+        #: Simula un scroll que llegó al límite: Qdrant devuelve el offset de la
+        #: siguiente página en vez de None.
+        self._cortado = cortado
         self.llamadas = 0
 
     def scroll(self, **kwargs):
@@ -36,7 +41,7 @@ class FakeClient:
         if self._falla:
             raise RuntimeError("Qdrant no responde")
         puntos = [type("P", (), {"payload": p})() for p in self._payloads]
-        return puntos, None
+        return puntos, ("siguiente-pagina" if self._cortado else None)
 
 
 def _settings(**kwargs) -> Settings:
@@ -137,3 +142,25 @@ def test_fragmentos_repetidos_no_se_duplican() -> None:
     cliente = FakeClient([_payload(0, "Uno."), _payload(1, "Uno."), _payload(2, "Dos.")])
     salida = expand_to_parents([recuperado], cliente, _settings())
     assert salida[0].payload["texto"] == "Uno.\nDos."
+
+
+def test_scroll_cortado_en_el_limite_no_recompone_articulos_incompletos() -> None:
+    """Con el scroll cortado, los hermanos de un artículo pueden estar a medias.
+
+    El scroll recorre por id de punto, no por artículo: el corte deja cualquier
+    subconjunto. Antes se recomponía con lo que hubiera, y el fragmento
+    recuperado podía quedar sustituido por otros apartados sin él.
+    """
+    recuperado = RetrievedChunk(id="p1", score=0.9, payload=_payload(1, "Apartado 2."))
+    cliente = FakeClient([_payload(0, "Apartado 1."), _payload(2, "Apartado 3.")], cortado=True)
+    salida = expand_to_parents([recuperado], cliente, _settings())
+    assert salida == [recuperado]
+
+
+def test_no_sustituye_el_fragmento_si_no_esta_entre_sus_hermanos() -> None:
+    """Índice a medio reindexar: los hermanos traídos no incluyen la evidencia."""
+    recuperado = RetrievedChunk(id="p1", score=0.9, payload=_payload(1, "Texto recuperado."))
+    cliente = FakeClient([_payload(0, "Apartado 1."), _payload(1, "Otra versión.")])
+    salida = expand_to_parents([recuperado], cliente, _settings())
+    assert salida[0].payload["texto"] == "Texto recuperado."
+    assert "expandido" not in salida[0].payload
