@@ -95,6 +95,10 @@ def test_redacta_la_pii_basica(texto: str, marcador: str, dato: str) -> None:
         # Paréntesis y puntos sin el prefijo +34 no son un teléfono ni un IBAN.
         "artículo 612 (612) 345 678 del texto refundido",
         "un importe de 1.234.567.890.123 euros",
+        # Seudónimos hexadecimales de este módulo: 7 cifras y una letra dentro
+        # del hash no son un DNI (antes salía «ruta:cedf[DNI]»).
+        "ruta:cedf2572542c y ruta:c9ed380f30d3 (local:cb4b0a839480)",
+        "ruta:78bfd3062065 y ruta:32e667e2cf92",
     ],
 )
 def test_no_redacta_referencias_normativas_ni_importes(texto: str) -> None:
@@ -508,3 +512,15 @@ def test_scrub_no_toca_los_marcos_ni_parte_de_una_palabra() -> None:
 def test_scrub_ignora_los_textos_de_menos_de_tres_caracteres() -> None:
     assert privacy.scrub("ab a abc", ["ab", "a", ""]) == "ab a abc"
     assert privacy.scrub("abc xabc", ["abc"]) == "[retirado] xabc"
+
+
+def test_los_seudonimos_no_se_redactan_como_dni() -> None:
+    """Un seudónimo de ruta o de id debe salir intacto del saneado de PII: es lo
+    que el operador busca con ``python -m normarag.privacy``. Con la regla anterior
+    del DNI, un porcentaje apreciable de hashes perdía su parte central."""
+    rotos = [
+        texto
+        for i in range(3000)
+        if privacy.redact_pii(texto := f"ruta:{_hmac(str(i).encode(), 12)}") != texto
+    ]
+    assert rotos == []
