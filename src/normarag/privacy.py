@@ -166,10 +166,14 @@ _PII_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]
     # Ñ, O ni U).
     (re.compile(r"\b[XYZ][ -]?\d{7,8}[ -]?[A-HJ-NP-TV-Z]\b", re.IGNORECASE), "[NIE]"),
     # DNI: 7 u 8 cifras, con o sin puntos o espacios de millar, y la letra de
-    # control, pegada o no, también al texto de delante («DNI12345678Z»).
+    # control, pegada o no, también al texto de delante («DNI12345678Z»). No
+    # empieza detrás de una letra hexadecimal en minúscula: los seudónimos de
+    # este módulo (``ruta:cedf2572542c``, ``local:<hex>``) contienen tiradas de 7
+    # cifras seguidas de una letra y se redactaban como «ruta:cedf[DNI]», con lo
+    # que el log ya no permitía identificar el fichero.
     (
         re.compile(
-            r"(?<![\d.])(?P<number>\d{1,2}[ .]?\d{3}[ .]?\d{3})(?P<sep>[ -]?)"
+            r"(?<![\d.])(?-i:(?<![a-f]))(?P<number>\d{1,2}[ .]?\d{3}[ .]?\d{3})(?P<sep>[ -]?)"
             r"(?P<letter>[A-HJ-NP-TV-Z])(?![A-Za-z0-9])",
             re.IGNORECASE,
         ),
