@@ -32,6 +32,35 @@ class RetrievedChunk:
     payload: dict[str, Any] = field(default_factory=dict)
 
 
+#: Fragmentos de un documento que ``get_document_page`` inspecciona como mucho
+#: por petición. El ``scroll`` de Qdrant devuelve los puntos sin ordenar (ordenar
+#: por ``orden`` en el servidor exigiría un índice de payload numérico que la
+#: colección no tiene y una paginación por valor, no por ``offset``), así que
+#: cada página obliga a leer las claves de orden de todo el documento: el tope
+#: acota lo que puede costar una petición a un endpoint público (30/min por
+#: IP). Por encima del tope la página se sirve con ``truncated=True`` y los
+#: fragmentos que quedaron sin leer no son alcanzables con ``offset``.
+MAX_FRAGMENTOS_DOCUMENTO = 5000
+#: Puntos por llamada al ``scroll`` de claves.
+_LOTE_SCROLL = 256
+
+
+@dataclass(slots=True)
+class DocumentPage:
+    """Página de fragmentos de un documento (``GET /documents/{doc_id}``).
+
+    ``cabecera`` es el payload de un fragmento del documento (el primero de la
+    página o, si la página está vacía, el primero del documento): de ahí salen
+    título, URL oficial y fecha. Solo es ``None`` si ningún punto lleva ese
+    ``doc_id``, que es lo que distingue una página fuera de rango de un
+    documento que no está indexado.
+    """
+
+    chunks: list[RetrievedChunk] = field(default_factory=list)
+    truncated: bool = False
+    cabecera: dict[str, Any] | None = None
+
+
 class HybridRetriever:
     """Búsqueda híbrida sobre Qdrant con reranking opcional.
 
@@ -247,16 +276,17 @@ class HybridRetriever:
         )
         return [por_id[i] for i in fusionados if i in por_id]
 
-    def get_document_chunks(
-        self, doc_id: str, *, limit: int = 100, offset: int = 0
-    ) -> list[RetrievedChunk]:
-        """Recupera los fragmentos indexados de un ``doc_id`` ordenados por ``orden``.
+    def get_document_page(self, doc_id: str, *, limit: int = 100, offset: int = 0) -> DocumentPage:
+        """Página de fragmentos de un ``doc_id`` ordenados por ``orden``.
 
         Dos pasadas: el ``scroll`` paginado trae solo las claves de orden
-        (``orden``, ``parent_id``) de todos los puntos del documento y, una vez
-        ordenados y recortados a la página, ``retrieve`` trae el payload
-        completo solo de esa página. Antes cada página de una norma larga
-        (miles de fragmentos) descargaba y ordenaba el texto de todos ellos.
+        (``orden``, ``parent_id``) de los puntos del documento, hasta
+        ``MAX_FRAGMENTOS_DOCUMENTO``, y, una vez ordenadas y recortadas a la
+        página, ``retrieve`` trae el payload completo solo de esa página. Antes
+        cada página de una norma larga (miles de fragmentos) descargaba y
+        ordenaba el texto de todos ellos, sin tope. Si el documento supera el
+        tope, la página sale de los primeros ``MAX_FRAGMENTOS_DOCUMENTO`` puntos
+        leídos y ``truncated`` lo señala.
 
         No necesita embeddings: solo el cliente Qdrant (antes ``_ensure_ready``
         cargaba también el modelo de embeddings para una consulta por id).
@@ -274,11 +304,18 @@ class HybridRetriever:
         )
         claves: list[tuple[int, str, str]] = []
         next_offset = None
+        truncated = False
         while True:
+            restantes = MAX_FRAGMENTOS_DOCUMENTO - len(claves)
+            if restantes <= 0:
+                # Quedan puntos por leer (si no, el bucle habría terminado en la
+                # vuelta anterior) y ya se ha llegado al tope: listado incompleto.
+                truncated = True
+                break
             lote, next_offset = self._client.scroll(
                 collection_name=self._settings.qdrant_collection,
                 scroll_filter=scroll_filter,
-                limit=256,
+                limit=min(_LOTE_SCROLL, restantes),
                 offset=next_offset,
                 with_payload=models.PayloadSelectorInclude(include=["orden", "parent_id"]),
                 with_vectors=False,
@@ -290,23 +327,35 @@ class HybridRetriever:
                 )
             if next_offset is None or not lote:
                 break
+        if not claves:
+            return DocumentPage()
         claves.sort()
         start = max(0, offset)
         pagina = [punto_id for _, _, punto_id in claves[start : start + max(1, limit)]]
-        if not pagina:
-            return []
+        # Con la página vacía (``offset`` más allá del final) la cabecera sale del
+        # primer fragmento del documento: así el que llama distingue ese caso de
+        # un documento que no está indexado.
+        ids = pagina or [claves[0][2]]
         puntos = self._client.retrieve(
             collection_name=self._settings.qdrant_collection,
-            ids=pagina,
+            ids=ids,
             with_payload=True,
             with_vectors=False,
         )
-        por_id = {str(p.id): p for p in puntos}
-        return [
-            RetrievedChunk(id=punto_id, score=1.0, payload=dict(por_id[punto_id].payload or {}))
+        por_id = {str(p.id): dict(p.payload or {}) for p in puntos}
+        chunks = [
+            RetrievedChunk(id=punto_id, score=1.0, payload=por_id[punto_id])
             for punto_id in pagina
             if punto_id in por_id
         ]
+        cabecera = chunks[0].payload if chunks else por_id.get(ids[0])
+        return DocumentPage(chunks=chunks, truncated=truncated, cabecera=cabecera)
+
+    def get_document_chunks(
+        self, doc_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[RetrievedChunk]:
+        """Fragmentos de la página de ``get_document_page``, sin los metadatos de paginación."""
+        return self.get_document_page(doc_id, limit=limit, offset=offset).chunks
 
 
 def _orden(valor: Any) -> int:

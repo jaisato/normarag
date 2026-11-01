@@ -16,7 +16,7 @@ from normarag.api.app import create_app
 from normarag.api.deps import get_generator, get_ingest_runner, get_retriever
 from normarag.config import Settings, get_settings
 from normarag.generation.prompts import NO_EVIDENCE_ANSWER
-from normarag.retrieval.hybrid import RetrievedChunk
+from normarag.retrieval.hybrid import DocumentPage, RetrievedChunk
 
 ANSWER = "El plazo máximo para resolver es de tres meses [BOE-A-2015-10565, art. 21]."
 
@@ -50,6 +50,9 @@ class FakeRetriever:
         self.last_top_k: int | None = None
         self.last_filters = None
         self.last_expand_parents: bool | None = None
+        # Lo que el retriever real señala cuando el documento supera el tope de
+        # fragmentos por petición; la API debe propagarlo tal cual.
+        self.truncated = False
 
     def search(self, query, *, top_k=None, filters=None, expand_parents=False):
         self.calls.append(query)
@@ -58,18 +61,18 @@ class FakeRetriever:
         self.last_expand_parents = expand_parents
         return list(self.chunks), self.reranked
 
-    def get_document_chunks(
-        self, doc_id: str, *, limit: int = 100, offset: int = 0
-    ) -> list[RetrievedChunk]:
-        matched = [c for c in self.chunks if c.payload.get("doc_id") == doc_id]
-        matched.sort(
-            key=lambda c: (
-                int(c.payload.get("orden", 0)),
-                str(c.payload.get("parent_id", "")),
-                c.id,
-            )
+    def get_document_page(self, doc_id: str, *, limit: int = 100, offset: int = 0) -> DocumentPage:
+        """Doble de la capa de API: la ordenación y el tope reales se prueban en
+        tests/test_document_chunks.py contra el scroll de Qdrant."""
+        matched = sorted(
+            (c for c in self.chunks if c.payload.get("doc_id") == doc_id),
+            key=lambda c: int(c.payload.get("orden", 0)),
         )
-        return matched[offset : offset + limit]
+        return DocumentPage(
+            chunks=matched[offset : offset + limit],
+            truncated=self.truncated,
+            cabecera=matched[0].payload if matched else None,
+        )
 
 
 class FakeGenerator:
@@ -696,6 +699,7 @@ def test_get_document_devuelve_fragmentos_o_404(api) -> None:
     assert body["doc_id"] == "BOE-A-2015-10565"
     assert body["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
     assert [c["articulo"] for c in body["chunks"]] == ["Artículo 2", "Artículo 10"]
+    assert body["truncated"] is False
 
     pagina2 = client.get("/documents/BOE-A-2015-10565?limit=1&offset=1").json()
     assert [c["articulo"] for c in pagina2["chunks"]] == ["Artículo 10"]
@@ -710,6 +714,15 @@ def test_get_document_devuelve_fragmentos_o_404(api) -> None:
     assert fuera.json()["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
     assert fuera.json()["chunks"] == []
     assert client.get("/documents/BOE-A-1900-00001?offset=5").status_code == 404
+
+
+def test_get_document_propaga_truncated(api) -> None:
+    """Un documento por encima del tope de fragmentos llega al cliente como ``truncated``."""
+    client, retriever, _ = api
+    retriever.truncated = True
+    body = client.get("/documents/BOE-A-2015-10565").json()
+    assert body["truncated"] is True
+    assert len(body["chunks"]) == 1
 
 
 def test_ui_helpers_filtros_y_documento_por_id(respx_mock):
