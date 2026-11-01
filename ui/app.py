@@ -21,13 +21,33 @@ API_URL = os.environ.get("NORMARAG_API_URL", "http://localhost:8010").rstrip("/"
 TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
 
-def ask_api(question: str, fuente: str, top_k: int) -> tuple[str, str]:
+def _build_filters(
+    fuente: str = "todas", doc_id: str = "", fecha_corte: str = ""
+) -> dict[str, str]:
+    filters: dict[str, str] = {}
+    if fuente and fuente != "todas":
+        filters["fuente"] = fuente
+    if doc_id and doc_id.strip():
+        filters["doc_id"] = doc_id.strip()
+    if fecha_corte and fecha_corte.strip():
+        filters["fecha_corte"] = fecha_corte.strip()
+    return filters
+
+
+def ask_api(
+    question: str,
+    fuente: str,
+    top_k: int,
+    doc_id: str = "",
+    fecha_corte: str = "",
+) -> tuple[str, str]:
     """Llama a POST /ask y formatea (respuesta, fuentes)."""
     if not question or len(question.strip()) < 3:
         return "Escribe una pregunta de al menos 3 caracteres.", ""
     payload: dict[str, object] = {"question": question.strip(), "top_k": int(top_k)}
-    if fuente and fuente != "todas":
-        payload["filters"] = {"fuente": fuente}
+    filters = _build_filters(fuente=fuente, doc_id=doc_id, fecha_corte=fecha_corte)
+    if filters:
+        payload["filters"] = filters
     try:
         response = httpx.post(f"{API_URL}/ask", json=payload, timeout=TIMEOUT)
         response.raise_for_status()
@@ -59,11 +79,35 @@ def ask_api(question: str, fuente: str, top_k: int) -> tuple[str, str]:
     return body.get("answer", ""), "\n".join(sources_lines)
 
 
-def search_api(query: str, top_k: int) -> str:
+def search_api(
+    query: str,
+    top_k: int,
+    doc_id: str = "",
+    fecha_corte: str = "",
+) -> str:
     """Llama a POST /search y devuelve los chunks en JSON legible."""
+    payload: dict[str, object] = {"query": query, "top_k": int(top_k)}
+    filters = _build_filters(doc_id=doc_id, fecha_corte=fecha_corte)
+    if filters:
+        payload["filters"] = filters
     try:
-        response = httpx.post(
-            f"{API_URL}/search", json={"query": query, "top_k": int(top_k)}, timeout=TIMEOUT
+        response = httpx.post(f"{API_URL}/search", json=payload, timeout=TIMEOUT)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        return f"Error llamando a la API ({API_URL}): {exc}"
+    return json.dumps(response.json(), ensure_ascii=False, indent=2)
+
+
+def get_document_api(doc_id: str, limit: int = 100, offset: int = 0) -> str:
+    """Llama a GET /documents/{doc_id} y devuelve metadatos y articulado en JSON."""
+    clean_id = (doc_id or "").strip()
+    if not clean_id:
+        return "Indica un doc_id (por ejemplo, BOE-A-2015-10565)."
+    try:
+        response = httpx.get(
+            f"{API_URL}/documents/{clean_id}",
+            params={"limit": int(limit), "offset": int(offset)},
+            timeout=TIMEOUT,
         )
         response.raise_for_status()
     except httpx.HTTPError as exc:
@@ -88,19 +132,56 @@ def build_demo():
             )
             with gr.Row():
                 fuente = gr.Dropdown(
-                    choices=["todas", "boe", "arxiv"], value="todas", label="Fuente"
+                    choices=["todas", "boe", "arxiv", "local"], value="todas", label="Fuente"
                 )
                 top_k = gr.Slider(1, 20, value=8, step=1, label="top_k")
+            with gr.Row():
+                ask_doc_id = gr.Textbox(
+                    label="doc_id (opcional)", placeholder="BOE-A-2015-10565"
+                )
+                ask_fecha_corte = gr.Textbox(
+                    label="Fecha de corte point-in-time (opcional, YYYY-MM-DD)",
+                    placeholder="2020-12-31",
+                )
             ask_button = gr.Button("Preguntar", variant="primary")
             answer = gr.Markdown(label="Respuesta")
             sources = gr.Markdown(label="Fuentes")
-            ask_button.click(ask_api, inputs=[question, fuente, top_k], outputs=[answer, sources])
+            ask_button.click(
+                ask_api,
+                inputs=[question, fuente, top_k, ask_doc_id, ask_fecha_corte],
+                outputs=[answer, sources],
+            )
         with gr.Tab("Buscar (chunks)"):
             query = gr.Textbox(label="Consulta", placeholder="silencio administrativo plazos")
-            search_top_k = gr.Slider(1, 20, value=8, step=1, label="top_k")
+            with gr.Row():
+                search_top_k = gr.Slider(1, 20, value=8, step=1, label="top_k")
+                search_doc_id = gr.Textbox(
+                    label="doc_id (opcional)", placeholder="BOE-A-2015-10565"
+                )
+                search_fecha_corte = gr.Textbox(
+                    label="Fecha de corte (opcional, YYYY-MM-DD)", placeholder="2020-12-31"
+                )
             search_button = gr.Button("Buscar")
             results = gr.Code(label="Resultados", language="json")
-            search_button.click(search_api, inputs=[query, search_top_k], outputs=[results])
+            search_button.click(
+                search_api,
+                inputs=[query, search_top_k, search_doc_id, search_fecha_corte],
+                outputs=[results],
+            )
+        with gr.Tab("Disposición (doc_id)"):
+            lookup_doc_id = gr.Textbox(
+                label="Identificador de documento (doc_id)", placeholder="BOE-A-2015-10565"
+            )
+            with gr.Row():
+                lookup_limit = gr.Slider(1, 500, value=100, step=10, label="Límite de fragmentos")
+                lookup_offset = gr.Number(value=0, precision=0, label="Offset")
+            lookup_button = gr.Button("Consultar disposición", variant="primary")
+            doc_json = gr.Code(label="Documento y articulado indexado", language="json")
+            lookup_button.click(
+                get_document_api,
+                inputs=[lookup_doc_id, lookup_limit, lookup_offset],
+                outputs=[doc_json],
+            )
     return demo
 
 
