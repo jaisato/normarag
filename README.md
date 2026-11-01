@@ -244,11 +244,15 @@ Ejemplos de `curl` contra la API:
 curl -s http://localhost:8010/health
 curl -s http://localhost:8010/ready
 
-# Búsqueda híbrida (chunks + scores) con filtros de payload
+# Búsqueda híbrida (chunks + scores) con filtros de payload (incluidos doc_id y fecha_corte point-in-time)
 curl -s -X POST http://localhost:8010/search \
   -H "Content-Type: application/json" \
   -d '{"query": "silencio administrativo", "top_k": 5,
-       "filters": {"fuente": "boe", "fecha_desde": "2015-01-01"}}'
+       "filters": {"fuente": "boe", "fecha_desde": "2015-01-01",
+                   "doc_id": "BOE-A-2015-10565", "fecha_corte": "2020-12-31"}}'
+
+# Inspección directa de una disposición indexada y su articulado ordenado
+curl -s "http://localhost:8010/documents/BOE-A-2015-10565?limit=100&offset=0"
 
 # Pregunta con respuesta citada (no streaming)
 curl -s -X POST http://localhost:8010/ask \

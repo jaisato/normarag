@@ -702,3 +702,70 @@ def test_get_document_devuelve_fragmentos_o_404(api) -> None:
 
     no_existe = client.get("/documents/BOE-A-1900-00001")
     assert no_existe.status_code == 404
+
+
+def test_ui_helpers_filtros_y_documento_por_id(respx_mock):
+    import importlib.util
+    import json as _json
+    from pathlib import Path
+
+    import httpx
+
+    ui_path = Path(__file__).resolve().parent.parent / "ui" / "app.py"
+    spec = importlib.util.spec_from_file_location("normarag_ui_app", ui_path)
+    assert spec and spec.loader
+    ui_app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ui_app)
+
+    ask_route = respx_mock.post(f"{ui_app.API_URL}/ask").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "answer": "Plazo de 3 meses [BOE-A-2015-10565, art. 21].",
+                "citations": [
+                    {
+                        "doc_id": "BOE-A-2015-10565",
+                        "articulo": "21",
+                        "url_oficial": "https://www.boe.es/buscar/act.php?id=BOE-A-2015-10565",
+                    }
+                ],
+                "chunks": [
+                    {
+                        "doc_id": "BOE-A-2015-10565",
+                        "titulo_norma": "Ley 39/2015",
+                        "articulo": "Artículo 21",
+                        "score": 0.912,
+                    }
+                ],
+            },
+        )
+    )
+    ans, src = ui_app.ask_api(
+        "¿Cuál es el plazo?",
+        "boe",
+        5,
+        doc_id="BOE-A-2015-10565",
+        fecha_corte="2020-12-31",
+    )
+    assert "Plazo de 3 meses" in ans
+    assert "BOE-A-2015-10565, art. 21" in src
+    sent_payload = _json.loads(ask_route.calls.last.request.content)
+    assert sent_payload["filters"] == {
+        "fuente": "boe",
+        "doc_id": "BOE-A-2015-10565",
+        "fecha_corte": "2020-12-31",
+    }
+
+    doc_route = respx_mock.get(f"{ui_app.API_URL}/documents/BOE-A-2015-10565").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "doc_id": "BOE-A-2015-10565",
+                "total_chunks": 2,
+                "chunks": [{"chunk_id": "BOE-A-2015-10565#art-1#c0", "articulo": "Artículo 1"}],
+            },
+        )
+    )
+    out = ui_app.get_document_api("BOE-A-2015-10565", limit=50, offset=0)
+    assert '"total_chunks": 2' in out
+    assert doc_route.calls.last.request.url.params["limit"] == "50"
