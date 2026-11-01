@@ -443,12 +443,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ) as span:
             chunks = getter(doc_id, limit=bounded_limit, offset=bounded_offset)
             span.set(results=len(chunks))
-        if not chunks:
+            # Una página vacía más allá del final no significa que el documento
+            # no exista: antes ``?offset=`` igual o mayor que su número de
+            # fragmentos respondía 404 a un documento indexado. Se mira la
+            # primera página (un solo fragmento) para dar la cabecera.
+            cabecera = chunks or (getter(doc_id, limit=1, offset=0) if bounded_offset else [])
+        if not cabecera:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Documento no encontrado en el índice",
             )
-        first_payload = chunks[0].payload
+        first_payload = cabecera[0].payload
         return DocumentChunksResponse(
             doc_id=str(first_payload.get("doc_id", doc_id)),
             titulo_norma=str(first_payload.get("titulo_norma", "")),

@@ -30,11 +30,14 @@ dependencies = [
     "qdrant-client>=1.12",
     "sqlalchemy>=2.0.30",
     "lxml>=5.2",
-    "litellm>=1.40",
+    # >=1.83: deja fuera las versiones con CVE publicadas (SSRF, fuga de claves
+    # en logs...) y las del incidente de cadena de suministro (1.82.7/1.82.8).
+    "litellm>=1.106.6",  # <1.106.6 arrastra avisos (GHSA-g5ff-637f-6q2m, CVE-2026-84377...)
     "tenacity>=8.3",
     "rq>=1.16",
     "redis>=5.0",
-    "python-multipart>=0.0.9",
+    # >=0.0.22: CVE-2024-24762, CVE-2024-53981 y CVE-2026-24486.
+    "python-multipart>=0.0.31",  # CVE-2026-40347/42561/53538/53539/53540
 ]
 
 [project.optional-dependencies]
