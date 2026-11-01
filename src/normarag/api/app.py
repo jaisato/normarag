@@ -424,17 +424,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         doc_id: str,
         retriever: Annotated[RetrieverLike, Depends(get_retriever)],
         limit: int = 100,
+        offset: int = 0,
     ) -> DocumentChunksResponse:
         """Recupera los fragmentos y metadatos indexados de una disposición por ``doc_id``."""
         bounded_limit = max(1, min(limit, 500))
+        bounded_offset = max(0, offset)
         getter = getattr(retriever, "get_document_chunks", None)
         if not callable(getter):
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="El retriever activo no soporta consulta directa por doc_id",
             )
-        with observe_span("document_lookup", doc_ids=Ids([doc_id]), limit=bounded_limit) as span:
-            chunks = getter(doc_id, limit=bounded_limit)
+        with observe_span(
+            "document_lookup",
+            doc_ids=Ids([doc_id]),
+            limit=bounded_limit,
+            offset=bounded_offset,
+        ) as span:
+            chunks = getter(doc_id, limit=bounded_limit, offset=bounded_offset)
             span.set(results=len(chunks))
         if not chunks:
             raise HTTPException(
