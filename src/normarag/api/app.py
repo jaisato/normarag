@@ -426,10 +426,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit: int = 100,
         offset: int = 0,
     ) -> DocumentChunksResponse:
-        """Recupera los fragmentos y metadatos indexados de una disposición por ``doc_id``."""
+        """Recupera los fragmentos y metadatos indexados de una disposición por ``doc_id``.
+
+        ``truncated`` avisa de que la disposición supera los fragmentos que el
+        servidor inspecciona por petición y el listado paginado es incompleto.
+        """
         bounded_limit = max(1, min(limit, 500))
         bounded_offset = max(0, offset)
-        getter = getattr(retriever, "get_document_chunks", None)
+        getter = getattr(retriever, "get_document_page", None)
         if not callable(getter):
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
@@ -441,26 +445,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             limit=bounded_limit,
             offset=bounded_offset,
         ) as span:
-            chunks = getter(doc_id, limit=bounded_limit, offset=bounded_offset)
-            span.set(results=len(chunks))
-            # Una página vacía más allá del final no significa que el documento
-            # no exista: antes ``?offset=`` igual o mayor que su número de
-            # fragmentos respondía 404 a un documento indexado. Se mira la
-            # primera página (un solo fragmento) para dar la cabecera.
-            cabecera = chunks or (getter(doc_id, limit=1, offset=0) if bounded_offset else [])
-        if not cabecera:
+            pagina = getter(doc_id, limit=bounded_limit, offset=bounded_offset)
+            span.set(results=len(pagina.chunks), truncated=pagina.truncated)
+        # La cabecera solo falta si ningún fragmento lleva ese doc_id. Una página
+        # vacía más allá del final (``offset`` igual o mayor que el número de
+        # fragmentos) es un 200 con ``chunks: []``, no un 404: el documento existe.
+        if pagina.cabecera is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Documento no encontrado en el índice",
             )
-        first_payload = cabecera[0].payload
+        first_payload = pagina.cabecera
         return DocumentChunksResponse(
             doc_id=str(first_payload.get("doc_id", doc_id)),
             titulo_norma=str(first_payload.get("titulo_norma", "")),
             url_oficial=str(first_payload.get("url_oficial", "")),
             fecha_publicacion=str(first_payload.get("fecha_publicacion_iso", "")),
             fuente=str(first_payload.get("fuente", "")),
-            chunks=[_to_chunk_result(c) for c in chunks],
+            chunks=[_to_chunk_result(c) for c in pagina.chunks],
+            truncated=pagina.truncated,
         )
 
     @app.post("/ask", response_model=AskResponse)

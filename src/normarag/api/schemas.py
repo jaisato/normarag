@@ -125,6 +125,9 @@ class DocumentChunksResponse(BaseModel):
     fecha_publicacion: str = ""
     fuente: str = ""
     chunks: list[ChunkResult]
+    # True si la disposición supera los fragmentos que el servidor inspecciona por
+    # petición (``MAX_FRAGMENTOS_DOCUMENTO``): el listado paginado es incompleto.
+    truncated: bool = False
 
 
 class AskRequest(BaseModel):

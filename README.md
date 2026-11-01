@@ -252,6 +252,9 @@ curl -s -X POST http://localhost:8010/search \
                    "doc_id": "BOE-A-2015-10565", "fecha_corte": "2020-12-31"}}'
 
 # Inspección directa de una disposición indexada y su articulado ordenado
+# (paginado con limit <= 500 y offset; un offset más allá del último fragmento
+# devuelve `chunks: []`, y `truncated: true` avisa de que la disposición supera
+# los 5000 fragmentos que el servidor inspecciona por petición)
 curl -s "http://localhost:8010/documents/BOE-A-2015-10565?limit=100&offset=0"
 
 # Pregunta con respuesta citada (no streaming)
