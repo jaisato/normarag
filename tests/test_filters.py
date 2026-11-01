@@ -21,9 +21,11 @@ def test_sin_filtros_no_hay_filtro() -> None:
 
 def test_campos_keyword_se_combinan_en_and() -> None:
     conditions = _conditions(
-        RetrievalFilters(fuente="boe", tipo_norma="legislacion", rango="Ley")
+        RetrievalFilters(
+            fuente="boe", tipo_norma="legislacion", rango="Ley", doc_id="BOE-A-2015-10565"
+        )
     )
-    assert [c.key for c in conditions] == ["fuente", "tipo_norma", "rango"]
+    assert [c.key for c in conditions] == ["fuente", "tipo_norma", "rango", "doc_id"]
     assert all(isinstance(c.match, models.MatchValue) for c in conditions)
 
 

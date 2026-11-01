@@ -58,6 +58,19 @@ class FakeRetriever:
         self.last_expand_parents = expand_parents
         return list(self.chunks), self.reranked
 
+    def get_document_chunks(
+        self, doc_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[RetrievedChunk]:
+        matched = [c for c in self.chunks if c.payload.get("doc_id") == doc_id]
+        matched.sort(
+            key=lambda c: (
+                int(c.payload.get("orden", 0)),
+                str(c.payload.get("parent_id", "")),
+                c.id,
+            )
+        )
+        return matched[offset : offset + limit]
+
 
 class FakeGenerator:
     def answer(self, question, chunks) -> str:
@@ -616,3 +629,76 @@ def test_admin_ingest_clave_configurada_no_ascii() -> None:
     assert mala.status_code == 401
     assert buena.status_code == 202
     assert runner.enqueued == [("boe", None, None, None)]
+
+
+def test_search_admite_doc_id_y_fecha_corte(api) -> None:
+    client, retriever, _ = api
+    resp = client.post(
+        "/search",
+        json={
+            "query": "plazo para resolver",
+            "filters": {"doc_id": "BOE-A-2015-10565", "fecha_corte": "2020-12-31"},
+        },
+    )
+    assert resp.status_code == 200
+    assert retriever.last_filters.doc_id == "BOE-A-2015-10565"
+    assert retriever.last_filters.fecha_hasta == "2020-12-31"
+
+    conflicto = client.post(
+        "/search",
+        json={
+            "query": "plazo para resolver",
+            "filters": {"fecha_hasta": "2021-01-01", "fecha_corte": "2020-12-31"},
+        },
+    )
+    assert conflicto.status_code == 422
+
+
+def test_get_document_devuelve_fragmentos_o_404(api) -> None:
+    client, retriever, _ = api
+    # Añadir un segundo fragmento (artículo 10, orden 2) con parent_id que ordenaría
+    # antes de art-2 si se ordenase alfabéticamente por parent_id.
+    retriever.chunks = [
+        RetrievedChunk(
+            id="22222222-2222-5222-8222-222222222222",
+            score=0.90,
+            payload={
+                "texto": "Artículo 10.",
+                "doc_id": "BOE-A-2015-10565",
+                "parent_id": "BOE-A-2015-10565#art-10",
+                "articulo": "Artículo 10",
+                "orden": 2,
+                "titulo_norma": "Ley 39/2015, de 1 de octubre",
+                "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-10565",
+                "fecha_publicacion_iso": "2015-10-02",
+                "fuente": "boe",
+            },
+        ),
+        RetrievedChunk(
+            id="11111111-1111-5111-8111-111111111111",
+            score=0.91,
+            payload={
+                "texto": "Artículo 2.",
+                "doc_id": "BOE-A-2015-10565",
+                "parent_id": "BOE-A-2015-10565#art-2",
+                "articulo": "Artículo 2",
+                "orden": 1,
+                "titulo_norma": "Ley 39/2015, de 1 de octubre",
+                "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-10565",
+                "fecha_publicacion_iso": "2015-10-02",
+                "fuente": "boe",
+            },
+        ),
+    ]
+    ok = client.get("/documents/BOE-A-2015-10565")
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["doc_id"] == "BOE-A-2015-10565"
+    assert body["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
+    assert [c["articulo"] for c in body["chunks"]] == ["Artículo 2", "Artículo 10"]
+
+    pagina2 = client.get("/documents/BOE-A-2015-10565?limit=1&offset=1").json()
+    assert [c["articulo"] for c in pagina2["chunks"]] == ["Artículo 10"]
+
+    no_existe = client.get("/documents/BOE-A-1900-00001")
+    assert no_existe.status_code == 404

@@ -16,6 +16,7 @@ class RetrievalFilters:
     fuente: str | None = None  #: "boe" | "arxiv" | "local"
     tipo_norma: str | None = None  #: "legislacion" | "articulo_cientifico" | "documento"
     rango: str | None = None  #: "Ley", "Real Decreto"...
+    doc_id: str | None = None  #: Identificador exacto (p. ej. "BOE-A-2015-10565")
     fecha_desde: str | None = None  #: ISO AAAA-MM-DD (inclusive)
     fecha_hasta: str | None = None  #: ISO AAAA-MM-DD (inclusive)
 
@@ -38,6 +39,7 @@ def build_qdrant_filter(filters: RetrievalFilters | None) -> models.Filter | Non
         ("fuente", filters.fuente),
         ("tipo_norma", filters.tipo_norma),
         ("rango", filters.rango),
+        ("doc_id", filters.doc_id),
     ):
         if value:
             must.append(models.FieldCondition(key=key, match=models.MatchValue(value=value)))

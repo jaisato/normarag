@@ -47,6 +47,7 @@ from normarag.api.schemas import (
     AskResponse,
     ChunkResult,
     CitationModel,
+    DocumentChunksResponse,
     HealthResponse,
     IngestRequest,
     IngestResponse,
@@ -416,6 +417,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         trace_event("search", {"n_results": len(chunks), "reranked": reranked})
         return SearchResponse(
             query=body.query, reranked=reranked, chunks=[_to_chunk_result(c) for c in chunks]
+        )
+
+    @app.get("/documents/{doc_id}", response_model=DocumentChunksResponse)
+    def get_document(
+        doc_id: str,
+        retriever: Annotated[RetrieverLike, Depends(get_retriever)],
+        limit: int = 100,
+        offset: int = 0,
+    ) -> DocumentChunksResponse:
+        """Recupera los fragmentos y metadatos indexados de una disposición por ``doc_id``."""
+        bounded_limit = max(1, min(limit, 500))
+        bounded_offset = max(0, offset)
+        getter = getattr(retriever, "get_document_chunks", None)
+        if not callable(getter):
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="El retriever activo no soporta consulta directa por doc_id",
+            )
+        with observe_span(
+            "document_lookup",
+            doc_ids=Ids([doc_id]),
+            limit=bounded_limit,
+            offset=bounded_offset,
+        ) as span:
+            chunks = getter(doc_id, limit=bounded_limit, offset=bounded_offset)
+            span.set(results=len(chunks))
+        if not chunks:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Documento no encontrado en el índice",
+            )
+        first_payload = chunks[0].payload
+        return DocumentChunksResponse(
+            doc_id=str(first_payload.get("doc_id", doc_id)),
+            titulo_norma=str(first_payload.get("titulo_norma", "")),
+            url_oficial=str(first_payload.get("url_oficial", "")),
+            fecha_publicacion=str(first_payload.get("fecha_publicacion_iso", "")),
+            fuente=str(first_payload.get("fuente", "")),
+            chunks=[_to_chunk_result(c) for c in chunks],
         )
 
     @app.post("/ask", response_model=AskResponse)
