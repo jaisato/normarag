@@ -702,3 +702,11 @@ def test_get_document_devuelve_fragmentos_o_404(api) -> None:
 
     no_existe = client.get("/documents/BOE-A-1900-00001")
     assert no_existe.status_code == 404
+
+    # Más allá del último fragmento: página vacía de un documento que sí existe.
+    fuera = client.get("/documents/BOE-A-2015-10565?limit=10&offset=2")
+    assert fuera.status_code == 200
+    assert fuera.json()["doc_id"] == "BOE-A-2015-10565"
+    assert fuera.json()["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
+    assert fuera.json()["chunks"] == []
+    assert client.get("/documents/BOE-A-1900-00001?offset=5").status_code == 404

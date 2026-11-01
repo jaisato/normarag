@@ -53,11 +53,14 @@ class HybridRetriever:
         self._embedder = embedder
         self._reranker = reranker or CrossEncoderReranker(settings)
 
-    def _ensure_ready(self) -> None:
+    def _ensure_client(self) -> None:
         if self._client is None:
             from normarag.indexing.collection import get_client
 
             self._client = get_client(self._settings)
+
+    def _ensure_ready(self) -> None:
+        self._ensure_client()
         if self._embedder is None:
             from normarag.indexing.embedder import build_embedder
 
@@ -247,8 +250,18 @@ class HybridRetriever:
     def get_document_chunks(
         self, doc_id: str, *, limit: int = 100, offset: int = 0
     ) -> list[RetrievedChunk]:
-        """Recupera los fragmentos indexados de un ``doc_id`` ordenados por ``orden``."""
-        self._ensure_ready()
+        """Recupera los fragmentos indexados de un ``doc_id`` ordenados por ``orden``.
+
+        Dos pasadas: el ``scroll`` paginado trae solo las claves de orden
+        (``orden``, ``parent_id``) de todos los puntos del documento y, una vez
+        ordenados y recortados a la página, ``retrieve`` trae el payload
+        completo solo de esa página. Antes cada página de una norma larga
+        (miles de fragmentos) descargaba y ordenaba el texto de todos ellos.
+
+        No necesita embeddings: solo el cliente Qdrant (antes ``_ensure_ready``
+        cargaba también el modelo de embeddings para una consulta por id).
+        """
+        self._ensure_client()
         from qdrant_client import models
 
         scroll_filter = models.Filter(
@@ -259,7 +272,7 @@ class HybridRetriever:
                 )
             ]
         )
-        puntos: list[Any] = []
+        claves: list[tuple[int, str, str]] = []
         next_offset = None
         while True:
             lote, next_offset = self._client.scroll(
@@ -267,21 +280,47 @@ class HybridRetriever:
                 scroll_filter=scroll_filter,
                 limit=256,
                 offset=next_offset,
-                with_payload=True,
+                with_payload=models.PayloadSelectorInclude(include=["orden", "parent_id"]),
+                with_vectors=False,
             )
-            puntos.extend(lote)
+            for punto in lote:
+                payload = punto.payload or {}
+                claves.append(
+                    (_orden(payload.get("orden")), str(payload.get("parent_id", "")), str(punto.id))
+                )
             if next_offset is None or not lote:
                 break
-        chunks = [
-            RetrievedChunk(id=str(p.id), score=1.0, payload=dict(p.payload or {}))
-            for p in puntos
-        ]
-        chunks.sort(
-            key=lambda c: (
-                int(c.payload.get("orden", 0)),
-                str(c.payload.get("parent_id", "")),
-                c.id,
-            )
-        )
+        claves.sort()
         start = max(0, offset)
-        return chunks[start : start + max(1, limit)]
+        pagina = [punto_id for _, _, punto_id in claves[start : start + max(1, limit)]]
+        if not pagina:
+            return []
+        puntos = self._client.retrieve(
+            collection_name=self._settings.qdrant_collection,
+            ids=pagina,
+            with_payload=True,
+            with_vectors=False,
+        )
+        por_id = {str(p.id): p for p in puntos}
+        return [
+            RetrievedChunk(id=punto_id, score=1.0, payload=dict(por_id[punto_id].payload or {}))
+            for punto_id in pagina
+            if punto_id in por_id
+        ]
+
+
+def _orden(valor: Any) -> int:
+    """``orden`` del payload como entero; uno ausente o corrupto va al final.
+
+    ``int()`` directo convertía un payload con ``orden`` no numérico (o nulo)
+    en un 500 de ``GET /documents/{doc_id}``.
+    """
+    if isinstance(valor, bool):
+        return _ORDEN_DESCONOCIDO
+    try:
+        return int(valor)
+    except (TypeError, ValueError, OverflowError):
+        return _ORDEN_DESCONOCIDO
+
+
+_ORDEN_DESCONOCIDO = 2**62
