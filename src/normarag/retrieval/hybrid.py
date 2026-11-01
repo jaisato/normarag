@@ -243,3 +243,34 @@ class HybridRetriever:
             len(fusionados),
         )
         return [por_id[i] for i in fusionados if i in por_id]
+
+    def get_document_chunks(self, doc_id: str, *, limit: int = 100) -> list[RetrievedChunk]:
+        """Recupera los fragmentos indexados de un ``doc_id`` ordenados por artículo y orden."""
+        self._ensure_ready()
+        from qdrant_client import models
+
+        puntos, _ = self._client.scroll(
+            collection_name=self._settings.qdrant_collection,
+            scroll_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="doc_id",
+                        match=models.MatchValue(value=doc_id),
+                    )
+                ]
+            ),
+            limit=limit,
+            with_payload=True,
+        )
+        chunks = [
+            RetrievedChunk(id=str(p.id), score=1.0, payload=dict(p.payload or {}))
+            for p in puntos
+        ]
+        chunks.sort(
+            key=lambda c: (
+                str(c.payload.get("parent_id", "")),
+                int(c.payload.get("orden", 0)),
+                c.id,
+            )
+        )
+        return chunks

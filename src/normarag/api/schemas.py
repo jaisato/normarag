@@ -50,15 +50,27 @@ class SearchFilters(BaseModel):
     fuente: str | None = None
     tipo_norma: str | None = None
     rango: str | None = None
+    doc_id: str | None = Field(
+        default=None, description="Identificador exacto del documento (p. ej. BOE-A-2015-10565)"
+    )
     fecha_desde: str | None = Field(default=None, description="ISO AAAA-MM-DD (inclusive)")
     fecha_hasta: str | None = Field(default=None, description="ISO AAAA-MM-DD (inclusive)")
+    fecha_corte: str | None = Field(
+        default=None,
+        description="ISO AAAA-MM-DD: atajo para normativa publicada hasta esa fecha (inclusive)",
+    )
 
-    _normaliza_fechas = field_validator("fecha_desde", "fecha_hasta")(_validate_iso_date)
+    _normaliza_fechas = field_validator("fecha_desde", "fecha_hasta", "fecha_corte")(
+        _validate_iso_date
+    )
 
     @model_validator(mode="after")
     def _rango_coherente(self) -> SearchFilters:
-        if self.fecha_desde and self.fecha_hasta and self.fecha_desde > self.fecha_hasta:
-            raise ValueError("fecha_desde no puede ser posterior a fecha_hasta")
+        if self.fecha_corte and self.fecha_hasta and self.fecha_hasta != self.fecha_corte:
+            raise ValueError("fecha_corte no puede combinarse con una fecha_hasta distinta")
+        hasta = self.fecha_hasta or self.fecha_corte
+        if self.fecha_desde and hasta and self.fecha_desde > hasta:
+            raise ValueError("fecha_desde no puede ser posterior a fecha_hasta/fecha_corte")
         return self
 
     def to_retrieval_filters(self) -> RetrievalFilters:
@@ -67,8 +79,9 @@ class SearchFilters(BaseModel):
             fuente=self.fuente,
             tipo_norma=self.tipo_norma,
             rango=self.rango,
+            doc_id=self.doc_id,
             fecha_desde=self.fecha_desde,
-            fecha_hasta=self.fecha_hasta,
+            fecha_hasta=self.fecha_hasta or self.fecha_corte,
         )
 
 
@@ -100,6 +113,17 @@ class SearchResponse(BaseModel):
 
     query: str
     reranked: bool
+    chunks: list[ChunkResult]
+
+
+class DocumentChunksResponse(BaseModel):
+    """Respuesta de GET /documents/{doc_id}."""
+
+    doc_id: str
+    titulo_norma: str = ""
+    url_oficial: str = ""
+    fecha_publicacion: str = ""
+    fuente: str = ""
     chunks: list[ChunkResult]
 
 

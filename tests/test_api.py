@@ -58,6 +58,9 @@ class FakeRetriever:
         self.last_expand_parents = expand_parents
         return list(self.chunks), self.reranked
 
+    def get_document_chunks(self, doc_id: str, *, limit: int = 100) -> list[RetrievedChunk]:
+        return [c for c in self.chunks if c.payload.get("doc_id") == doc_id][:limit]
+
 
 class FakeGenerator:
     def answer(self, question, chunks) -> str:
@@ -616,3 +619,40 @@ def test_admin_ingest_clave_configurada_no_ascii() -> None:
     assert mala.status_code == 401
     assert buena.status_code == 202
     assert runner.enqueued == [("boe", None, None, None)]
+
+
+def test_search_admite_doc_id_y_fecha_corte(api) -> None:
+    client, retriever, _ = api
+    resp = client.post(
+        "/search",
+        json={
+            "query": "plazo para resolver",
+            "filters": {"doc_id": "BOE-A-2015-10565", "fecha_corte": "2020-12-31"},
+        },
+    )
+    assert resp.status_code == 200
+    assert retriever.last_filters.doc_id == "BOE-A-2015-10565"
+    assert retriever.last_filters.fecha_hasta == "2020-12-31"
+
+    conflicto = client.post(
+        "/search",
+        json={
+            "query": "plazo para resolver",
+            "filters": {"fecha_hasta": "2021-01-01", "fecha_corte": "2020-12-31"},
+        },
+    )
+    assert conflicto.status_code == 422
+
+
+def test_get_document_devuelve_fragmentos_o_404(api) -> None:
+    client, _, _ = api
+    ok = client.get("/documents/BOE-A-2015-10565")
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["doc_id"] == "BOE-A-2015-10565"
+    assert body["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
+    assert len(body["chunks"]) == 1
+    assert body["chunks"][0]["articulo"] == "Artículo 21"
+
+    no_existe = client.get("/documents/BOE-A-1900-00001")
+    assert no_existe.status_code == 404
