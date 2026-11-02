@@ -32,33 +32,41 @@ class RetrievedChunk:
     payload: dict[str, Any] = field(default_factory=dict)
 
 
-#: Fragmentos de un documento que ``get_document_page`` inspecciona como mucho
-#: por petición. El ``scroll`` de Qdrant devuelve los puntos sin ordenar (ordenar
-#: por ``orden`` en el servidor exigiría un índice de payload numérico que la
-#: colección no tiene y una paginación por valor, no por ``offset``), así que
-#: cada página obliga a leer las claves de orden de todo el documento: el tope
-#: acota lo que puede costar una petición a un endpoint público (30/min por
-#: IP). Por encima del tope la página se sirve con ``truncated=True`` y los
-#: fragmentos que quedaron sin leer no son alcanzables con ``offset``.
+#: Tope de seguridad de los dos caminos que leen claves de orden de muchos
+#: fragmentos de una vez: la cola de fragmentos sin ``orden`` numérico (ausente,
+#: nulo o texto, que van al final del documento) y el barrido de respaldo para
+#: un ``orden`` anómalo (ver ``HybridRetriever.get_document_page``). Una página
+#: normal no lo toca: lee solo sus propios fragmentos, esté donde esté.
 MAX_FRAGMENTOS_DOCUMENTO = 5000
-#: Puntos por llamada al ``scroll`` de claves.
+#: Puntos por llamada al ``scroll`` de claves (cola y barrido).
 _LOTE_SCROLL = 256
+#: Conteos como mucho para situar un borde de página entre los huecos de
+#: ``orden`` (galope y bisección: unos 40 para un hueco de un millón de
+#: valores). Si no basta, el orden se trata como anómalo.
+_MAX_CONTEOS_BORDE = 64
 
 
 @dataclass(slots=True)
 class DocumentPage:
     """Página de fragmentos de un documento (``GET /documents/{doc_id}``).
 
-    ``cabecera`` es el payload de un fragmento del documento (el primero de la
-    página o, si la página está vacía, el primero del documento): de ahí salen
-    título, URL oficial y fecha. Solo es ``None`` si ningún punto lleva ese
-    ``doc_id``, que es lo que distingue una página fuera de rango de un
-    documento que no está indexado.
+    ``total`` es el número de fragmentos indexados del documento (``count``
+    exacto) y ``cabecera`` el payload de uno de ellos (el primero de la página
+    o, si la página está vacía, el primero del documento): de ahí salen título,
+    URL oficial y fecha. Solo es ``None`` si ningún punto lleva ese ``doc_id``,
+    que es lo que distingue una página fuera de rango de un documento que no
+    está indexado. ``truncated`` solo se activa en el barrido de respaldo,
+    cuando el documento supera ``MAX_FRAGMENTOS_DOCUMENTO``.
     """
 
     chunks: list[RetrievedChunk] = field(default_factory=list)
     truncated: bool = False
     cabecera: dict[str, Any] | None = None
+    total: int = 0
+
+
+class _OrdenAnomalo(Exception):
+    """El ``orden`` del documento no permite paginar por rangos de valores."""
 
 
 class HybridRetriever:
@@ -277,46 +285,228 @@ class HybridRetriever:
         return [por_id[i] for i in fusionados if i in por_id]
 
     def get_document_page(self, doc_id: str, *, limit: int = 100, offset: int = 0) -> DocumentPage:
-        """Página de fragmentos de un ``doc_id`` ordenados por ``orden``.
+        """Página de fragmentos de un ``doc_id`` en el orden del documento.
 
-        Dos pasadas: el ``scroll`` paginado trae solo las claves de orden
-        (``orden``, ``parent_id``) de los puntos del documento, hasta
-        ``MAX_FRAGMENTOS_DOCUMENTO``, y, una vez ordenadas y recortadas a la
-        página, ``retrieve`` trae el payload completo solo de esa página. Antes
-        cada página de una norma larga (miles de fragmentos) descargaba y
-        ordenaba el texto de todos ellos, sin tope. Si el documento supera el
-        tope, la página sale de los primeros ``MAX_FRAGMENTOS_DOCUMENTO`` puntos
-        leídos y ``truncated`` lo señala.
+        Las posiciones son las de la ordenación por (``orden``, ``parent_id``,
+        id), con los fragmentos de ``orden`` ausente o no numérico al final.
+        Se resuelven con filtros sobre ``orden`` en Qdrant, sin leer el
+        documento entero, así que cualquier página cuesta lo mismo:
 
-        No necesita embeddings: solo el cliente Qdrant (antes ``_ensure_ready``
-        cargaba también el modelo de embeddings para una consulta por id).
+        1. ``count`` exacto del documento: ``total`` (0: no está indexado).
+        2. Las claves de la cola sin ``orden`` numérico (normalmente vacía).
+        3. Los bordes de la página en valores de ``orden``. La ingesta numera los
+           fragmentos 0, 1, 2… pero deduplica después de numerar, así que puede
+           haber huecos: la posición ``p`` es el valor ``v`` con ``count(0 <=
+           orden < v) == p``. Sin huecos, ``v == p`` y basta un conteo; con
+           huecos, unos pocos más (``_valor_en_posicion``).
+        4. Un ``scroll`` de ``desde <= orden < hasta`` con el payload completo:
+           solo los fragmentos de la página.
+
+        Vale para colecciones ya desplegadas sin reindexar: Qdrant filtra por
+        ``orden`` sin índice de payload (dentro de los puntos del ``doc_id``, que
+        sí lo tiene) y usa el índice entero que ``ensure_collection`` crea ahora.
+
+        Si el ``orden`` no encaja (repetidos de una versión anterior sin barrer
+        justo en el borde de la página, negativos, números escritos como texto,
+        una cola mayor que ``MAX_FRAGMENTOS_DOCUMENTO``), la página sale del
+        barrido de claves de antes, acotado a ese tope; ``truncated`` avisa si
+        quedó documento sin leer. No necesita embeddings: solo el cliente Qdrant.
         """
         self._ensure_client()
+        limit = max(1, limit)
+        offset = max(0, offset)
+        documento = _condicion_documento(doc_id)
+        total = self._contar([documento])
+        if total == 0:
+            return DocumentPage()
+        try:
+            return self._pagina_por_rangos(documento, total, limit, offset)
+        except _OrdenAnomalo as motivo:
+            logger.warning(
+                "Orden anómalo en %s (%s): la página sale del barrido acotado",
+                privacy.safe_id(doc_id),
+                motivo,
+            )
+            return self._pagina_por_barrido(documento, total, limit, offset)
+
+    def get_document_chunks(
+        self, doc_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[RetrievedChunk]:
+        """Fragmentos de la página de ``get_document_page``, sin los metadatos de paginación."""
+        return self.get_document_page(doc_id, limit=limit, offset=offset).chunks
+
+    def _pagina_por_rangos(
+        self, documento: Any, total: int, limit: int, offset: int
+    ) -> DocumentPage:
+        """La página con rangos de ``orden``: bloque numérico y, detrás, la cola."""
+        cola = self._cola_sin_orden(documento)
+        bloque = total - len(cola)
+        fin = offset + limit
+        chunks: list[RetrievedChunk] = []
+        if offset < bloque:
+            chunks = self._tramo_del_bloque(documento, offset, min(fin, bloque))
+        if fin > bloque:
+            chunks += self._recuperar(
+                [clave[2] for clave in cola[max(0, offset - bloque) : fin - bloque]]
+            )
+        cabecera: dict[str, Any] | None
+        if chunks:
+            cabecera = chunks[0].payload
+        elif bloque > 0:
+            cabecera = self._tramo_del_bloque(documento, 0, 1)[0].payload
+        else:
+            primero = self._recuperar([clave[2] for clave in cola[:1]])
+            cabecera = primero[0].payload if primero else None
+        return DocumentPage(chunks=chunks, cabecera=cabecera, total=total)
+
+    def _cola_sin_orden(self, documento: Any) -> list[tuple[int, str, str]]:
+        """Claves ordenadas de los fragmentos sin ``orden`` numérico ``>= 0``.
+
+        Son los que van al final del documento (``orden`` ausente, nulo, texto o
+        booleano). Un negativo o un número escrito como texto se ordenaría antes
+        que ellos, entre los numéricos: eso, o una cola mayor que el tope, es un
+        orden anómalo.
+        """
         from qdrant_client import models
 
-        scroll_filter = models.Filter(
-            must=[
-                models.FieldCondition(
-                    key="doc_id",
-                    match=models.MatchValue(value=doc_id),
-                )
-            ]
+        claves = self._claves(
+            models.Filter(must=[documento], must_not=[_rango_orden(0)]),
+            tope=MAX_FRAGMENTOS_DOCUMENTO + 1,
         )
+        if len(claves) > MAX_FRAGMENTOS_DOCUMENTO:
+            raise _OrdenAnomalo("demasiados fragmentos sin orden numérico")
+        if any(clave[0] != _ORDEN_DESCONOCIDO for clave in claves):
+            raise _OrdenAnomalo("orden negativo o numérico escrito como texto")
+        claves.sort()
+        return claves
+
+    def _tramo_del_bloque(self, documento: Any, inicio: int, fin: int) -> list[RetrievedChunk]:
+        """Fragmentos de ``orden`` numérico en las posiciones ``[inicio, fin)``, en orden.
+
+        Lo normal (sin huecos dentro de la página) es un único ``scroll`` de la
+        ventana ``[desde, desde + cuantos)``. Si trae otro número de fragmentos
+        (huecos, o repetidos que no caben), se sitúa también el borde final y se
+        pide de nuevo la página: como mucho el doble de la página, nunca el
+        documento.
+        """
+        cuantos = fin - inicio
+        desde = self._valor_en_posicion(documento, inicio, inicio)
+        puntos = self._puntos_entre(documento, desde, desde + cuantos, cuantos)
+        if len(puntos) != cuantos:
+            hasta = self._valor_en_posicion(documento, fin, desde + cuantos, piso=desde)
+            puntos = self._puntos_entre(documento, desde, hasta, cuantos)
+            if len(puntos) != cuantos:
+                raise _OrdenAnomalo("la página no tiene los fragmentos que dan los conteos")
+        chunks = [
+            RetrievedChunk(id=str(p.id), score=1.0, payload=dict(p.payload or {})) for p in puntos
+        ]
+        chunks.sort(key=_clave_chunk)
+        return chunks
+
+    def _valor_en_posicion(
+        self, documento: Any, posicion: int, desde: int, *, piso: int = 0
+    ) -> int:
+        """Un valor ``v`` de ``orden`` con ``F(v) == posicion``: un borde de página.
+
+        ``F(v)`` es el número de fragmentos con ``0 <= orden < v``. Con
+        ``F(desde) == inicio`` y ``F(hasta) == fin``, el rango ``desde <= orden <
+        hasta`` selecciona justo las posiciones ``[inicio, fin)``. Se prueba
+        primero ``desde`` (sin huecos ni repetidos, ``F(p) == p``: un conteo). Si
+        se queda corto (huecos), galope con saltos que doblan hasta pasarse; si
+        se pasa (repetidos antes de ``desde``), el borde está entre ``piso``
+        (con ``F(piso) < posicion``) y ``desde``. Después, bisección. Si ningún
+        valor da justo ``posicion`` (un grupo de repetidos a caballo del borde),
+        el orden es anómalo.
+        """
+        conteos = 0
+
+        def bajo(valor: int) -> int:
+            nonlocal conteos
+            if valor <= 0:
+                return 0
+            conteos += 1
+            if conteos > _MAX_CONTEOS_BORDE:
+                raise _OrdenAnomalo("demasiados conteos para situar la página")
+            return self._contar([documento, _rango_orden(0, valor)])
+
+        en_desde = bajo(desde)
+        if en_desde == posicion:
+            return desde
+        if en_desde > posicion:
+            corto, largo, en_largo = piso, desde, en_desde
+        else:
+            corto, salto = desde, posicion - en_desde
+            while True:
+                largo = corto + salto
+                en_largo = bajo(largo)
+                if en_largo >= posicion:
+                    break
+                corto, salto = largo, salto * 2
+        # Bisección con F(corto) < posicion <= F(largo).
+        while en_largo > posicion and largo - corto > 1:
+            medio = (corto + largo) // 2
+            en_medio = bajo(medio)
+            if en_medio >= posicion:
+                largo, en_largo = medio, en_medio
+            else:
+                corto = medio
+        if en_largo != posicion:
+            raise _OrdenAnomalo("valores de orden repetidos en el borde de la página")
+        return largo
+
+    def _puntos_entre(self, documento: Any, desde: int, hasta: int, cuantos: int) -> list[Any]:
+        """Hasta ``cuantos + 1`` puntos con ``desde <= orden < hasta`` y su payload completo.
+
+        El ``+ 1`` delata una ventana con más fragmentos de los que se esperan.
+        """
+        from qdrant_client import models
+
+        puntos, _ = self._client.scroll(
+            collection_name=self._settings.qdrant_collection,
+            scroll_filter=models.Filter(must=[documento, _rango_orden(desde, hasta)]),
+            limit=cuantos + 1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        return list(puntos)
+
+    def _pagina_por_barrido(
+        self, documento: Any, total: int, limit: int, offset: int
+    ) -> DocumentPage:
+        """Respaldo para un ``orden`` anómalo: ordena en memoria las claves del documento.
+
+        Lee las claves (``orden``, ``parent_id``) de hasta
+        ``MAX_FRAGMENTOS_DOCUMENTO`` puntos, las ordena, recorta la página y trae
+        con ``retrieve`` el payload solo de ella. Por encima del tope, la página
+        sale de los puntos leídos y ``truncated`` lo señala.
+        """
+        from qdrant_client import models
+
+        claves = self._claves(models.Filter(must=[documento]), tope=MAX_FRAGMENTOS_DOCUMENTO)
+        claves.sort()
+        chunks = self._recuperar([clave[2] for clave in claves[offset : offset + limit]])
+        cabecera: dict[str, Any] | None
+        if chunks:
+            cabecera = chunks[0].payload
+        else:
+            primero = self._recuperar([clave[2] for clave in claves[:1]])
+            cabecera = primero[0].payload if primero else None
+        return DocumentPage(
+            chunks=chunks, truncated=total > len(claves), cabecera=cabecera, total=total
+        )
+
+    def _claves(self, filtro: Any, *, tope: int) -> list[tuple[int, str, str]]:
+        """Claves de orden de hasta ``tope`` puntos de ``filtro``, sin ordenar."""
+        from qdrant_client import models
+
         claves: list[tuple[int, str, str]] = []
-        next_offset = None
-        truncated = False
-        while True:
-            restantes = MAX_FRAGMENTOS_DOCUMENTO - len(claves)
-            if restantes <= 0:
-                # Quedan puntos por leer (si no, el bucle habría terminado en la
-                # vuelta anterior) y ya se ha llegado al tope: listado incompleto.
-                truncated = True
-                break
-            lote, next_offset = self._client.scroll(
+        siguiente = None
+        while len(claves) < tope:
+            lote, siguiente = self._client.scroll(
                 collection_name=self._settings.qdrant_collection,
-                scroll_filter=scroll_filter,
-                limit=min(_LOTE_SCROLL, restantes),
-                offset=next_offset,
+                scroll_filter=filtro,
+                limit=min(_LOTE_SCROLL, tope - len(claves)),
+                offset=siguiente,
                 with_payload=models.PayloadSelectorInclude(include=["orden", "parent_id"]),
                 with_vectors=False,
             )
@@ -325,17 +515,14 @@ class HybridRetriever:
                 claves.append(
                     (_orden(payload.get("orden")), str(payload.get("parent_id", "")), str(punto.id))
                 )
-            if next_offset is None or not lote:
+            if siguiente is None or not lote:
                 break
-        if not claves:
-            return DocumentPage()
-        claves.sort()
-        start = max(0, offset)
-        pagina = [punto_id for _, _, punto_id in claves[start : start + max(1, limit)]]
-        # Con la página vacía (``offset`` más allá del final) la cabecera sale del
-        # primer fragmento del documento: así el que llama distingue ese caso de
-        # un documento que no está indexado.
-        ids = pagina or [claves[0][2]]
+        return claves
+
+    def _recuperar(self, ids: list[str]) -> list[RetrievedChunk]:
+        """Payload completo de ``ids``, en ese orden (``retrieve`` no lo garantiza)."""
+        if not ids:
+            return []
         puntos = self._client.retrieve(
             collection_name=self._settings.qdrant_collection,
             ids=ids,
@@ -343,19 +530,22 @@ class HybridRetriever:
             with_vectors=False,
         )
         por_id = {str(p.id): dict(p.payload or {}) for p in puntos}
-        chunks = [
+        return [
             RetrievedChunk(id=punto_id, score=1.0, payload=por_id[punto_id])
-            for punto_id in pagina
+            for punto_id in ids
             if punto_id in por_id
         ]
-        cabecera = chunks[0].payload if chunks else por_id.get(ids[0])
-        return DocumentPage(chunks=chunks, truncated=truncated, cabecera=cabecera)
 
-    def get_document_chunks(
-        self, doc_id: str, *, limit: int = 100, offset: int = 0
-    ) -> list[RetrievedChunk]:
-        """Fragmentos de la página de ``get_document_page``, sin los metadatos de paginación."""
-        return self.get_document_page(doc_id, limit=limit, offset=offset).chunks
+    def _contar(self, must: list[Any]) -> int:
+        """``count`` exacto de los puntos que cumplen todas las condiciones de ``must``."""
+        from qdrant_client import models
+
+        resultado = self._client.count(
+            collection_name=self._settings.qdrant_collection,
+            count_filter=models.Filter(must=must),
+            exact=True,
+        )
+        return int(resultado.count)
 
 
 def _orden(valor: Any) -> int:
@@ -373,3 +563,25 @@ def _orden(valor: Any) -> int:
 
 
 _ORDEN_DESCONOCIDO = 2**62
+
+
+def _clave_chunk(chunk: RetrievedChunk) -> tuple[int, str, str]:
+    """Clave de la ordenación del documento: (``orden``, ``parent_id``, id)."""
+    return (_orden(chunk.payload.get("orden")), str(chunk.payload.get("parent_id", "")), chunk.id)
+
+
+def _condicion_documento(doc_id: str) -> Any:
+    """Condición de Qdrant: los puntos de ``doc_id``."""
+    from qdrant_client import models
+
+    return models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))
+
+
+def _rango_orden(desde: int, hasta: int | None = None) -> Any:
+    """Condición de Qdrant ``desde <= orden < hasta`` (sin ``hasta``, ``orden >= desde``).
+
+    Un rango solo casa con valores numéricos: ni texto, ni booleanos, ni nulos.
+    """
+    from qdrant_client import models
+
+    return models.FieldCondition(key="orden", range=models.Range(gte=desde, lt=hasta))

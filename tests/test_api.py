@@ -72,6 +72,7 @@ class FakeRetriever:
             chunks=matched[offset : offset + limit],
             truncated=self.truncated,
             cabecera=matched[0].payload if matched else None,
+            total=len(matched),
         )
 
 
@@ -699,6 +700,7 @@ def test_get_document_devuelve_fragmentos_o_404(api) -> None:
     assert body["doc_id"] == "BOE-A-2015-10565"
     assert body["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
     assert [c["articulo"] for c in body["chunks"]] == ["Artículo 2", "Artículo 10"]
+    assert body["total"] == 2
     assert body["truncated"] is False
 
     pagina2 = client.get("/documents/BOE-A-2015-10565?limit=1&offset=1").json()
@@ -713,6 +715,7 @@ def test_get_document_devuelve_fragmentos_o_404(api) -> None:
     assert fuera.json()["doc_id"] == "BOE-A-2015-10565"
     assert fuera.json()["titulo_norma"] == "Ley 39/2015, de 1 de octubre"
     assert fuera.json()["chunks"] == []
+    assert fuera.json()["total"] == 2
     assert client.get("/documents/BOE-A-1900-00001?offset=5").status_code == 404
 
 

@@ -428,8 +428,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> DocumentChunksResponse:
         """Recupera los fragmentos y metadatos indexados de una disposición por ``doc_id``.
 
-        ``truncated`` avisa de que la disposición supera los fragmentos que el
-        servidor inspecciona por petición y el listado paginado es incompleto.
+        Paginado con ``limit``/``offset`` sobre la disposición entera: ``total`` es
+        su número de fragmentos y cada página cuesta lo mismo esté donde esté.
+        ``truncated`` solo aparece con un ``orden`` anómalo que supera el tope
+        de seguridad del barrido de respaldo (ver ``get_document_page``).
         """
         bounded_limit = max(1, min(limit, 500))
         bounded_offset = max(0, offset)
@@ -463,6 +465,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             fecha_publicacion=str(first_payload.get("fecha_publicacion_iso", "")),
             fuente=str(first_payload.get("fuente", "")),
             chunks=[_to_chunk_result(c) for c in pagina.chunks],
+            total=pagina.total,
             truncated=pagina.truncated,
         )
 
