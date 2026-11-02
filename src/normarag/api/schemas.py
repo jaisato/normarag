@@ -125,8 +125,12 @@ class DocumentChunksResponse(BaseModel):
     fecha_publicacion: str = ""
     fuente: str = ""
     chunks: list[ChunkResult]
-    # True si la disposición supera los fragmentos que el servidor inspecciona por
-    # petición (``MAX_FRAGMENTOS_DOCUMENTO``): el listado paginado es incompleto.
+    # Fragmentos indexados de la disposición (``count`` exacto en Qdrant): con
+    # ``limit`` y ``offset``, cuántas páginas hay.
+    total: int = 0
+    # True solo si el ``orden`` de los fragmentos es anómalo (repetidos de una
+    # versión sin barrer, negativos...) y la disposición supera el tope del
+    # barrido de respaldo (``MAX_FRAGMENTOS_DOCUMENTO``): listado incompleto.
     truncated: bool = False
 
 
