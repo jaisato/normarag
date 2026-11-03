@@ -47,8 +47,8 @@ jobs:
       - name: Instalar dependencias (core + dev + embeddings CPU)
         run: pip install -e ".[dev,embed-cpu]"
 
-      - name: Levantar servicios (qdrant/postgres/redis/minio)
-        run: docker compose up -d qdrant postgres redis minio
+      - name: Levantar servicios (qdrant/postgres/redis/rustfs)
+        run: docker compose up -d qdrant postgres redis rustfs
 
       # Antes de medir, comprobar que el golden set es válido. Un identificador
       # de artículo mal escrito no falla: simplemente nunca se recupera, y la

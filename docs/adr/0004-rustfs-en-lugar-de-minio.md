@@ -1,0 +1,65 @@
+# ADR 0004 — RustFS en lugar de MinIO como S3 del stack
+
+- **Estado**: aceptada (enmienda el [ADR 0003](0003-almacenamiento-hibrido.md))
+- **Fecha**: 2026-11-03
+
+## Contexto
+
+El almacén S3 de los crudos (ADR 0003) se levantaba en compose con
+`minio/minio:latest`, y MinIO ya no se puede descargar: el repositorio
+`github.com/minio/minio` está archivado, Docker Hub responde 404 para
+`minio/minio` y `minio/mc`, y `quay.io/minio/minio` no admite descargas
+anónimas. El siguiente `docker compose up` desde cero fallaba al bajar la
+imagen. La aplicación solo necesita un S3 compatible: `MinioRawStore` habla S3
+con boto3 y no usa nada propio de MinIO.
+
+## Decisión
+
+Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
+
+- API S3 compatible con lo que usa la aplicación: bucket, objetos (también con
+  claves no ASCII), metadatos, listados y URL firmadas con boto3, y rechazo de
+  una clave incorrecta. `MinioRawStore` funciona contra él sin cambios, con
+  direccionamiento por ruta (`http://rustfs:9000/<bucket>/<clave>`).
+- Es lo más parecido a MinIO: los mismos puertos (9000 para S3, 9001 para la
+  consola web, en `/rustfs/console/`), un solo proceso y un solo volumen
+  (`/data`), credenciales por variables de entorno y sondas `/health` y
+  `/health/ready` (y las `/minio/health/*` de MinIO).
+- La imagen trae `curl`: el healthcheck consulta `/health/ready` y la API
+  espera a `service_healthy`, como con Postgres y Redis.
+- Versión fijada (`1.0.4`, no `latest`); se actualiza a mano, como el resto de
+  servicios de datos.
+
+## Alternativas consideradas
+
+- **SeaweedFS** (`chrislusf/seaweedfs`, Apache-2.0, activo): válido, pero más
+  distinto de MinIO. Su S3 es una pasarela sobre varios componentes (master,
+  volume y filer; `weed server -s3` los junta en un proceso), con puertos y
+  configuración propios: cambia más piezas del stack para el mismo resultado.
+- **Seguir con MinIO** compilándolo desde el código archivado o con una imagen
+  antigua de quay.io (que exige autenticación): sin parches de seguridad y sin
+  una forma reproducible de obtenerla.
+
+## Consecuencias
+
+- Los nombres de la aplicación no cambian: `NORMARAG_MINIO_*`,
+  `NORMARAG_RAW_STORE_BACKEND=minio` y `MinioRawStore` sirven para cualquier S3
+  compatible. Renombrarlos a algo neutro (`NORMARAG_S3_*`, con alias de los
+  antiguos) queda como posible mejora.
+- Las variables de compose pasan a `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY`
+  (las que genera `make secrets`), con `MINIO_ROOT_USER` y
+  `MINIO_ROOT_PASSWORD` como respaldo: un `.env` anterior sigue valiendo. Sin
+  ninguna de las dos claves compose no arranca (la imagen usaría su clave por
+  defecto). RustFS lee la clave en cada arranque: rotarla es cambiar el `.env`
+  y `docker compose up -d`.
+- RustFS no lee el formato en disco de MinIO: usa un volumen nuevo
+  (`rustfs-data`) y el antiguo (`normarag_minio-data`) queda sin uso. El stack
+  no activa el backend S3 por defecto (los contenedores no reciben
+  `NORMARAG_RAW_STORE_BACKEND`), así que ese volumen no suele guardar nada de
+  la aplicación; se borra a mano (`docker volume rm normarag_minio-data`). Si
+  guardara objetos que conservar, hay que sacarlos por S3 con un MinIO que aún
+  funcione antes de borrarlo.
+- Un stack ya levantado con MinIO necesita una vez `docker compose up -d
+  --remove-orphans`: sin eso, el contenedor `minio` sigue ocupando los puertos
+  9000/9001 y `rustfs` no arranca. Lo mismo en el VPS al actualizar su
+  `compose.yaml`, que el despliegue no copia.

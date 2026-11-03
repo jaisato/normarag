@@ -50,7 +50,8 @@ secrets:
 	    echo "# Generado por 'make secrets'. NUNCA subas este fichero al repo."; \
 	    echo "POSTGRES_PASSWORD=$$(openssl rand -hex 24)"; \
 	    echo "REDIS_PASSWORD=$$(openssl rand -hex 24)"; \
-	    echo "MINIO_ROOT_PASSWORD=$$(openssl rand -hex 24)"; \
+	    echo "RUSTFS_ACCESS_KEY=normarag"; \
+	    echo "RUSTFS_SECRET_KEY=$$(openssl rand -hex 24)"; \
 	    K=$$(openssl rand -hex 24); \
 	    echo "QDRANT_API_KEY=$$K"; \
 	    echo "# Mismo valor con el prefijo NORMARAG_: compose traduce las"; \
@@ -75,8 +76,9 @@ secrets:
 	fi
 
 ## rotate-secrets: aplica a los servicios ya creados las credenciales del .env
-## POSTGRES_PASSWORD y MINIO_ROOT_PASSWORD solo actuan al inicializar su volumen:
-## sobre un volumen existente hay que cambiar la credencial dentro del servicio.
+## POSTGRES_PASSWORD solo actua al inicializar su volumen: sobre uno existente
+## hay que cambiar la credencial dentro del servicio. RUSTFS_SECRET_KEY no lo
+## necesita: RustFS la lee en cada arranque y basta 'docker compose up -d'.
 ## Requiere el stack levantado. No destruye datos.
 rotate-secrets:
 	@test -f .env || { echo "No hay .env: ejecuta 'make secrets' primero."; exit 1; }
@@ -89,7 +91,7 @@ rotate-secrets:
 	@docker compose restart api worker >/dev/null 2>&1 || true
 	@echo "Servicios reiniciados. Comprueba con: curl -s http://localhost:8010/ready"
 
-## up: stack completo (qdrant+postgres+minio+redis+api+worker)
+## up: stack completo (qdrant+postgres+rustfs+redis+api+worker)
 up: secrets
 	docker compose up -d --build
 
