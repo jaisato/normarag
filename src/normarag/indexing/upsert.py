@@ -58,9 +58,11 @@ def build_payload(
         "chunk_id": chunk.chunk_id,
         "doc_id": chunk.doc_id,
         "parent_id": chunk.parent_id,
-        # Posición del fragmento dentro del documento. Es lo que permite
+        # Posición del fragmento dentro del documento: 0, 1, 2… sin huecos (la
+        # deduplicación renumera los supervivientes). Es lo que permite
         # recomponer un artículo partido en varios chunks en el orden correcto
-        # (parent-document expansion) sin depender de parsear el chunk_id.
+        # (parent-document expansion) sin depender de parsear el chunk_id, y el
+        # campo por el que pagina GET /documents/{doc_id}.
         "orden": chunk.order,
         "articulo": chunk.article_label,
         "rubrica": chunk.article_heading,
