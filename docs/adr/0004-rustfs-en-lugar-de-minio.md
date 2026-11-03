@@ -42,10 +42,19 @@ Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
 
 ## Consecuencias
 
-- Los nombres de la aplicación no cambian: `NORMARAG_MINIO_*`,
-  `NORMARAG_RAW_STORE_BACKEND=minio` y `MinioRawStore` sirven para cualquier S3
-  compatible. Renombrarlos a algo neutro (`NORMARAG_S3_*`, con alias de los
-  antiguos) queda como posible mejora.
+- Los nombres de la aplicación no cambiaron con este ADR: `NORMARAG_MINIO_*`,
+  `NORMARAG_RAW_STORE_BACKEND=minio` y `MinioRawStore` servían ya para
+  cualquier S3 compatible, y renombrarlos a algo neutro quedó como posible
+  mejora. **Hecho el 2026-11-03**: los ajustes son `s3_*` (variables
+  `NORMARAG_S3_*`), el backend es `s3` y la clase, `S3RawStore`, sin romper lo
+  anterior. Las `NORMARAG_MINIO_*` siguen valiendo como alias (si están las dos
+  en la misma fuente, manda la nueva, y si difieren en el entorno, el log lo
+  dice; entre el entorno y el `.env`, el entorno, como siempre); `minio` se
+  acepta como `s3`, con un aviso en el log una vez por proceso;
+  `Settings(minio_*=...)` sigue funcionando, con un
+  `DeprecationWarning` (con `extra="ignore"`, dejar de reconocerlo no daría
+  error: se ignoraría y el almacén usaría el bucket por defecto), y
+  `MinioRawStore` es un alias obsoleto de `S3RawStore` (la misma clase).
 - Las variables de compose pasan a `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY`
   (las que genera `make secrets`), con `MINIO_ROOT_USER` y
   `MINIO_ROOT_PASSWORD` como respaldo: un `.env` anterior sigue valiendo (el

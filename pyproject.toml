@@ -26,7 +26,10 @@ dependencies = [
     "uvicorn[standard]>=0.31",
     "httpx>=0.27",
     "pydantic>=2.7",
-    "pydantic-settings>=2.3",
+    # >=2.12: Settings(s3_bucket=...) pesa más que el entorno también en los
+    # campos con validation_alias (los S3, con sus dos variables); antes, una
+    # NORMARAG_S3_BUCKET exportada pisaba la palabra clave.
+    "pydantic-settings>=2.12",
     "qdrant-client>=1.12",
     "sqlalchemy>=2.0.30",
     "lxml>=5.2",
@@ -93,7 +96,7 @@ ratelimit = [
     "slowapi>=0.1.9",
 ]
 # Almacén de crudos en cualquier S3 compatible, RustFS en el stack local
-# (NORMARAG_RAW_STORE_BACKEND=minio: el nombre se conserva por compatibilidad).
+# (NORMARAG_RAW_STORE_BACKEND=s3; "minio", el nombre de antes, sigue valiendo).
 s3 = [
     "boto3>=1.34",
 ]

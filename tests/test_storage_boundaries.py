@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from normarag.config import Settings
-from normarag.ingestion.storage import LocalRawStore, MinioRawStore
+from normarag.ingestion.storage import LocalRawStore, S3RawStore
 
 
 @pytest.mark.parametrize(
@@ -18,7 +18,7 @@ from normarag.ingestion.storage import LocalRawStore, MinioRawStore
 )
 def test_raw_stores_reject_unsafe_components_before_writing(tmp_path, source, suffix):
     remote = Mock()
-    stores = [LocalRawStore(tmp_path), MinioRawStore(Settings(), client=remote)]
+    stores = [LocalRawStore(tmp_path), S3RawStore(Settings(), client=remote)]
     for store in stores:
         with pytest.raises(ValueError):
             store.save(source, "document", b"content", suffix)

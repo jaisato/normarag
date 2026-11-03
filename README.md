@@ -49,8 +49,8 @@ flowchart LR
 
 \* En local los crudos van a `data/raw`; en Docker/producción, a un bucket de
 cualquier S3 compatible (en el stack, el servicio `rustfs`) con
-`NORMARAG_RAW_STORE_BACKEND=minio`, nombre que se conserva por compatibilidad
-(grupo opcional `s3`; ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md) y
+`NORMARAG_RAW_STORE_BACKEND=s3` (grupo opcional `s3`; `minio`, el nombre de
+antes, sigue valiendo; ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md) y
 [ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)).
 
 ## Arquitectura y decisiones
@@ -62,7 +62,7 @@ Decisiones registradas como ADRs cortos en [`docs/adr/`](docs/adr):
 | [0001](docs/adr/0001-qdrant-hibrido-rrf.md) | Qdrant con *named vectors* (dense 1024 cosine + sparse IDF) y **fusión RRF en el servidor** vía Query API |
 | [0002](docs/adr/0002-embeddings-e5-bm25-bge-m3.md) | Doble backend de embeddings intercambiable: **e5-large + BM25 (FastEmbed, CPU)** por defecto y **BGE-M3 (FlagEmbedding, GPU)** para ingesta por lotes |
 | [0003](docs/adr/0003-almacenamiento-hibrido.md) | **Almacenamiento híbrido**: crudos en S3/disco, estado en PostgreSQL, vectores+payload mínimo en Qdrant |
-| [0004](docs/adr/0004-rustfs-en-lugar-de-minio.md) | **RustFS en lugar de MinIO** como S3 del stack (la imagen de MinIO ya no se puede descargar), con los nombres de configuración y las variables antiguas aún válidos |
+| [0004](docs/adr/0004-rustfs-en-lugar-de-minio.md) | **RustFS en lugar de MinIO** como S3 del stack (la imagen de MinIO ya no se puede descargar), con nombres de configuración neutros (`NORMARAG_S3_*`, backend `s3`) y los antiguos aún válidos |
 
 Otras decisiones de diseño relevantes:
 
@@ -190,7 +190,9 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 > puede descargar y el S3 del stack es RustFS
 > ([ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)). El `.env` sigue
 > valiendo: `MINIO_ROOT_USER` y `MINIO_ROOT_PASSWORD` hacen de
-> `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY` si estas no están. La primera vez,
+> `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY` si estas no están, las
+> `NORMARAG_MINIO_*` de `NORMARAG_S3_*` y `NORMARAG_RAW_STORE_BACKEND=minio`
+> de `s3` (con un aviso en el log). La primera vez,
 > levanta con `--remove-orphans`: sin él, el contenedor `minio` sigue ocupando
 > los puertos 9000/9001, `rustfs` no arranca («port is already allocated») y
 > compose no llega a levantar la API, que espera a que esté sano. RustFS no lee
@@ -271,7 +273,9 @@ make lint          # ruff estricto + mypy (bloqueante en CI)
 ```
 
 El almacén de crudos tiene además una prueba contra un S3 de verdad, que se
-salta salvo que se le dé un endpoint (con el `rustfs` del stack levantado):
+salta salvo que se le dé un endpoint (con el `rustfs` del stack levantado).
+Cada test corre dos veces, con la configuración de ahora (`NORMARAG_S3_*`,
+backend `s3`) y con la de antes (`NORMARAG_MINIO_*`, backend `minio`):
 
 ```bash
 S3_TEST_ENDPOINT=http://localhost:9000 \
@@ -708,8 +712,8 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_INGEST_FAILURE_TTL_SECONDS` | `86400` | Segundos que RQ conserva en Redis un job de ingesta fallido, con sus argumentos (RQ, por defecto, un año) |
-| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `minio`, que es cualquier S3 compatible (grupo `s3`) |
-| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`; los nombres se conservan por compatibilidad) |
+| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `s3`, cualquier S3 compatible (grupo `s3`); `minio`, su nombre anterior, vale `s3` con un aviso en el log |
+| `NORMARAG_S3_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `S3_ACCESS_KEY`, `S3_SECRET_KEY` y `S3_BUCKET`, este por defecto `normarag-raw`). Las `NORMARAG_MINIO_*` de antes siguen valiendo; si están las dos en la misma fuente, manda la nueva, y el entorno pesa más que el `.env` |
 | `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
 | `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
 | `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
@@ -935,7 +939,8 @@ termina después que la de un tag posterior, ese despliegue se omite.
   `--remove-orphans`): sin él, el contenedor `minio` sigue ocupando los puertos
   de `rustfs`, que no arranca, y compose no llega a recrear la API, que espera
   a que esté sano. El `.env` del VPS sigue valiendo (`MINIO_ROOT_*` hace de
-  `RUSTFS_*`).
+  `RUSTFS_*`), y una imagen nueva con el `compose.yaml` anterior también: la
+  app sigue leyendo las `NORMARAG_MINIO_*` que ese compose le pasa.
 
 #### Operar a mano en el VPS (`IMAGE_TAG`)
 

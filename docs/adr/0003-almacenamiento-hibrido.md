@@ -5,8 +5,9 @@
 
 > **Enmienda (2026-11-03)**: MinIO ya no se puede descargar y el S3 del stack es
 > RustFS ([ADR 0004](0004-rustfs-en-lugar-de-minio.md)). Donde este ADR dice
-> MinIO, léase «almacén S3 compatible»; los nombres `minio` de la
-> configuración se conservan.
+> MinIO, léase «almacén S3 compatible». La configuración usa ya nombres
+> neutros (`NORMARAG_S3_*`, `NORMARAG_RAW_STORE_BACKEND=s3`), y los `minio` de
+> abajo siguen valiendo como alias.
 
 ## Contexto
 

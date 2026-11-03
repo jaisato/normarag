@@ -3,16 +3,18 @@
 Arquitectura híbrida: el documento crudo se conserva íntegro para poder
 re-procesar y re-indexar sin volver a descargar. En local se usa el sistema de
 ficheros (``data/raw``); en producción, cualquier S3 compatible (RustFS en el
-stack local de compose) vía el backend ``minio``, nombre que se conserva por
-compatibilidad (``NORMARAG_RAW_STORE_BACKEND=minio``, grupo opcional ``s3``).
+stack local de compose) con ``NORMARAG_RAW_STORE_BACKEND=s3`` (grupo opcional
+``s3``). ``minio``, el nombre anterior del backend, sigue valiendo, y
+``MinioRawStore`` es un alias obsoleto de :class:`S3RawStore`.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import warnings
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from normarag.config import Settings
 
@@ -55,10 +57,10 @@ class LocalRawStore:
         return str(target)
 
 
-class MinioRawStore:
+class S3RawStore:
     """Almacén en un S3 compatible (RustFS, MinIO, AWS S3...; boto3, grupo opcional ``s3``).
 
-    Claves ``raw/{source}/{doc_id}{suffix}`` en ``settings.minio_bucket``. El
+    Claves ``raw/{source}/{doc_id}{suffix}`` en ``settings.s3_bucket``. El
     cliente se crea de forma perezosa y el bucket se asegura una vez: importar
     este módulo no exige boto3 ni el servicio levantado — el principio de
     dependencias mínimas del proyecto.
@@ -74,22 +76,22 @@ class MinioRawStore:
             try:
                 # Import perezoso: grupo opcional "s3".
                 import boto3
-            except ImportError as exc:  # pragma: no cover - mensaje, no lógica
+            except ImportError as exc:
                 raise RuntimeError(
-                    "El backend S3 (NORMARAG_RAW_STORE_BACKEND=minio) requiere boto3: "
+                    "El backend S3 (NORMARAG_RAW_STORE_BACKEND=s3) requiere boto3: "
                     "pip install -e '.[s3]' o usa NORMARAG_RAW_STORE_BACKEND=local"
                 ) from exc
             self._client = boto3.client(
                 "s3",
-                endpoint_url=self._settings.minio_endpoint,
-                aws_access_key_id=self._settings.minio_access_key,
-                aws_secret_access_key=self._settings.minio_secret_key,
+                endpoint_url=self._settings.s3_endpoint,
+                aws_access_key_id=self._settings.s3_access_key,
+                aws_secret_access_key=self._settings.s3_secret_key,
             )
         if not self._bucket_ready:
             try:
-                self._client.head_bucket(Bucket=self._settings.minio_bucket)
+                self._client.head_bucket(Bucket=self._settings.s3_bucket)
             except Exception:
-                self._client.create_bucket(Bucket=self._settings.minio_bucket)
+                self._client.create_bucket(Bucket=self._settings.s3_bucket)
             self._bucket_ready = True
         return self._client
 
@@ -98,13 +100,34 @@ class MinioRawStore:
         key = f"raw/{source}/{filename}"
         client = self._ensure_client()
         client.put_object(
-            Bucket=self._settings.minio_bucket, Key=key, Body=content
+            Bucket=self._settings.s3_bucket, Key=key, Body=content
         )
-        return f"s3://{self._settings.minio_bucket}/{key}"
+        return f"s3://{self._settings.s3_bucket}/{key}"
 
 
 def build_raw_store(settings: Settings) -> RawDocumentStore:
     """Construye el almacén de crudos según ``raw_store_backend``."""
-    if settings.raw_store_backend == "minio":
-        return MinioRawStore(settings)
+    if settings.raw_store_backend == "s3":
+        return S3RawStore(settings)
     return LocalRawStore(settings.data_dir)
+
+
+if TYPE_CHECKING:
+    #: Alias obsoleto de :class:`S3RawStore`, su nombre anterior.
+    MinioRawStore = S3RawStore
+else:
+
+    def __getattr__(name: str) -> Any:
+        # ``from normarag.ingestion.storage import MinioRawStore`` sigue
+        # funcionando y avisa. Es la misma clase, no una subclase: un
+        # ``isinstance(store, MinioRawStore)`` vale para lo que construye
+        # build_raw_store. Para mypy es un alias normal (rama de arriba), así que
+        # un nombre mal escrito importado de aquí sigue siendo un error de tipos.
+        if name == "MinioRawStore":
+            warnings.warn(
+                "MinioRawStore está obsoleto: usa S3RawStore",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return S3RawStore
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
