@@ -7,17 +7,82 @@ descripción completa de cada variable.
 
 from __future__ import annotations
 
+import logging
+import os
+import warnings
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("normarag.config")
 
 #: Idiomas de Tesseract unidos por "+" ("spa", "spa+eng", "script/Latin"). Van
 #: como argumento al binario: nada que empiece por guion ni rutas con "..".
 _OCR_LANGUAGE = r"[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)?"
 _OCR_LANGUAGES_PATTERN = rf"^{_OCR_LANGUAGE}(?:\+{_OCR_LANGUAGE})*$"
+
+#: Ajustes del almacén S3 de los crudos que cambiaron de nombre: el de antes
+#: (``minio_*``, variables ``NORMARAG_MINIO_*``) y el neutro que lo sustituye.
+#: Valían ya para cualquier S3 compatible; el nombre venía del servicio MinIO
+#: del stack, que es RustFS desde el ADR 0004.
+RENAMED_S3_SETTINGS: dict[str, str] = {
+    "minio_endpoint": "s3_endpoint",
+    "minio_access_key": "s3_access_key",
+    "minio_secret_key": "s3_secret_key",
+    "minio_bucket": "s3_bucket",
+}
+
+#: Avisos de configuración obsoleta ya escritos por este proceso: uno por
+#: proceso, no uno por cada ``Settings()`` (cada job de ingesta crea el suyo).
+_deprecations_logged: set[str] = set()
+
+
+def _log_deprecation(message: str) -> None:
+    """Escribe en el log un aviso de configuración obsoleta, una vez por proceso.
+
+    Por ``logging`` y no por ``warnings``: lo lee quien opera el despliegue, y
+    los avisos de Python llegan al log sin su mensaje
+    (``observability.WarningsPrivacyFilter``).
+    """
+    if message not in _deprecations_logged:
+        _deprecations_logged.add(message)
+        logger.warning(message)
+
+
+def _log_s3_env_conflicts() -> None:
+    """Avisa si una ``NORMARAG_MINIO_*`` del entorno choca con su ``NORMARAG_S3_*``.
+
+    Con las dos en el entorno manda la nueva, y la antigua se ignora sin error.
+    Le pasa, por ejemplo, a un ``compose.override.yaml`` o a un ``docker compose
+    run -e`` que aún configuran los contenedores con los nombres de antes:
+    compose ya pasa las ``NORMARAG_S3_*``. El aviso nombra las variables, nunca
+    sus valores (una es la clave secreta).
+    """
+    entorno = {nombre.upper(): valor for nombre, valor in os.environ.items()}
+    for nuevo_campo in RENAMED_S3_SETTINGS.values():
+        sufijo = nuevo_campo.removeprefix("s3_").upper()
+        nueva, antigua = f"NORMARAG_S3_{sufijo}", f"NORMARAG_MINIO_{sufijo}"
+        if nueva in entorno and antigua in entorno and entorno[nueva] != entorno[antigua]:
+            _log_deprecation(
+                f"{antigua} y {nueva} tienen valores distintos en el entorno: se usa "
+                f"{nueva} y {antigua} se ignora. Si la antigua viene de un "
+                f"compose.override.yaml o de un `docker compose run -e`, renómbrala a "
+                f"{nueva} (compose ya pasa las NORMARAG_S3_*)."
+            )
+
+
+def _s3_env(suffix: str) -> AliasChoices:
+    """Las dos variables de un ajuste S3: ``NORMARAG_S3_*`` y la antigua ``NORMARAG_MINIO_*``.
+
+    Con ``validation_alias``, pydantic-settings no antepone ``env_prefix``: los
+    nombres van completos. Si las dos están en la misma fuente (el entorno o el
+    ``.env``), manda la nueva aunque esté vacía; entre fuentes, el entorno pesa
+    más que el ``.env``, como en cualquier otro ajuste, se llame como se llame.
+    """
+    return AliasChoices(f"NORMARAG_S3_{suffix}", f"NORMARAG_MINIO_{suffix}")
 
 
 class Settings(BaseSettings):
@@ -28,7 +93,27 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # Settings(s3_bucket=...) por el nombre del campo: los ajustes S3 se leen
+        # de dos variables (validation_alias) y, sin esto, como palabra clave
+        # solo valdrían esos nombres de variable.
+        populate_by_name=True,
     )
+
+    def __init__(self, **values: Any) -> None:
+        # Settings(minio_bucket=...), con los nombres de antes: siguen valiendo,
+        # con un DeprecationWarning. Con extra="ignore", pydantic los descartaría
+        # sin decir nada y el almacén usaría el bucket, el endpoint o las
+        # credenciales por defecto. Si llegan los dos nombres, manda el nuevo.
+        for old, new in RENAMED_S3_SETTINGS.items():
+            if old in values:
+                warnings.warn(
+                    f"Settings({old}=...) está obsoleto: usa {new}=...",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                values.setdefault(new, values.pop(old))
+        super().__init__(**values)
+        _log_s3_env_conflicts()
 
     # --- API ---------------------------------------------------------------
     api_title: str = "NormaRAG API"
@@ -93,16 +178,32 @@ class Settings(BaseSettings):
     #: info``, el panel) y relanzarlo. Los reintentos no cuentan: solo caduca
     #: el job que ya no se va a reintentar.
     ingest_failure_ttl_seconds: int = Field(default=24 * 3600, gt=0)
-    # Almacén S3 de los crudos. Los nombres minio_* (NORMARAG_MINIO_*) se
-    # conservan para no romper configuraciones, pero valen para cualquier S3
-    # compatible: RustFS en el stack local de compose, MinIO, AWS S3...
-    minio_endpoint: str = "http://localhost:9000"
-    minio_access_key: str = "normarag"
-    minio_secret_key: str = "normarag-secret"
-    minio_bucket: str = "normarag-raw"
-    #: Backend del almacén de crudos: disco local o S3 compatible ("minio", por
-    #: compatibilidad; grupo opcional "s3", que aporta boto3).
-    raw_store_backend: Literal["local", "minio"] = "local"
+    # Almacén de los crudos en cualquier S3 compatible: RustFS en el stack local
+    # de compose, MinIO, AWS S3... Variables NORMARAG_S3_*; las NORMARAG_MINIO_*
+    # de antes siguen valiendo como alias (ver _s3_env).
+    s3_endpoint: str = Field(default="http://localhost:9000", validation_alias=_s3_env("ENDPOINT"))
+    s3_access_key: str = Field(default="normarag", validation_alias=_s3_env("ACCESS_KEY"))
+    #: Fuera del ``repr``: un log o una traza que vuelque los ajustes no la lleva.
+    s3_secret_key: str = Field(
+        default="normarag-secret", validation_alias=_s3_env("SECRET_KEY"), repr=False
+    )
+    s3_bucket: str = Field(default="normarag-raw", validation_alias=_s3_env("BUCKET"))
+    #: Backend del almacén de crudos: disco local o S3 compatible (grupo opcional
+    #: "s3", que aporta boto3). "minio", su nombre anterior, sigue valiendo.
+    raw_store_backend: Literal["local", "s3"] = "local"
+
+    @field_validator("raw_store_backend", mode="before")
+    @classmethod
+    def _minio_backend_is_s3(cls, value: object) -> object:
+        """``minio`` es ``s3`` con el nombre de antes: se acepta, con un aviso en el log."""
+        if value == "minio":
+            _log_deprecation(
+                "NORMARAG_RAW_STORE_BACKEND=minio está obsoleto y se trata como s3, "
+                "el mismo almacén S3 compatible: cambia el valor a s3."
+            )
+            return "s3"
+        return value
+
     #: Directorio para datos locales (XML crudos, SQLite...).
     data_dir: Path = Path("data")
 

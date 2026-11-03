@@ -26,12 +26,18 @@ dependencies = [
     "uvicorn[standard]>=0.31",
     "httpx>=0.27",
     "pydantic>=2.7",
-    "pydantic-settings>=2.3",
+    # >=2.12: Settings(s3_bucket=...) pesa más que el entorno también en los
+    # campos con validation_alias (los S3, con sus dos variables); antes, una
+    # NORMARAG_S3_BUCKET exportada pisaba la palabra clave.
+    "pydantic-settings>=2.12",
     "qdrant-client>=1.12",
     "sqlalchemy>=2.0.30",
     "lxml>=5.2",
     # >=1.83: deja fuera las versiones con CVE publicadas (SSRF, fuga de claves
     # en logs...) y las del incidente de cadena de suministro (1.82.7/1.82.8).
+    # Su techo filelock<4.0 deja filelock en 3.32.7, con 13 avisos triados en
+    # .github/pip-audit-ignore.txt: cuando una versión de litellm lo levante,
+    # filelock>=4.2.1 aquí y fuera esos avisos.
     "litellm>=1.106.6",  # <1.106.6 arrastra avisos (GHSA-g5ff-637f-6q2m, CVE-2026-84377...)
     "tenacity>=8.3",
     "rq>=1.16",
@@ -93,7 +99,7 @@ ratelimit = [
     "slowapi>=0.1.9",
 ]
 # Almacén de crudos en cualquier S3 compatible, RustFS en el stack local
-# (NORMARAG_RAW_STORE_BACKEND=minio: el nombre se conserva por compatibilidad).
+# (NORMARAG_RAW_STORE_BACKEND=s3; "minio", el nombre de antes, sigue valiendo).
 s3 = [
     "boto3>=1.34",
 ]

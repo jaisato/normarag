@@ -49,9 +49,11 @@ flowchart LR
 
 \* En local los crudos van a `data/raw`; en Docker/producción, a un bucket de
 cualquier S3 compatible (en el stack, el servicio `rustfs`) con
-`NORMARAG_RAW_STORE_BACKEND=minio`, nombre que se conserva por compatibilidad
-(grupo opcional `s3`; ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md) y
-[ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)).
+`NORMARAG_RAW_STORE_BACKEND=s3` (grupo opcional `s3`; `minio`, el nombre de
+antes, sigue valiendo; ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md) y
+[ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)). En el stack, el backend y
+el bucket (`NORMARAG_S3_BUCKET`) salen del `.env`: sin ellos, `local` y
+`normarag-raw`.
 
 ## Arquitectura y decisiones
 
@@ -62,7 +64,7 @@ Decisiones registradas como ADRs cortos en [`docs/adr/`](docs/adr):
 | [0001](docs/adr/0001-qdrant-hibrido-rrf.md) | Qdrant con *named vectors* (dense 1024 cosine + sparse IDF) y **fusión RRF en el servidor** vía Query API |
 | [0002](docs/adr/0002-embeddings-e5-bm25-bge-m3.md) | Doble backend de embeddings intercambiable: **e5-large + BM25 (FastEmbed, CPU)** por defecto y **BGE-M3 (FlagEmbedding, GPU)** para ingesta por lotes |
 | [0003](docs/adr/0003-almacenamiento-hibrido.md) | **Almacenamiento híbrido**: crudos en S3/disco, estado en PostgreSQL, vectores+payload mínimo en Qdrant |
-| [0004](docs/adr/0004-rustfs-en-lugar-de-minio.md) | **RustFS en lugar de MinIO** como S3 del stack (la imagen de MinIO ya no se puede descargar), con los nombres de configuración y las variables antiguas aún válidos |
+| [0004](docs/adr/0004-rustfs-en-lugar-de-minio.md) | **RustFS en lugar de MinIO** como S3 del stack (la imagen de MinIO ya no se puede descargar), con nombres de configuración neutros (`NORMARAG_S3_*`, backend `s3`) y los antiguos aún válidos |
 
 Otras decisiones de diseño relevantes:
 
@@ -190,18 +192,27 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 > puede descargar y el S3 del stack es RustFS
 > ([ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)). El `.env` sigue
 > valiendo: `MINIO_ROOT_USER` y `MINIO_ROOT_PASSWORD` hacen de
-> `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY` si estas no están. La primera vez,
-> levanta con `--remove-orphans`: sin él, el contenedor `minio` sigue ocupando
-> los puertos 9000/9001, `rustfs` no arranca («port is already allocated») y
-> compose no llega a levantar la API, que espera a que esté sano. RustFS no lee
-> el formato de MinIO y usa su propio volumen; el antiguo se queda y se borra a
-> mano (salvo que activaras el backend S3 en los contenedores, no guarda nada
-> de la app):
+> `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY` si estas no están, las
+> `NORMARAG_MINIO_*` de `NORMARAG_S3_*` y `NORMARAG_RAW_STORE_BACKEND=minio`
+> de `s3` (con un aviso en el log). La primera vez, levanta con
+> `--remove-orphans`: sin él, el contenedor `minio` sigue ocupando los puertos
+> 9000/9001, `rustfs` no arranca («port is already allocated») y compose no
+> llega a levantar la API ni el worker, que esperan a que esté sano. RustFS no
+> lee el formato de MinIO y usa su propio volumen; el antiguo se queda y se
+> borra a mano (salvo que activaras el backend S3 en los contenedores, no
+> guarda nada de la app):
 >
 > ```bash
 > docker compose up -d --build --remove-orphans   # quita el contenedor minio; los volúmenes no
 > docker volume rm normarag_minio-data            # cuando ya no lo necesites
 > ```
+>
+> Un `compose.override.yaml` (o un `docker compose run -e`) que pasaba a los
+> contenedores las `NORMARAG_MINIO_*`, la única forma de activar el backend S3
+> en el stack antes de que el backend y el bucket salieran del `.env`, ya no
+> manda: compose pasa las `NORMARAG_S3_*`, que ganan, y los crudos irían a
+> `rustfs` y a `normarag-raw`. Renombra esas variables a `NORMARAG_S3_*`; si las
+> dos difieren, la app lo avisa en el log al arrancar.
 
 ```bash
 # 1. Clonar y generar credenciales
@@ -271,7 +282,9 @@ make lint          # ruff estricto + mypy (bloqueante en CI)
 ```
 
 El almacén de crudos tiene además una prueba contra un S3 de verdad, que se
-salta salvo que se le dé un endpoint (con el `rustfs` del stack levantado):
+salta salvo que se le dé un endpoint (con el `rustfs` del stack levantado).
+Cada test corre dos veces, con la configuración de ahora (`NORMARAG_S3_*`,
+backend `s3`) y con la de antes (`NORMARAG_MINIO_*`, backend `minio`):
 
 ```bash
 S3_TEST_ENDPOINT=http://localhost:9000 \
@@ -708,8 +721,8 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_INGEST_FAILURE_TTL_SECONDS` | `86400` | Segundos que RQ conserva en Redis un job de ingesta fallido, con sus argumentos (RQ, por defecto, un año) |
-| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `minio`, que es cualquier S3 compatible (grupo `s3`) |
-| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`; los nombres se conservan por compatibilidad) |
+| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `s3`, cualquier S3 compatible (grupo `s3`); `minio`, su nombre anterior, vale `s3` con un aviso en el log |
+| `NORMARAG_S3_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `S3_ACCESS_KEY`, `S3_SECRET_KEY` y `S3_BUCKET`, este por defecto `normarag-raw`). Las `NORMARAG_MINIO_*` de antes siguen valiendo; si están las dos en la misma fuente, manda la nueva, y el entorno pesa más que el `.env` |
 | `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
 | `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
 | `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
@@ -933,9 +946,16 @@ termina después que la de un tag posterior, ese despliegue se omite.
   vez con `--remove-orphans` y la etiqueta de lo desplegado (el
   [comando de `IMAGE_TAG`](#operar-a-mano-en-el-vps-image_tag) con
   `--remove-orphans`): sin él, el contenedor `minio` sigue ocupando los puertos
-  de `rustfs`, que no arranca, y compose no llega a recrear la API, que espera
-  a que esté sano. El `.env` del VPS sigue valiendo (`MINIO_ROOT_*` hace de
-  `RUSTFS_*`).
+  de `rustfs`, que no arranca, y compose no llega a recrear la API ni el
+  worker, que esperan a que esté sano. El `.env` del VPS sigue valiendo
+  (`MINIO_ROOT_*` hace de `RUSTFS_*`), y una imagen nueva con el `compose.yaml`
+  anterior también: la app sigue leyendo las `NORMARAG_MINIO_*` que ese compose
+  le pasa. Al revés no: el `compose.yaml` nuevo pasa `NORMARAG_S3_*` y el
+  backend del `.env`, y con `NORMARAG_RAW_STORE_BACKEND=s3` o `minio` necesita
+  una imagen publicada después de este cambio, también si un rollback vuelve a
+  una anterior. Con `s3`, una imagen anterior no arranca (no conoce el valor);
+  con `minio`, arranca pero no recibe las `NORMARAG_MINIO_*`, así que usa el
+  endpoint y las credenciales por defecto y falla cada guardado de crudos.
 
 #### Operar a mano en el VPS (`IMAGE_TAG`)
 
@@ -1097,7 +1117,7 @@ ancladas al SHA del commit con la versión en un comentario, y
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | `python-ci` reutilizable: ruff estricto (`src tests scripts training ui space`), mypy, pytest con cobertura mínima del 70 %, pip-audit informativo y build de validación de la imagen (sin push). Job propio: smoke de `eval_retrieval.py --self-test` |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master` / PR | `python-ci` reutilizable: ruff estricto (`src tests scripts training ui space`), mypy, pytest con cobertura mínima del 70 % y build de validación de la imagen (sin push). Job propio: smoke de `eval_retrieval.py --self-test`, validación de `compose.yaml` con el Compose del runner y pip-audit informativo con los avisos triados de [`.github/pip-audit-ignore.txt`](.github/pip-audit-ignore.txt) aparte, cada uno con su motivo y cuándo revisarlo (el reutilizable no admite esa lista sin dejar de instalar el entorno) |
 | [`eval.yml`](.github/workflows/eval.yml) | manual (`workflow_dispatch`) | `eval_retrieval.py` y `eval_generation.py` con umbrales (quality gates) en el runner `[self-hosted, gpu]`. Sin ejecución programada: para tenerla hay que registrar ese runner y reactivar el `schedule` comentado en el workflow |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | lint + tests como puerta y buildx multi-stage → `ghcr.io/jaisato/normarag:<tag>` y `:latest` (`EXTRAS=embed-cpu,ratelimit,obs,rerank`) con caché |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras `docker` OK (solo tags de este repositorio) | de uno en uno y sin volver a un tag anterior; `deploy-vps` reutilizable: SSH nativo con huella fijada → `compose pull && up -d` de `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` → `/health` con reintentos (60 × 5 s) y rollback a la imagen anterior |

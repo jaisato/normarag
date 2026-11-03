@@ -20,6 +20,7 @@ import subprocess
 import sys
 import textwrap
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -1295,26 +1296,36 @@ def test_en_debug_el_sdk_de_openai_no_escribe_el_prompt(logs: InMemoryLogExporte
     assert not [linea for linea in logs.lines if " openai" in linea or " httpx" in linea]
 
 
+@pytest.mark.parametrize(
+    ("backend", "prefijo"),
+    [("s3", "NORMARAG_S3_"), ("minio", "NORMARAG_MINIO_")],
+    ids=["nombres-nuevos", "nombres-antiguos"],
+)
 @pytest.mark.usefixtures("bibliotecas_en_debug")
 def test_en_debug_botocore_y_urllib3_no_escriben_la_clave_del_crudo(
-    tmp_path: Path, logs: InMemoryLogExporter
+    tmp_path: Path,
+    logs: InMemoryLogExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    prefijo: str,
 ) -> None:
     """Con el almacén de crudos en un S3 compatible, la clave del objeto es
-    ``raw/local/<slug del nombre>.pdf``: botocore y urllib3 la escriben en DEBUG."""
+    ``raw/local/<slug del nombre>.pdf``: botocore y urllib3 la escriben en DEBUG.
+    Igual con la configuración de antes (``NORMARAG_MINIO_*`` y backend ``minio``):
+    llega al mismo cliente y la clave secreta tampoco sale en los logs."""
     pytest.importorskip("boto3")
     from normarag.ingestion.storage import build_raw_store
 
     raw_id = local_doc_id("Nomina CENTINELA_S3 Ana.pdf").removeprefix("local:")
+    secreto = "-".join(["testigo", uuid.uuid4().hex])
     observability.configure_logging(logging.DEBUG)
     with _servidor_local(lambda *_: (200, "application/xml", b"")) as url:
-        settings = Settings(
-            _env_file=None,
-            raw_store_backend="minio",
-            minio_endpoint=url,
-            minio_access_key="clave",
-            minio_secret_key="secreto",
-            data_dir=tmp_path,
-        )
+        monkeypatch.setenv("NORMARAG_RAW_STORE_BACKEND", backend)
+        monkeypatch.setenv(f"{prefijo}ENDPOINT", url)
+        monkeypatch.setenv(f"{prefijo}ACCESS_KEY", "clave")
+        monkeypatch.setenv(f"{prefijo}SECRET_KEY", secreto)
+        settings = Settings(_env_file=None, data_dir=tmp_path)
+        assert (settings.s3_endpoint, settings.s3_secret_key) == (url, secreto)
         observability.configure_privacy(settings)
         _en_debug_tras_importar("botocore", "boto3", "s3transfer", "urllib3")
         with _testigo("botocore", "urllib3") as testigo:
@@ -1322,6 +1333,7 @@ def test_en_debug_botocore_y_urllib3_no_escriben_la_clave_del_crudo(
 
     assert raw_id in testigo.text(), "sin la política, botocore escribe la clave en DEBUG"
     assert raw_id not in logs.text() and "centinela" not in logs.text().lower()
+    assert secreto not in logs.text() and secreto not in repr(settings)
     assert not [linea for linea in logs.lines if "botocore" in linea or "urllib3" in linea]
 
 
