@@ -294,11 +294,12 @@ class HybridRetriever:
 
         1. ``count`` exacto del documento: ``total`` (0: no está indexado).
         2. Las claves de la cola sin ``orden`` numérico (normalmente vacía).
-        3. Los bordes de la página en valores de ``orden``. La ingesta numera los
-           fragmentos 0, 1, 2… pero deduplica después de numerar, así que puede
-           haber huecos: la posición ``p`` es el valor ``v`` con ``count(0 <=
-           orden < v) == p``. Sin huecos, ``v == p`` y basta un conteo; con
-           huecos, unos pocos más (``_valor_en_posicion``).
+        3. Los bordes de la página en valores de ``orden``: la posición ``p`` es
+           el valor ``v`` con ``count(0 <= orden < v) == p``. La ingesta numera
+           los fragmentos 0, 1, 2… sin huecos (renumera tras deduplicar), así
+           que ``v == p`` y basta un conteo. Lo indexado antes conserva los
+           huecos que dejaba la deduplicación hasta que se reingiere, y cuesta
+           unos pocos conteos más (``_valor_en_posicion``).
         4. Un ``scroll`` de ``desde <= orden < hasta`` con el payload completo:
            solo los fragmentos de la página.
 

@@ -26,8 +26,8 @@ from normarag.indexing.collection import PAYLOAD_INDEXES, ensure_collection
 from normarag.retrieval import hybrid
 from normarag.retrieval.hybrid import DocumentPage, HybridRetriever
 
-#: ``orden`` de DOC-H: los huecos que deja la deduplicación después de numerar
-#: (un tramo largo y valores sueltos).
+#: ``orden`` de DOC-H: los huecos que dejaba la deduplicación antes de renumerar
+#: (un tramo largo y valores sueltos), que conservan los documentos ya indexados.
 _ORDENES_CON_HUECOS = [v for v in range(400) if not 50 <= v < 170 and v not in (230, 231, 300)]
 #: Clave de orden de los fragmentos sin ``orden`` numérico en el oráculo.
 _AL_FINAL = 2**62
