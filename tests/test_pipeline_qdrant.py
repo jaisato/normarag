@@ -7,12 +7,26 @@ tests con indexador falso: que los fragmentos que sobreviven a la
 deduplicación quedan numerados 0, 1, 2… en su orden, que reingerir sobrescribe
 los mismos puntos (el id sale del ``chunk_id``, no de la posición) sin dejar
 restos y que ``get_document_page`` recorre el resultado con un solo conteo por
-borde de página.
+borde de página. Y que el barrido retira lo que el último upsert no escribió
+(otra versión, u otro troceado del mismo texto), por lotes de ids y nunca tras
+un upsert fallido.
+
+Con ``QDRANT_TEST_URL`` los mismos tests corren contra un Qdrant de verdad, con
+sus índices de payload (el entero de ``orden`` incluido) y una colección propia
+por test que se borra al terminar::
+
+    docker run -d --name qdrant-pruebas -p 127.0.0.1:6333:6333 qdrant/qdrant:v1.13.4
+    QDRANT_TEST_URL=http://localhost:6333 pytest -q tests/test_pipeline_qdrant.py
+
+La variable no lleva el prefijo ``NORMARAG_`` porque ``conftest`` las quita del
+entorno antes de cada test.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import os
+import uuid
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -20,21 +34,26 @@ from xml.sax.saxutils import escape
 import httpx
 import pytest
 import respx
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 
 from normarag.config import Settings
+from normarag.indexing import maintenance
+from normarag.indexing.collection import ensure_collection
 from normarag.indexing.embedder import EmbeddedBatch, Embedder, SparseVectorData
+from normarag.indexing.maintenance import renumber_order
 from normarag.indexing.upsert import QdrantIndexer, point_id_for_chunk
 from normarag.ingestion import pipeline
-from normarag.ingestion.pipeline import IngestReport, ingest_boe_documents
+from normarag.ingestion.pipeline import IngestReport, ingest_boe_documents, ingest_local_files
 from normarag.processing.chunker import Chunk, chunk_document
-from normarag.processing.contextual import header_reserve_for
-from normarag.processing.dedup import content_hash
+from normarag.processing.contextual import enrich_chunks, header_reserve_for
+from normarag.processing.dedup import content_hash, deduplicate_chunks
 from normarag.processing.parser import parse_boe_document
-from normarag.retrieval.hybrid import HybridRetriever
+from normarag.retrieval.hybrid import HybridRetriever, clave_de_orden
 
 DOC_ID = "BOE-A-2026-77777"
 XML_URL = "https://www.boe.es/diario_boe/xml.php"
+#: Qdrant de verdad para estos tests (vacío: el modo en memoria del cliente).
+QDRANT_TEST_URL = os.environ.get("QDRANT_TEST_URL", "")
 
 PREAMBULO = (
     "La presente ley ordena la tramitación electrónica de los procedimientos de "
@@ -180,13 +199,19 @@ def settings(tmp_path: Path) -> Settings:
         dense_dim=4,
         chunk_min_chars=10,
         chunk_max_chars=reserva + mas_largo + 1,
+        # Propia de cada test: contra un Qdrant de verdad no se pisan entre sí.
+        qdrant_collection=f"normarag-test-{uuid.uuid4().hex[:12]}",
     )
 
 
 @pytest.fixture()
-def qdrant(monkeypatch: pytest.MonkeyPatch) -> Iterator[QdrantClient]:
-    """Qdrant en memoria detrás del indexador real que construye la ingesta."""
-    cliente = QdrantClient(":memory:")
+def qdrant(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> Iterator[QdrantClient]:
+    """Qdrant en memoria (o el de ``QDRANT_TEST_URL``) detrás del indexador real de la ingesta."""
+    cliente = (
+        QdrantClient(url=QDRANT_TEST_URL, check_compatibility=False)
+        if QDRANT_TEST_URL
+        else QdrantClient(":memory:")
+    )
     monkeypatch.setattr("normarag.indexing.upsert.get_client", lambda settings: cliente)
     monkeypatch.setattr(
         pipeline,
@@ -194,12 +219,16 @@ def qdrant(monkeypatch: pytest.MonkeyPatch) -> Iterator[QdrantClient]:
         lambda settings: QdrantIndexer(settings, embedder=_EmbeddingsConstantes()),
     )
     yield cliente
+    if QDRANT_TEST_URL and cliente.collection_exists(settings.qdrant_collection):
+        cliente.delete_collection(settings.qdrant_collection)
     cliente.close()
 
 
 async def _ingerir(settings: Settings, xml: bytes, *, force: bool = False) -> IngestReport:
     with respx.mock:
         respx.get(XML_URL).mock(return_value=httpx.Response(200, content=xml))
+        if QDRANT_TEST_URL:  # el cliente de Qdrant también habla HTTP con httpx
+            respx.route(url__startswith=QDRANT_TEST_URL).pass_through()
         return await ingest_boe_documents([DOC_ID], settings, force=force)
 
 
@@ -237,17 +266,19 @@ def _retriever(settings: Settings, cliente: Any) -> HybridRetriever:
     )
 
 
-def _recorrer(settings: Settings, cliente: QdrantClient, limit: int) -> tuple[list[str], int, int]:
-    """Todas las páginas de ``DOC_ID``: ids seguidos, ``total`` y el máximo de conteos de una."""
+def _recorrer(
+    settings: Settings, cliente: QdrantClient, limit: int, doc_id: str = DOC_ID
+) -> tuple[list[str], int, int]:
+    """Todas las páginas de ``doc_id``: ids seguidos, ``total`` y el máximo de conteos de una."""
     contado = _Contado(cliente)
     retriever = _retriever(settings, contado)
-    total = retriever.get_document_page(DOC_ID, limit=1).total
+    total = retriever.get_document_page(doc_id, limit=1).total
     ids: list[str] = []
     conteos = 0
     # Hasta la primera página que empieza más allá del final (vacía).
     for offset in range(0, total + limit, limit):
         contado.llamadas.clear()
-        pagina = retriever.get_document_page(DOC_ID, limit=limit, offset=offset)
+        pagina = retriever.get_document_page(doc_id, limit=limit, offset=offset)
         conteos = max(conteos, contado.llamadas.count("count"))
         assert (pagina.total, pagina.truncated) == (total, False)
         ids += [c.id for c in pagina.chunks]
@@ -361,3 +392,494 @@ async def test_la_paginacion_recorre_el_documento_renumerado(
     assert len(set(ids)) == len(ids) == total == len(TEXTOS_V1)
     # Sin huecos, cada borde sale del primer conteo: el del documento y uno más.
     assert conteos <= 2
+
+
+# --- Barrido de restos: lo que el último upsert no escribió ---------------------
+
+
+def _ids_esperados(settings: Settings, xml: bytes) -> set[str]:
+    """Ids de punto de ``xml`` troceado con ``settings``, por el camino de la ingesta."""
+    doc = parse_boe_document(xml)
+    chunks = chunk_document(
+        doc,
+        min_chars=settings.chunk_min_chars,
+        max_chars=settings.chunk_max_chars,
+        header_reserve=header_reserve_for(doc),
+    )
+    unicos, _ = deduplicate_chunks(enrich_chunks(chunks, doc))
+    return {point_id_for_chunk(c.chunk_id) for c in unicos}
+
+
+class _CorteEnElUpsert(_Contado):
+    """Como ``_Contado``, pero el upsert número ``n`` revienta (Qdrant caído a medias)."""
+
+    def __init__(self, cliente: QdrantClient, n: int) -> None:
+        super().__init__(cliente)
+        self._n = n
+
+    def __getattr__(self, nombre: str) -> Any:
+        anotado = super().__getattr__(nombre)
+        if nombre != "upsert":
+            return anotado
+
+        def upsert(*args: Any, **kwargs: Any) -> Any:
+            if self.llamadas.count("upsert") + 1 == self._n:
+                self.llamadas.append("upsert")
+                raise ConnectionError("Qdrant no responde")
+            return anotado(*args, **kwargs)
+
+        return upsert
+
+
+def _fragmentos(doc_id: str, numeros: Iterable[int]) -> list[Chunk]:
+    """Un fragmento por artículo, con ``chunk_id`` estable por número."""
+    return [
+        Chunk(
+            chunk_id=f"{doc_id}#art-{n}#c0",
+            doc_id=doc_id,
+            parent_id=f"{doc_id}#art-{n}",
+            article_label=f"Artículo {n}",
+            article_heading="",
+            heading_path=(),
+            text=f"Texto del artículo {n}.",
+            order=posicion,
+        )
+        for posicion, n in enumerate(numeros)
+    ]
+
+
+def _indexar(indexer: QdrantIndexer, chunks: list[Chunk], sello: str) -> None:
+    indexer.index_chunks(
+        chunks,
+        fuente="boe",
+        tipo_norma="legislacion",
+        rango="Ley",
+        titulo_norma="Ley de prueba",
+        fecha_publicacion="2026-10-02",
+        url_oficial="",
+        doc_sha256=sello,
+    )
+
+
+@pytest.mark.parametrize(
+    ("max_antes", "max_despues"),
+    [(None, 5000), (120, None)],
+    ids=["a-uno-mas-grueso", "desde-uno-mas-fino"],
+)
+async def test_volver_a_trocear_el_mismo_texto_no_deja_restos(
+    settings: Settings, qdrant: QdrantClient, max_antes: int | None, max_despues: int | None
+) -> None:
+    """Regresión: ``--force`` sin cambios en el XML y con otros ``NORMARAG_CHUNK_*``.
+
+    Los fragmentos del troceado anterior llevan el sello vigente (el XML es el
+    mismo), así que el barrido por sello los dejaba: la búsqueda devolvía el
+    artículo dos veces, troceado de las dos maneras.
+    """
+    antes = settings.model_copy(update={"chunk_max_chars": max_antes or settings.chunk_max_chars})
+    despues = settings.model_copy(
+        update={"chunk_max_chars": max_despues or settings.chunk_max_chars}
+    )
+    await _ingerir(antes, XML_V1)
+    indexado = _puntos(qdrant, settings)
+    esperado = _ids_esperados(despues, XML_V1)
+    assert indexado.keys() - esperado, "la premisa: el troceado nuevo no reescribe algunos ids"
+
+    informe = await _ingerir(despues, XML_V1, force=True)
+
+    assert (informe.processed, informe.errors) == (1, 0)
+    reindexado = _puntos(qdrant, settings)
+    assert reindexado.keys() == esperado
+    assert {p["doc_sha256"] for p in reindexado.values()} == {content_hash(XML_V1.decode())}
+    assert [p["orden"] for _, p in _por_orden(reindexado)] == list(range(len(esperado)))
+
+
+async def test_un_upsert_fallido_no_barre_nada(
+    settings: Settings, qdrant: QdrantClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Si un lote del upsert falla, no se borra ni un punto: el documento sigue entero."""
+    await _ingerir(settings, XML_V1)
+    v1 = _puntos(qdrant, settings)
+    cortado = _CorteEnElUpsert(qdrant, n=2)
+    monkeypatch.setattr("normarag.indexing.upsert.get_client", lambda settings: cortado)
+    por_lotes = settings.model_copy(update={"embed_batch_size": 2})
+
+    fallida = await _ingerir(por_lotes, XML_V2)  # la versión nueva, cortada en su 2.º lote
+
+    assert (fallida.processed, fallida.errors) == (0, 1)
+    assert cortado.llamadas.count("upsert") == 2
+    assert "delete" not in cortado.llamadas
+    restante = _puntos(qdrant, settings)
+    assert restante.keys() == v1.keys(), "ningún punto de la versión anterior desaparece"
+
+    # El reintento, ya sin fallos, deja solo la versión nueva.
+    monkeypatch.setattr("normarag.indexing.upsert.get_client", lambda settings: qdrant)
+    reintento = await _ingerir(por_lotes, XML_V2)
+    assert reintento.processed == 1
+    assert _puntos(qdrant, settings).keys() == {point_id_for_chunk(c) for c in CHUNK_IDS_V2}
+
+
+def test_el_indexador_no_barre_tras_un_upsert_a_medias_ni_con_otro_sello(
+    settings: Settings, qdrant: QdrantClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """La guarda es del indexador: no depende de que el pipeline se salte el barrido."""
+    normal = QdrantIndexer(settings, embedder=_EmbeddingsConstantes())
+    _indexar(normal, _fragmentos("DOC", range(6)), "v1")
+    assert normal.purge_stale_points("DOC", "v1") == 0
+    cortado = _CorteEnElUpsert(qdrant, n=2)
+    monkeypatch.setattr("normarag.indexing.upsert.get_client", lambda settings: cortado)
+    indexer = QdrantIndexer(
+        settings.model_copy(update={"embed_batch_size": 2}), embedder=_EmbeddingsConstantes()
+    )
+
+    with pytest.raises(ConnectionError):
+        _indexar(indexer, _fragmentos("DOC", range(4)), "v2")  # el 2.º de dos lotes falla
+    assert indexer.purge_stale_points("DOC", "v2") == 0
+    _indexar(indexer, _fragmentos("DOC", range(2)), "v3")
+    assert indexer.purge_stale_points("DOC", "otro-sello") == 0
+
+    assert "delete" not in cortado.llamadas
+    assert len(_puntos(qdrant, settings)) == 6
+
+
+@pytest.mark.parametrize(
+    ("lote", "antes", "despues", "llamadas_scroll", "llamadas_delete"),
+    [(None, 2500, range(0, 2400, 2), 3, 2), (7, 50, range(0, 40, 2), 8, 5)],
+    ids=["2500-con-el-lote-por-defecto", "50-con-lotes-de-7"],
+)
+def test_barrido_por_lotes_de_un_documento_grande(
+    settings: Settings,
+    qdrant: QdrantClient,
+    monkeypatch: pytest.MonkeyPatch,
+    lote: int | None,
+    antes: int,
+    despues: range,
+    llamadas_scroll: int,
+    llamadas_delete: int,
+) -> None:
+    """Ids por páginas y borrado por lotes de ids, sin un filtro ``has_id`` gigante."""
+    if lote is not None:
+        monkeypatch.setattr("normarag.indexing.upsert.LOTE_BARRIDO", lote)
+    indexer = QdrantIndexer(
+        settings.model_copy(update={"embed_batch_size": 500}), embedder=_EmbeddingsConstantes()
+    )
+    _indexar(indexer, _fragmentos("OTRO", range(3)), "x")
+    indexer.purge_stale_points("OTRO", "x")
+    _indexar(indexer, _fragmentos("GRANDE", range(antes)), "v1")
+    assert indexer.purge_stale_points("GRANDE", "v1") == 0
+    contado = _Contado(qdrant)
+    indexer._client = contado  # type: ignore[assignment]
+
+    _indexar(indexer, _fragmentos("GRANDE", despues), "v1")  # mismo sello: otro troceado
+    borrados = indexer.purge_stale_points("GRANDE", "v1")
+
+    assert borrados == antes - len(despues)
+    # Primero el upsert entero; después los ids del documento y los borrados.
+    upserts = -(-len(despues) // 500)
+    assert contado.llamadas == (
+        ["upsert"] * upserts + ["scroll"] * llamadas_scroll + ["delete"] * llamadas_delete
+    )
+    puntos = _puntos_de(qdrant, settings)
+    assert {pid for pid, p in puntos.items() if p["doc_id"] == "GRANDE"} == {
+        point_id_for_chunk(f"GRANDE#art-{n}#c0") for n in despues
+    }
+    assert sum(p["doc_id"] == "OTRO" for p in puntos.values()) == 3
+
+
+def _puntos_de(cliente: QdrantClient, settings: Settings) -> dict[str, dict[str, Any]]:
+    """Como ``_puntos``, para colecciones de más de mil puntos."""
+    puntos: dict[str, dict[str, Any]] = {}
+    siguiente: Any = None
+    while True:
+        lote, siguiente = cliente.scroll(
+            settings.qdrant_collection,
+            limit=1000,
+            offset=siguiente,
+            with_payload=["doc_id", "orden"],
+            with_vectors=False,
+        )
+        puntos.update({str(p.id): dict(p.payload or {}) for p in lote})
+        if siguiente is None:
+            return puntos
+
+
+def test_un_documento_local_que_deja_de_aportar_fragmentos_sale_del_indice(
+    settings: Settings, qdrant: QdrantClient, tmp_path: Path, pdf_builder: Any
+) -> None:
+    """Regresión: con la misma huella, el barrido por sello dejaba sus puntos.
+
+    Bajar ``NORMARAG_LOCAL_MAX_PAGES`` no cambia la huella (no cambia el texto
+    extraído) pero rechaza el PDF: con ``--force``, el documento se rechaza y
+    sus fragmentos, que llevan la huella vigente, seguían respondiendo.
+    """
+    buzon = tmp_path / "buzon"
+    buzon.mkdir()
+    (buzon / "convenio.pdf").write_bytes(
+        pdf_builder(
+            [
+                ["Artículo 1. Objeto", "El presente convenio regula las condiciones de trabajo."],
+                ["Artículo 2. Vigencia", "El convenio tendrá una vigencia de dos años."],
+            ]
+        )
+    )
+    primera = ingest_local_files([buzon], settings)
+    assert primera.processed == 1
+    assert _puntos(qdrant, settings)
+
+    rechazo = ingest_local_files(
+        [buzon], settings.model_copy(update={"local_max_pages": 1}), force=True
+    )
+
+    assert (rechazo.processed, rechazo.errors) == (0, 1)
+    assert _puntos(qdrant, settings) == {}
+
+
+# --- Renumerar ``orden`` en sitio: lo indexado antes de renumerar al deduplicar --
+
+
+#: Valor de ``_documento`` para un fragmento sin la clave ``orden``.
+_SIN_ORDEN = object()
+
+
+class _Escrituras(_Contado):
+    """Como ``_Contado``, y guarda las operaciones de cada ``batch_update_points``."""
+
+    def __init__(self, cliente: QdrantClient) -> None:
+        super().__init__(cliente)
+        self.lotes: list[list[Any]] = []
+
+    def batch_update_points(self, **kwargs: Any) -> Any:
+        self.llamadas.append("batch_update_points")
+        self.lotes.append(list(kwargs["update_operations"]))
+        return self._cliente.batch_update_points(**kwargs)
+
+
+async def _ingerir_con_huecos(settings: Settings) -> None:
+    """``XML_V1`` indexado con la deduplicación de antes: ``orden`` 0, 1, 2, 4, 6 y 7."""
+    with pytest.MonkeyPatch.context() as parche:
+        parche.setattr(pipeline, "deduplicate_chunks", _deduplicar_sin_renumerar)
+        await _ingerir(settings, XML_V1)
+
+
+def _completos(cliente: QdrantClient, settings: Settings) -> dict[str, tuple[dict[str, Any], Any]]:
+    """Todos los puntos de la colección (id -> payload y vectores)."""
+    puntos, siguiente = cliente.scroll(
+        settings.qdrant_collection, limit=1000, with_payload=True, with_vectors=True
+    )
+    assert siguiente is None
+    return {str(p.id): (dict(p.payload or {}), p.vector) for p in puntos}
+
+
+def _sin_orden(puntos: dict[str, tuple[dict[str, Any], Any]]) -> dict[str, Any]:
+    return {
+        pid: ({k: v for k, v in payload.items() if k != "orden"}, vector)
+        for pid, (payload, vector) in puntos.items()
+    }
+
+
+def _documento(
+    cliente: QdrantClient, settings: Settings, doc_id: str, ordenes: list[Any]
+) -> list[str]:
+    """Puntos de ``doc_id`` con esos ``orden`` (``_SIN_ORDEN``: sin la clave). Sus ids."""
+    ensure_collection(cliente, settings)
+    puntos = []
+    for i, orden in enumerate(ordenes):
+        payload: dict[str, Any] = {
+            "doc_id": doc_id,
+            "parent_id": f"{doc_id}#art-{i % 3}",
+            "texto": f"{doc_id} t{i}",
+        }
+        if orden is not _SIN_ORDEN:
+            payload["orden"] = orden
+        puntos.append(
+            models.PointStruct(
+                id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{doc_id}-{i}")),
+                vector={
+                    "dense": [1.0, 0.0, 0.0, 0.0],
+                    "sparse": models.SparseVector(indices=[0], values=[1.0]),
+                },
+                payload=payload,
+            )
+        )
+    cliente.upsert(settings.qdrant_collection, points=puntos, wait=True)
+    return [str(p.id) for p in puntos]
+
+
+def _oraculo(cliente: QdrantClient, settings: Settings, doc_id: str) -> list[str]:
+    """Ids de ``doc_id`` ordenados en memoria por la clave de la paginación."""
+    puntos = _completos(cliente, settings)
+    del_documento = [(pid, p) for pid, (p, _) in puntos.items() if p.get("doc_id") == doc_id]
+    del_documento.sort(key=lambda item: clave_de_orden(item[1], item[0]))
+    return [pid for pid, _ in del_documento]
+
+
+async def test_renumerar_cierra_los_huecos_sin_mover_nada_y_solo_toca_orden(
+    settings: Settings, qdrant: QdrantClient
+) -> None:
+    await _ingerir_con_huecos(settings)
+    antes = _completos(qdrant, settings)
+    orden_antes = [pid for pid, _ in _por_orden({pid: p for pid, (p, _) in antes.items()})]
+    escrituras = _Escrituras(qdrant)
+
+    informe = renumber_order(escrituras, settings.qdrant_collection, apply=True)
+
+    assert informe.as_dict() == {
+        "dry_run": False,
+        "documents": 1,
+        "points": 6,
+        "documents_changed": 1,
+        "points_changed": 3,
+        "changes": {DOC_ID: 3},
+        "missing_ids": [],
+    }
+    despues = _completos(qdrant, settings)
+    assert [pid for pid, _ in _por_orden({pid: p for pid, (p, _) in despues.items()})] == (
+        orden_antes
+    )
+    assert [p["orden"] for _, p in _por_orden({pid: p for pid, (p, _) in despues.items()})] == (
+        list(range(6))
+    )
+    # Ni el resto del payload ni los vectores cambian.
+    assert _sin_orden(despues) == _sin_orden(antes)
+    # Una operación por punto que cambia (los de orden 4, 6 y 7), de menor a mayor y en
+    # un solo lote; los que ya estaban bien no se reescriben.
+    (lote,) = escrituras.lotes
+    assert [(op.set_payload.points, op.set_payload.payload) for op in lote] == [
+        ([orden_antes[3]], {"orden": 3}),
+        ([orden_antes[4]], {"orden": 4}),
+        ([orden_antes[5]], {"orden": 5}),
+    ]
+
+
+async def test_renumerar_en_seco_no_cambia_nada(settings: Settings, qdrant: QdrantClient) -> None:
+    await _ingerir_con_huecos(settings)
+    antes = _completos(qdrant, settings)
+    escrituras = _Escrituras(qdrant)
+
+    informe = renumber_order(escrituras, settings.qdrant_collection)
+
+    assert informe.dry_run is True
+    assert (informe.documents_changed, informe.points_changed) == (1, 3)
+    assert informe.changes == {DOC_ID: 3}
+    assert escrituras.lotes == [] and "batch_update_points" not in escrituras.llamadas
+    assert _completos(qdrant, settings) == antes
+
+
+async def test_renumerar_es_idempotente_y_no_toca_lo_ya_contiguo(
+    settings: Settings, qdrant: QdrantClient
+) -> None:
+    await _ingerir_con_huecos(settings)
+    renumber_order(qdrant, settings.qdrant_collection, apply=True)
+    tras_la_primera = _completos(qdrant, settings)
+    escrituras = _Escrituras(qdrant)
+
+    segunda = renumber_order(escrituras, settings.qdrant_collection, apply=True)
+
+    assert (segunda.documents, segunda.points) == (1, 6)
+    assert (segunda.documents_changed, segunda.points_changed, segunda.changes) == (0, 0, {})
+    assert escrituras.lotes == []
+    assert _completos(qdrant, settings) == tras_la_primera
+    # Lo que la ingesta ya numera sin huecos tampoco se toca.
+    await _ingerir(settings, XML_V1, force=True)
+    assert renumber_order(qdrant, settings.qdrant_collection, apply=True).points_changed == 0
+
+
+@pytest.mark.parametrize("limit", [1, 2, 4])
+async def test_tras_renumerar_la_paginacion_da_lo_mismo_con_menos_conteos(
+    settings: Settings, qdrant: QdrantClient, limit: int
+) -> None:
+    await _ingerir_con_huecos(settings)
+    antes, total_antes, conteos_antes = _recorrer(settings, qdrant, limit)
+
+    renumber_order(qdrant, settings.qdrant_collection, apply=True)
+
+    despues, total_despues, conteos_despues = _recorrer(settings, qdrant, limit)
+    assert despues == antes
+    assert total_despues == total_antes == len(TEXTOS_V1)
+    assert conteos_despues <= 2 < conteos_antes
+
+
+def test_renumerar_conserva_el_orden_de_la_paginacion_con_empates_y_anomalias(
+    settings: Settings, qdrant: QdrantClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Empates de ``orden`` por ``parent_id`` y por id; negativos, decimales, textos,
+    booleanos, nulos y ausentes, donde los pone la paginación (los no numéricos, al final)."""
+    ordenes = [3, 3, 3, 3, 0, 10, -2, None, _SIN_ORDEN, "texto", True, "7", 2.5, 3, 40]
+    _documento(qdrant, settings, "DOC-E", ordenes)
+    ajeno = _documento(qdrant, settings, "DOC-F", [0, 1, 2])
+    esperado = _oraculo(qdrant, settings, "DOC-E")
+
+    def en_el_indice_de_orden() -> int:
+        """Puntos que recoge el índice entero de ``orden`` (solo en un Qdrant de verdad)."""
+        esquema = qdrant.get_collection(settings.qdrant_collection).payload_schema["orden"]
+        assert esquema.data_type == models.PayloadSchemaType.INTEGER
+        return int(esquema.points or 0)
+
+    if QDRANT_TEST_URL:  # el modo en memoria no tiene índices de payload
+        assert en_el_indice_de_orden() == 9 + 3, "solo los enteros: 3, 3, 3, 3, 0, 10, -2, 3, 40"
+    with caplog.at_level("WARNING", logger="normarag.retrieval.hybrid"):
+        pagina = _retriever(settings, qdrant).get_document_page("DOC-E", limit=100)
+    # La premisa: la paginación de antes da ese orden, desde el barrido de respaldo.
+    assert [c.id for c in pagina.chunks] == esperado
+    assert "barrido acotado" in caplog.text
+
+    informe = renumber_order(qdrant, settings.qdrant_collection, apply=True)
+
+    assert informe.changes == {"DOC-E": len(ordenes) - 1}  # solo el 0 ya era su posición
+    puntos = _completos(qdrant, settings)
+    nuevos = {pid: p["orden"] for pid, (p, _) in puntos.items() if p["doc_id"] == "DOC-E"}
+    assert sorted(nuevos, key=nuevos.__getitem__) == esperado
+    assert sorted(nuevos.values()) == list(range(len(ordenes)))
+    assert all(type(valor) is int for valor in nuevos.values())
+    assert [puntos[pid][0]["orden"] for pid in ajeno] == [0, 1, 2]
+    if QDRANT_TEST_URL:
+        assert en_el_indice_de_orden() == len(ordenes) + 3, "ahora, todos"
+    caplog.clear()  # el aviso de orden anómalo de la premisa
+    with caplog.at_level("WARNING", logger="normarag.retrieval.hybrid"):
+        ids, total, conteos = _recorrer(settings, qdrant, 4, doc_id="DOC-E")
+    assert ids == esperado and total == len(ordenes)
+    assert conteos <= 2
+    assert "barrido" not in caplog.text, "sin orden anómalo: ya no hace falta el barrido"
+
+
+async def test_renumerar_solo_los_documentos_pedidos(
+    settings: Settings, qdrant: QdrantClient
+) -> None:
+    await _ingerir_con_huecos(settings)
+    _documento(qdrant, settings, "DOC-F", [0, 5, 9])
+    antes = _completos(qdrant, settings)
+
+    informe = renumber_order(
+        qdrant, settings.qdrant_collection, doc_ids=["DOC-F", " NO-EXISTE ", "DOC-F"], apply=True
+    )
+
+    assert (informe.documents, informe.points, informe.changes) == (1, 3, {"DOC-F": 2})
+    assert informe.missing_ids == ["NO-EXISTE"]
+    despues = _completos(qdrant, settings)
+    assert {pid: v for pid, v in despues.items() if v[0]["doc_id"] == DOC_ID} == {
+        pid: v for pid, v in antes.items() if v[0]["doc_id"] == DOC_ID
+    }, "el documento que no se pidió conserva sus huecos"
+    assert sorted(v[0]["orden"] for v in despues.values() if v[0]["doc_id"] == "DOC-F") == [
+        0,
+        1,
+        2,
+    ]
+
+
+async def test_renumerar_lee_y_escribe_por_lotes(
+    settings: Settings, qdrant: QdrantClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(maintenance, "LOTE_LECTURA", 2)
+    monkeypatch.setattr(maintenance, "LOTE_ESCRITURA", 2)
+    await _ingerir_con_huecos(settings)
+    orden_antes = [pid for pid, _ in _por_orden(_puntos(qdrant, settings))]
+    escrituras = _Escrituras(qdrant)
+
+    renumber_order(escrituras, settings.qdrant_collection, apply=True)
+
+    # Tres páginas para listar los documentos y otras tres para leer el suyo.
+    assert escrituras.llamadas.count("scroll") == 6
+    assert [[(op.set_payload.points, op.set_payload.payload) for op in lote]
+            for lote in escrituras.lotes] == [
+        [([orden_antes[3]], {"orden": 3}), ([orden_antes[4]], {"orden": 4})],
+        [([orden_antes[5]], {"orden": 5})],
+    ]

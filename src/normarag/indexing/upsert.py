@@ -1,13 +1,15 @@
-"""Upsert por lotes de chunks en Qdrant con payload completo."""
+"""Upsert por lotes de chunks en Qdrant con payload completo y barrido de restos."""
 
 from __future__ import annotations
 
 import logging
 import uuid
 from collections.abc import Sequence
+from typing import Any
 
 from qdrant_client import models
 
+from normarag import privacy
 from normarag.config import Settings
 from normarag.indexing.collection import (
     DENSE_VECTOR_NAME,
@@ -20,6 +22,10 @@ from normarag.processing.chunker import Chunk
 from normarag.processing.dedup import content_hash
 
 logger = logging.getLogger("normarag.indexing.upsert")
+
+#: Ids por petición en el barrido de ``purge_stale_points``: por página al
+#: recorrer los puntos de un documento (sin payload ni vectores) y por borrado.
+LOTE_BARRIDO = 1000
 
 
 def point_id_for_chunk(chunk_id: str) -> str:
@@ -51,8 +57,9 @@ def build_payload(
     devuelve al cliente, lo que puntúa el reranker y lo que va al prompt. La
     cabecera solo viaja en el texto que se convierte en vectores.
 
-    ``doc_sha256`` sella la versión del documento a la que pertenece el punto.
-    Es lo que permite barrer los chunks huérfanos de versiones anteriores.
+    ``doc_sha256`` sella la versión del documento a la que pertenece el punto
+    (la misma huella que guarda el registro). El barrido de restos no depende de
+    él: va por ids (:meth:`QdrantIndexer.purge_stale_points`).
     """
     return {
         "chunk_id": chunk.chunk_id,
@@ -85,13 +92,24 @@ def build_payload(
 
 
 class QdrantIndexer:
-    """Indexador de chunks: embeddings + upsert por lotes (colección asegurada)."""
+    """Indexador de chunks: embeddings + upsert por lotes (colección asegurada).
+
+    Indexar un documento son dos pasos: :meth:`index_chunks` escribe sus
+    fragmentos y :meth:`purge_stale_points` borra después el resto de sus
+    puntos. Entre uno y otro, el indexador recuerda qué ids escribió cada
+    documento: una instancia por pasada de ingesta, sin compartir entre hilos.
+    """
 
     def __init__(self, settings: Settings, embedder: Embedder | None = None) -> None:
         self._settings = settings
         self._embedder = embedder or build_embedder(settings)
         self._client = get_client(settings)
         self._collection_ready = False
+        #: Por documento, el sello y los ids de punto de su último
+        #: ``index_chunks`` completo, hasta que ``purge_stale_points`` los
+        #: consume. ``None`` mientras se escriben sus lotes o si alguno falló:
+        #: entonces el barrido no borra nada.
+        self._escritos: dict[str, tuple[str, frozenset[str]] | None] = {}
 
     def _ensure_ready(self) -> None:
         if not self._collection_ready:
@@ -116,7 +134,18 @@ class QdrantIndexer:
         Se embebe ``chunk.embedding_text`` (cuerpo **con** cabecera contextual) en
         ambas ramas: la cabecera es lo que ancla la rama léxica a la identidad de
         la norma. En el payload, en cambio, se guarda el cuerpo limpio.
+
+        ``chunks`` lleva **todos** los fragmentos de cada documento que toca: lo
+        que no esté entre ellos es lo que barre después
+        :meth:`purge_stale_points`. Solo cuando se han escrito todos los lotes
+        queda anotado lo escrito; un fallo a medias deja el documento sin barrer.
         """
+        ids = [point_id_for_chunk(chunk.chunk_id) for chunk in chunks]
+        por_documento: dict[str, set[str]] = {}
+        for chunk, point_id in zip(chunks, ids, strict=True):
+            por_documento.setdefault(chunk.doc_id, set()).add(point_id)
+        for doc_id in por_documento:
+            self._escritos[doc_id] = None
         self._ensure_ready()
         batch_size = self._settings.embed_batch_size
         total = 0
@@ -125,7 +154,7 @@ class QdrantIndexer:
             embedded = self._embedder.embed_passages([c.embedding_text for c in batch])
             points = [
                 models.PointStruct(
-                    id=point_id_for_chunk(chunk.chunk_id),
+                    id=ids[start + i],
                     vector={
                         DENSE_VECTOR_NAME: embedded.dense[i],
                         SPARSE_VECTOR_NAME: models.SparseVector(
@@ -151,39 +180,97 @@ class QdrantIndexer:
                 collection_name=self._settings.qdrant_collection, points=points, wait=True
             )
             total += len(points)
+        for doc_id, escritos in por_documento.items():
+            self._escritos[doc_id] = (doc_sha256, frozenset(escritos))
         logger.info("Upsert de %d puntos en '%s'", total, self._settings.qdrant_collection)
         return total
 
-    def purge_stale_points(self, doc_id: str, doc_sha256: str) -> None:
-        """Borra los puntos de ``doc_id`` que no pertenecen a la versión vigente.
+    def purge_stale_points(self, doc_id: str, doc_sha256: str) -> int:
+        """Borra los puntos de ``doc_id`` que no escribió su último upsert. Devuelve cuántos.
 
         Los ids de punto son UUID v5 deterministas del ``chunk_id``, así que al
-        re-indexar una norma consolidada se sobrescriben los chunks cuyo id
-        sobrevive — pero los que **desaparecen** (un artículo derogado, un
-        artículo que se acorta y pasa de tres chunks a uno) se quedaban en la
-        colección indefinidamente, recuperables con su texto antiguo.
+        re-indexar se sobrescriben los chunks cuyo id sobrevive — pero los que
+        **desaparecen** (un artículo derogado, uno que se acorta y pasa de tres
+        chunks a uno, o el mismo texto troceado de otra manera: otros
+        ``NORMARAG_CHUNK_*``, otro parser o chunker) se quedaban en la colección,
+        recuperables con su texto antiguo. El barrido por sello de antes
+        (``doc_sha256`` distinto del vigente) no alcanzaba a los de otro troceado
+        del mismo texto (``--force`` sin cambios en el documento): llevan el
+        sello vigente.
+
+        Se conservan exactamente los ids que escribió el último
+        :meth:`index_chunks` completo de ``doc_id`` con este ``doc_sha256`` y se
+        borra el resto: se recorren los ids del documento (sin payload ni
+        vectores) y se borran por id, en lotes de ``LOTE_BARRIDO``, sin un filtro
+        ``has_id`` gigante. Cubre también el caso del sello: tras el upsert,
+        ningún punto de otra versión está entre los escritos. Sin upsert del
+        documento en esta pasada (la ingesta local, cuando ya no aporta
+        fragmentos) se borran todos sus puntos; si el upsert no terminó (o fue de
+        otro sello), ninguno.
 
         Debe llamarse **después** del upsert: al revés se abriría una ventana en
-        la que el documento no está en el índice.
+        la que el documento no está en el índice. Así conviven un momento
+        fragmentos nuevos y viejos, pero el documento nunca falta.
+
+        Concurrencia: dos ingestas del mismo documento a la vez (el CLI síncrono
+        o la ingesta en proceso de la API mientras el worker ingiere ese
+        documento, o varios workers con el mismo job; con un solo worker, RQ
+        ejecuta los jobs de uno en uno y el planificador solo encola) son
+        inocuas si escriben los mismos ids: ninguna borra lo de la otra. Si
+        escriben conjuntos distintos (otra versión, otro troceado), el barrido de
+        cada una borra lo que la otra escribió y vio en su recorrido: si los dos
+        upserts terminan antes de los dos barridos, el documento queda solo con
+        los fragmentos comunes (o sin ninguno) y marcado ``processed``. Lo
+        arregla otra ingesta del documento con ``--force``. Con el barrido por
+        sello pasaba lo mismo entre dos versiones.
         """
-        if not doc_sha256:
-            return
-        self._ensure_ready()
-        self._client.delete(
-            collection_name=self._settings.qdrant_collection,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="doc_id", match=models.MatchValue(value=doc_id)
-                        )
-                    ],
-                    must_not=[
-                        models.FieldCondition(
-                            key="doc_sha256", match=models.MatchValue(value=doc_sha256)
-                        )
-                    ],
+        if doc_id in self._escritos:
+            escrito = self._escritos.pop(doc_id)
+            if escrito is None or escrito[0] != doc_sha256:
+                logger.warning(
+                    "%s: el último upsert no terminó o era de otra versión; no se barre nada",
+                    privacy.safe_id(doc_id),
                 )
-            ),
-            wait=True,
+                return 0
+            conservar = escrito[1]
+        else:
+            conservar = frozenset()
+        self._ensure_ready()
+        sobrantes: list[models.ExtendedPointId] = [
+            point_id for point_id in self._ids_del_documento(doc_id) if point_id not in conservar
+        ]
+        for inicio in range(0, len(sobrantes), LOTE_BARRIDO):
+            self._client.delete(
+                collection_name=self._settings.qdrant_collection,
+                points_selector=models.PointIdsList(
+                    points=sobrantes[inicio : inicio + LOTE_BARRIDO]
+                ),
+                wait=True,
+            )
+        if sobrantes:
+            logger.info(
+                "%s: %d puntos que ya no forman parte del documento, borrados",
+                privacy.safe_id(doc_id),
+                len(sobrantes),
+            )
+        return len(sobrantes)
+
+    def _ids_del_documento(self, doc_id: str) -> list[str]:
+        """Ids de todos los puntos de ``doc_id``, por páginas, sin payload ni vectores."""
+        filtro = models.Filter(
+            must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))]
         )
+        ids: list[str] = []
+        siguiente: Any = None
+        while True:
+            lote, siguiente = self._client.scroll(
+                collection_name=self._settings.qdrant_collection,
+                scroll_filter=filtro,
+                limit=LOTE_BARRIDO,
+                offset=siguiente,
+                with_payload=False,
+                with_vectors=False,
+            )
+            ids.extend(str(punto.id) for punto in lote)
+            if siguiente is None or not lote:
+                return ids

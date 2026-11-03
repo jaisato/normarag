@@ -1,4 +1,4 @@
-"""CLI de ingesta.
+"""CLI de ingesta y de mantenimiento del índice.
 
 Ejemplos::
 
@@ -6,6 +6,8 @@ Ejemplos::
     python -m normarag.ingestion.run --source arxiv --query "cat:cs.CL AND all:RAG"
     python -m normarag.ingestion.run --date 2026-07-31 --source boe --enqueue
     python -m normarag.ingestion.run --source local --path data/inbox
+    python -m normarag.ingestion.run --renumber-order            # en seco
+    python -m normarag.ingestion.run --renumber-order --apply --doc-id BOE-A-2015-10565
 """
 
 from __future__ import annotations
@@ -14,13 +16,20 @@ import argparse
 import json
 import logging
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from normarag.config import Settings
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Define los argumentos del CLI de ingesta."""
     parser = argparse.ArgumentParser(
         prog="python -m normarag.ingestion.run",
-        description="Ingesta de fuentes (BOE / arXiv / ficheros locales) hacia Qdrant + Postgres",
+        description=(
+            "Ingesta de fuentes (BOE / arXiv / ficheros locales) hacia Qdrant + Postgres, "
+            "y mantenimiento del indice (--renumber-order)"
+        ),
     )
     parser.add_argument("--source", choices=["boe", "arxiv", "local"], default="boe")
     parser.add_argument("--date", help="Fecha del sumario BOE (AAAA-MM-DD); por defecto, hoy")
@@ -49,7 +58,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Ingiere un documento por identificador, ignorando la fecha "
             "(repetible). Es la via para normas de referencia que no estan en "
-            "ningun sumario reciente, como BOE-A-1978-31229 (Constitucion)"
+            "ningun sumario reciente, como BOE-A-1978-31229 (Constitucion). "
+            "Con --renumber-order, limita la renumeracion a esos documentos"
         ),
     )
     parser.add_argument(
@@ -79,15 +89,75 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Encolar el trabajo en RQ (requiere Redis y un worker activo)",
     )
+    parser.add_argument(
+        "--renumber-order",
+        action="store_true",
+        help=(
+            "Mantenimiento, en vez de ingerir: renumera el 'orden' de los fragmentos ya "
+            "indexados a 0..n-1 por documento, en sitio (sin reingerir ni volver a "
+            "embeber) y sin cambiar su orden relativo; con --doc-id, solo esos "
+            "documentos. Sin --apply es una pasada en seco que solo informa"
+        ),
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Con --renumber-order: escribe los cambios (sin el, no toca la coleccion)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser
+
+
+def _opciones_de_ingesta(args: argparse.Namespace) -> list[str]:
+    """Las opciones de ingesta presentes, que no se combinan con ``--renumber-order``."""
+    presentes = {
+        "--source": args.source != "boe",
+        "--date": args.date is not None,
+        "--query": args.query is not None,
+        "--path": bool(args.paths),
+        "--sections": args.sections is not None,
+        "--max-docs": args.max_docs is not None,
+        "--consolidated": args.consolidated,
+        "--force": args.force,
+        "--skip-index": args.skip_index,
+        "--enqueue": args.enqueue,
+    }
+    return [opcion for opcion, presente in presentes.items() if presente]
+
+
+def _renumerar_orden(settings: Settings, doc_ids: list[str] | None, *, apply: bool) -> int:
+    """``--renumber-order``: informe JSON por la salida estándar y código de salida.
+
+    0 si todo va bien (también en seco); 1 si algún ``--doc-id`` no está en la
+    colección; 2 si la colección no existe.
+    """
+    from normarag.indexing.collection import get_client
+    from normarag.indexing.maintenance import renumber_order
+
+    client = get_client(settings)
+    if not client.collection_exists(settings.qdrant_collection):
+        print(
+            f"error: no existe la coleccion '{settings.qdrant_collection}' "
+            "(NORMARAG_QDRANT_COLLECTION)",
+            file=sys.stderr,
+        )
+        return 2
+    report = renumber_order(client, settings.qdrant_collection, doc_ids=doc_ids, apply=apply)
+    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    return 1 if report.missing_ids else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     """Punto de entrada del CLI. Devuelve el código de salida del proceso."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if args.source == "local" and not args.paths:
+    if args.renumber_order:
+        ajenas = _opciones_de_ingesta(args)
+        if ajenas:
+            parser.error(f"--renumber-order no se combina con {', '.join(ajenas)}")
+    elif args.apply:
+        parser.error("--apply solo vale con --renumber-order")
+    elif args.source == "local" and not args.paths:
         parser.error("--source local requiere al menos un --path")
     from normarag.config import get_settings
     from normarag.observability import configure_logging, configure_privacy
@@ -99,7 +169,11 @@ def main(argv: list[str] | None = None) -> int:
     # Qué pueden llevar los logs (NORMARAG_TELEMETRY_CAPTURE_CONTENT). El
     # informe que se imprime al final es la salida del comando, no un log: sí
     # lleva los ids completos.
-    configure_privacy(get_settings())
+    settings = get_settings()
+    configure_privacy(settings)
+
+    if args.renumber_order:
+        return _renumerar_orden(settings, args.doc_ids, apply=args.apply)
 
     if args.enqueue:
         from normarag.ingestion.worker import enqueue_ingest

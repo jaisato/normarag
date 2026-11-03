@@ -11,6 +11,7 @@ configuración, cada uno con su fila en la tabla de ablations del README.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -298,8 +299,10 @@ class HybridRetriever:
            el valor ``v`` con ``count(0 <= orden < v) == p``. La ingesta numera
            los fragmentos 0, 1, 2… sin huecos (renumera tras deduplicar), así
            que ``v == p`` y basta un conteo. Lo indexado antes conserva los
-           huecos que dejaba la deduplicación hasta que se reingiere, y cuesta
-           unos pocos conteos más (``_valor_en_posicion``).
+           huecos que dejaba la deduplicación, y cuesta unos pocos conteos más
+           (``_valor_en_posicion``), hasta que se reingiere o se renumera en
+           sitio sin reembeber nada (``python -m normarag.ingestion.run
+           --renumber-order --apply``, :mod:`normarag.indexing.maintenance`).
         4. Un ``scroll`` de ``desde <= orden < hasta`` con el payload completo:
            solo los fragmentos de la página.
 
@@ -511,11 +514,7 @@ class HybridRetriever:
                 with_payload=models.PayloadSelectorInclude(include=["orden", "parent_id"]),
                 with_vectors=False,
             )
-            for punto in lote:
-                payload = punto.payload or {}
-                claves.append(
-                    (_orden(payload.get("orden")), str(payload.get("parent_id", "")), str(punto.id))
-                )
+            claves.extend(clave_de_orden(punto.payload or {}, punto.id) for punto in lote)
             if siguiente is None or not lote:
                 break
         return claves
@@ -566,9 +565,20 @@ def _orden(valor: Any) -> int:
 _ORDEN_DESCONOCIDO = 2**62
 
 
+def clave_de_orden(payload: Mapping[str, Any], punto_id: Any) -> tuple[int, str, str]:
+    """Clave de la ordenación del documento: (``orden``, ``parent_id``, id).
+
+    Un ``orden`` ausente o no numérico va al final (:func:`_orden`). Define las
+    posiciones de :meth:`HybridRetriever.get_document_page`, y la renumeración
+    en sitio (:mod:`normarag.indexing.maintenance`) numera con ella para no
+    mover ningún fragmento.
+    """
+    return (_orden(payload.get("orden")), str(payload.get("parent_id", "")), str(punto_id))
+
+
 def _clave_chunk(chunk: RetrievedChunk) -> tuple[int, str, str]:
-    """Clave de la ordenación del documento: (``orden``, ``parent_id``, id)."""
-    return (_orden(chunk.payload.get("orden")), str(chunk.payload.get("parent_id", "")), chunk.id)
+    """Clave de la ordenación del documento de un fragmento ya leído."""
+    return clave_de_orden(chunk.payload, chunk.id)
 
 
 def _condicion_documento(doc_id: str) -> Any:
