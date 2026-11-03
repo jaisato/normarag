@@ -450,6 +450,51 @@ aportan nada cuando es el operador quien elige las rutas desde el CLI. En
 compose, `api` y `worker` comparten el volumen `/app/data`, así que un buzón
 `/app/data/inbox` vale para `--enqueue` (el job corre en el worker).
 
+## Mantenimiento del índice
+
+El campo `orden` del payload numera los fragmentos de cada documento 0, 1, 2…
+sin huecos, y es lo que pagina `GET /documents/{doc_id}`. Lo indexado antes de
+que la deduplicación renumerara los fragmentos que sobreviven conserva el hueco
+que dejaba cada descarte: la paginación sigue siendo exacta, pero cada página
+cuesta unos pocos conteos más. Reingerir con `--force` lo arregla volviendo a
+descargar, trocear y embeber cada documento; `--renumber-order` lo hace **en
+sitio**, sin reingerir ni volver a embeber, reescribiendo solo la clave `orden`
+de los puntos que la tienen mal:
+
+```bash
+# En seco (por defecto): qué documentos y cuántos fragmentos cambiarían
+docker compose exec api python -m normarag.ingestion.run --renumber-order
+# Aplicarlo a toda la colección, o solo a algunos documentos (--doc-id, repetible)
+docker compose exec api python -m normarag.ingestion.run --renumber-order --apply
+docker compose exec api python -m normarag.ingestion.run --renumber-order --apply \
+  --doc-id BOE-A-2015-10565 --doc-id BOE-A-1978-31229
+```
+
+- **Mismo orden, otra numeración.** Cada documento se ordena como lo pagina la
+  API —(`orden`, `parent_id`, id), con los `orden` ausentes o no numéricos al
+  final— y cada fragmento recibe su posición: nada cambia de sitio en
+  `GET /documents/{doc_id}` y, si los `orden` eran enteros, tampoco dentro de
+  un artículo al recomponerlo en `/ask`. Un `orden` que no era un entero
+  (ausente, texto, decimal, booleano) pasa a serlo en la posición que le daba
+  la paginación, que desde entonces es también la de `/ask`.
+- **Solo `orden`, solo donde cambia.** `set_payload` por lotes sobre los
+  puntos cuyo valor no es ya su posición; textos, resto del payload y vectores
+  no se tocan. Siempre se escribe un entero, el tipo del índice de `orden`, así
+  que el índice pasa a cubrir todos los puntos del documento.
+- **En seco por defecto.** Sin `--apply` no escribe nada. El informe (JSON por
+  la salida estándar) da los documentos y fragmentos revisados, los que cambian
+  o cambiarían (`changes`, por documento) y los `--doc-id` que no están en la
+  colección (`missing_ids`, con código de salida 1; 2 si no existe la
+  colección).
+- **Idempotente.** Una segunda pasada no cambia nada, y lo que ya ingiere la
+  versión actual sale sin cambios. Si se corta a medias, basta con relanzarlo.
+- **Sin ingestas del mismo documento a la vez.** La ingesta escribe su propio
+  `orden` y la renumeración el que calculó con lo que leyó antes: si coinciden,
+  el documento puede quedar con una mezcla, y lo arregla reingerirlo con
+  `--force`. La API sí puede seguir sirviendo: en el caso normal (solo huecos)
+  se escribe de la primera posición a la última y cada estado intermedio
+  conserva el orden.
+
 ## Observabilidad y privacidad
 
 Tres señales, cada una opcional, con la misma regla de privacidad:
@@ -1101,7 +1146,8 @@ normarag/
 │   │                         # worker.py (RQ), scheduler.py
 │   ├── processing/           # parser.py (lxml), ocr.py (pypdfium2 + Tesseract), plaintext.py,
 │   │                         # chunker.py, contextual.py, dedup.py
-│   ├── indexing/             # embedder.py (2 backends lazy), collection.py, upsert.py
+│   ├── indexing/             # embedder.py (2 backends lazy), collection.py, upsert.py,
+│   │                         # maintenance.py (renumeración de orden en sitio)
 │   ├── retrieval/            # hybrid.py (Query API+RRF), rerank.py, fusion.py, filters.py
 │   ├── generation/           # llm.py (LiteLLM), prompts.py, context.py, citations.py
 │   ├── api/                  # app.py (FastAPI+SSE), schemas.py, deps.py, readiness.py, extras.py

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from pathlib import Path
 
 import pytest
+from qdrant_client import QdrantClient, models
 
 from normarag.ingestion import run
 from normarag.processing.ocr import OcrUnavailableError
@@ -128,3 +130,108 @@ def test_un_path_que_no_sirve_es_un_error_de_uso_en_una_linea(
     captura = capsys.readouterr()
     assert re.match(mensaje, captura.err.strip())
     assert "Traceback" not in captura.err and captura.out == ""
+
+
+# --- --renumber-order: mantenimiento del índice -----------------------------------
+
+
+def _coleccion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ordenes: list[int]
+) -> tuple[QdrantClient, list[str]]:
+    """Qdrant en memoria con un documento ``DOC`` de esos ``orden``, detrás del CLI."""
+    monkeypatch.chdir(tmp_path)  # sin un .env del desarrollador
+    monkeypatch.setenv("NORMARAG_QDRANT_COLLECTION", "mantenimiento")
+    cliente = QdrantClient(":memory:")
+    cliente.create_collection(
+        "mantenimiento",
+        vectors_config={"v": models.VectorParams(size=2, distance=models.Distance.COSINE)},
+    )
+    ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"doc-{i}")) for i in range(len(ordenes))]
+    cliente.upsert(
+        "mantenimiento",
+        points=[
+            models.PointStruct(
+                id=pid,
+                vector={"v": [1.0, 0.0]},
+                payload={"doc_id": "DOC", "parent_id": f"DOC#art-{i}", "orden": orden},
+            )
+            for i, (pid, orden) in enumerate(zip(ids, ordenes, strict=True))
+        ],
+    )
+    monkeypatch.setattr("normarag.indexing.collection.get_client", lambda settings: cliente)
+    return cliente, ids
+
+
+def _ordenes(cliente: QdrantClient, ids: list[str]) -> list[object]:
+    puntos = {str(p.id): p.payload for p in cliente.retrieve("mantenimiento", ids=ids)}
+    return [(puntos[pid] or {}).get("orden") for pid in ids]
+
+
+def test_renumber_order_es_en_seco_salvo_con_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cliente, ids = _coleccion(monkeypatch, tmp_path, [0, 2, 5])
+
+    assert run.main(["--renumber-order"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "dry_run": True,
+        "documents": 1,
+        "points": 3,
+        "documents_changed": 1,
+        "points_changed": 2,
+        "changes": {"DOC": 2},
+        "missing_ids": [],
+    }
+    assert _ordenes(cliente, ids) == [0, 2, 5], "en seco no se escribe nada"
+
+    assert run.main(["--renumber-order", "--apply", "--doc-id", "DOC"]) == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"] is False
+    assert _ordenes(cliente, ids) == [0, 1, 2]
+
+    assert run.main(["--renumber-order", "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["points_changed"] == 0, "idempotente"
+
+
+def test_renumber_order_con_un_doc_id_que_no_esta_sale_con_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _coleccion(monkeypatch, tmp_path, [0, 1])
+
+    assert run.main(["--renumber-order", "--doc-id", "NO-ESTA"]) == 1
+    assert json.loads(capsys.readouterr().out)["missing_ids"] == ["NO-ESTA"]
+
+
+def test_renumber_order_sin_la_coleccion_sale_con_2_y_un_mensaje(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _coleccion(monkeypatch, tmp_path, [0])
+    monkeypatch.setenv("NORMARAG_QDRANT_COLLECTION", "no-existe")
+
+    assert run.main(["--renumber-order", "--apply"]) == 2
+    captura = capsys.readouterr()
+    assert captura.err.strip() == (
+        "error: no existe la coleccion 'no-existe' (NORMARAG_QDRANT_COLLECTION)"
+    )
+    assert captura.out == ""
+
+
+@pytest.mark.parametrize(
+    ("argumentos", "mensaje"),
+    [
+        (["--renumber-order", "--force"], "--renumber-order no se combina con --force"),
+        (
+            ["--renumber-order", "--enqueue", "--date", "2026-07-30"],
+            "--renumber-order no se combina con --date, --enqueue",
+        ),
+        (["--renumber-order", "--source", "local"], "--renumber-order no se combina con --source"),
+        (["--apply"], "--apply solo vale con --renumber-order"),
+        (["--apply", "--source", "local"], "--apply solo vale con --renumber-order"),
+    ],
+)
+def test_renumber_order_y_apply_mal_combinados_son_un_error_de_uso(
+    argumentos: list[str], mensaje: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        run.main(argumentos)
+    assert excinfo.value.code == 2
+    assert capsys.readouterr().err.strip().endswith(f"error: {mensaje}")
