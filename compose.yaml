@@ -25,15 +25,26 @@ x-app-env: &app-env
   NORMARAG_QDRANT_API_KEY: ${QDRANT_API_KEY:?define QDRANT_API_KEY (ejecuta "make secrets")}
   NORMARAG_POSTGRES_DSN: postgresql+psycopg://normarag:${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD (ejecuta "make secrets")}@postgres:5432/normarag
   NORMARAG_REDIS_URL: redis://:${REDIS_PASSWORD:?define REDIS_PASSWORD (ejecuta "make secrets")}@redis:6379/0
-  # Almacén S3 de los crudos: el servicio rustfs de abajo. Las NORMARAG_MINIO_*
-  # conservan el nombre para no romper configuraciones, pero sirven para
-  # cualquier S3 compatible. Las credenciales salen de RUSTFS_ACCESS_KEY y
-  # RUSTFS_SECRET_KEY; un .env anterior con MINIO_ROOT_USER/MINIO_ROOT_PASSWORD
-  # sigue valiendo. Las mismas expresiones que en el servicio rustfs, para que
-  # la app y el almacén reciban siempre los mismos valores.
-  NORMARAG_MINIO_ENDPOINT: http://rustfs:9000
-  NORMARAG_MINIO_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
-  NORMARAG_MINIO_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
+  # Almacén de los crudos. El backend y el bucket salen del .env (sin ellos,
+  # disco local y normarag-raw); con NORMARAG_RAW_STORE_BACKEND=s3, los crudos
+  # van al servicio rustfs de abajo. Por defecto, local, como hasta ahora:
+  # cambiarlo llevaría a otro almacén, sin aviso, los crudos nuevos de los
+  # despliegues que ya existen. El bucket admite también su
+  # nombre antiguo (NORMARAG_MINIO_BUCKET), y el backend, "minio" (la app lo
+  # trata como s3). El endpoint es fijo: el del .env es el del host
+  # (localhost:9000), que dentro de un contenedor no es RustFS. Las
+  # credenciales salen de RUSTFS_ACCESS_KEY y RUSTFS_SECRET_KEY; un .env
+  # anterior con MINIO_ROOT_USER/MINIO_ROOT_PASSWORD sigue valiendo. Las mismas
+  # expresiones que en el servicio rustfs, para que la app y el almacén reciban
+  # siempre los mismos valores. La app lee también las NORMARAG_MINIO_*, pero
+  # aquí solo se pasan los nombres nuevos, que mandan: un compose.override.yaml
+  # que aún pase NORMARAG_MINIO_* tiene que renombrarlas (la app avisa en el
+  # log si difieren).
+  NORMARAG_RAW_STORE_BACKEND: ${NORMARAG_RAW_STORE_BACKEND:-local}
+  NORMARAG_S3_ENDPOINT: http://rustfs:9000
+  NORMARAG_S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
+  NORMARAG_S3_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
+  NORMARAG_S3_BUCKET: ${NORMARAG_S3_BUCKET:-${NORMARAG_MINIO_BUCKET:-normarag-raw}}
   NORMARAG_LLM_API_BASE: ${NORMARAG_LLM_API_BASE:-http://host.docker.internal:11434}
   NORMARAG_LLM_MODEL: ${NORMARAG_LLM_MODEL:-ollama/qwen3:8b}
   NORMARAG_ADMIN_API_KEY: ${NORMARAG_ADMIN_API_KEY:?define NORMARAG_ADMIN_API_KEY (ejecuta "make secrets")}
@@ -243,6 +254,12 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_started
+      # Con NORMARAG_RAW_STORE_BACKEND=s3 es el worker quien escribe los crudos
+      # en RustFS, y el planificador encola los días pendientes nada más
+      # arrancar: sin esperar a que esté sano, el primer job podía encontrarse
+      # un RustFS a medio levantar. La API ya lo esperaba.
+      rustfs:
+        condition: service_healthy
     extra_hosts:
       - "host.docker.internal:host-gateway"
     deploy:

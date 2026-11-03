@@ -26,7 +26,8 @@ Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
   (`/data`), credenciales por variables de entorno y sondas `/health` y
   `/health/ready` (y las `/minio/health/*` de MinIO).
 - La imagen trae `curl`: el healthcheck consulta `/health/ready` y la API
-  espera a `service_healthy`, como con Postgres y Redis.
+  espera a `service_healthy`, como con Postgres y Redis (y el worker, desde que
+  el backend S3 se puede activar en el `.env`: es quien escribe los crudos).
 - Versión fijada (`1.0.4`, no `latest`); se actualiza a mano, como el resto de
   servicios de datos.
 
@@ -55,24 +56,29 @@ Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
   `DeprecationWarning` (con `extra="ignore"`, dejar de reconocerlo no daría
   error: se ignoraría y el almacén usaría el bucket por defecto), y
   `MinioRawStore` es un alias obsoleto de `S3RawStore` (la misma clase).
+  Compose pasa a api, worker y scheduler los nombres nuevos y, del `.env`, el
+  backend (`local` si no se define) y el bucket (`NORMARAG_S3_BUCKET`, o
+  `NORMARAG_MINIO_BUCKET` si falta); antes no les llegaba ninguno de los dos y
+  el backend S3 no se podía activar en el stack sin tocar `compose.yaml`.
 - Las variables de compose pasan a `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY`
   (las que genera `make secrets`), con `MINIO_ROOT_USER` y
   `MINIO_ROOT_PASSWORD` como respaldo: un `.env` anterior sigue valiendo (el
   usuario, si falta en los dos, es `normarag`, como antes). Sin ninguna de las
   dos claves, compose la pasa vacía: el entrypoint de RustFS sale con error
-  («RUSTFS_SECRET_KEY must not be empty»), el healthcheck no pasa y la API, que
-  espera a que esté sano, no arranca. La clave por defecto de la imagen
-  (`rustfsadmin`) solo se usaría si la variable no existiera, y compose siempre
-  la pasa. No se usa `${VAR:?}` dentro del valor por defecto porque Compose
-  2.38 (el de los runners de GitHub) lo evalúa aunque el nombre nuevo esté
-  definido, y `docker compose config` fallaba con solo los nombres nuevos; el
-  CI valida `compose.yaml` con ese Compose en los casos de nombres nuevos,
-  antiguos, ambos y ninguno. RustFS lee la clave en cada arranque: rotarla es
+  («RUSTFS_SECRET_KEY must not be empty»), el healthcheck no pasa y la API y el
+  worker, que esperan a que esté sano, no arrancan. La clave por defecto de la
+  imagen (`rustfsadmin`) solo se usaría si la variable no existiera, y compose
+  siempre la pasa. No se usa `${VAR:?}` dentro del valor por defecto porque
+  Compose 2.38 (el de los runners de GitHub) lo evalúa aunque el nombre nuevo
+  esté definido, y `docker compose config` fallaba con solo los nombres
+  nuevos; el CI valida `compose.yaml` con ese Compose en los casos de nombres
+  nuevos, antiguos, ambos y ninguno, y el backend y el bucket que reciben api,
+  worker y scheduler. RustFS lee la clave en cada arranque: rotarla es
   cambiar el `.env` y ejecutar `make rotate-secrets`, que recrea con
   `docker compose up -d` los servicios afectados.
 - RustFS no lee el formato en disco de MinIO: usa un volumen nuevo
   (`rustfs-data`) y el antiguo (`normarag_minio-data`) queda sin uso. El stack
-  no activa el backend S3 por defecto (los contenedores no reciben
+  no activaba el backend S3 (hasta el 2026-11-03 los contenedores no recibían
   `NORMARAG_RAW_STORE_BACKEND`), así que ese volumen no suele guardar nada de
   la aplicación; se borra a mano (`docker volume rm normarag_minio-data`). Si
   guardara objetos que conservar, hay que sacarlos por S3 con un MinIO que aún

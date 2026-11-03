@@ -51,7 +51,9 @@ flowchart LR
 cualquier S3 compatible (en el stack, el servicio `rustfs`) con
 `NORMARAG_RAW_STORE_BACKEND=s3` (grupo opcional `s3`; `minio`, el nombre de
 antes, sigue valiendo; ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md) y
-[ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)).
+[ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)). En el stack, el backend y
+el bucket (`NORMARAG_S3_BUCKET`) salen del `.env`: sin ellos, `local` y
+`normarag-raw`.
 
 ## Arquitectura y decisiones
 
@@ -192,18 +194,25 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 > valiendo: `MINIO_ROOT_USER` y `MINIO_ROOT_PASSWORD` hacen de
 > `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY` si estas no están, las
 > `NORMARAG_MINIO_*` de `NORMARAG_S3_*` y `NORMARAG_RAW_STORE_BACKEND=minio`
-> de `s3` (con un aviso en el log). La primera vez,
-> levanta con `--remove-orphans`: sin él, el contenedor `minio` sigue ocupando
-> los puertos 9000/9001, `rustfs` no arranca («port is already allocated») y
-> compose no llega a levantar la API, que espera a que esté sano. RustFS no lee
-> el formato de MinIO y usa su propio volumen; el antiguo se queda y se borra a
-> mano (salvo que activaras el backend S3 en los contenedores, no guarda nada
-> de la app):
+> de `s3` (con un aviso en el log). La primera vez, levanta con
+> `--remove-orphans`: sin él, el contenedor `minio` sigue ocupando los puertos
+> 9000/9001, `rustfs` no arranca («port is already allocated») y compose no
+> llega a levantar la API ni el worker, que esperan a que esté sano. RustFS no
+> lee el formato de MinIO y usa su propio volumen; el antiguo se queda y se
+> borra a mano (salvo que activaras el backend S3 en los contenedores, no
+> guarda nada de la app):
 >
 > ```bash
 > docker compose up -d --build --remove-orphans   # quita el contenedor minio; los volúmenes no
 > docker volume rm normarag_minio-data            # cuando ya no lo necesites
 > ```
+>
+> Un `compose.override.yaml` (o un `docker compose run -e`) que pasaba a los
+> contenedores las `NORMARAG_MINIO_*`, la única forma de activar el backend S3
+> en el stack antes de que el backend y el bucket salieran del `.env`, ya no
+> manda: compose pasa las `NORMARAG_S3_*`, que ganan, y los crudos irían a
+> `rustfs` y a `normarag-raw`. Renombra esas variables a `NORMARAG_S3_*`; si las
+> dos difieren, la app lo avisa en el log al arrancar.
 
 ```bash
 # 1. Clonar y generar credenciales
@@ -937,10 +946,16 @@ termina después que la de un tag posterior, ese despliegue se omite.
   vez con `--remove-orphans` y la etiqueta de lo desplegado (el
   [comando de `IMAGE_TAG`](#operar-a-mano-en-el-vps-image_tag) con
   `--remove-orphans`): sin él, el contenedor `minio` sigue ocupando los puertos
-  de `rustfs`, que no arranca, y compose no llega a recrear la API, que espera
-  a que esté sano. El `.env` del VPS sigue valiendo (`MINIO_ROOT_*` hace de
-  `RUSTFS_*`), y una imagen nueva con el `compose.yaml` anterior también: la
-  app sigue leyendo las `NORMARAG_MINIO_*` que ese compose le pasa.
+  de `rustfs`, que no arranca, y compose no llega a recrear la API ni el
+  worker, que esperan a que esté sano. El `.env` del VPS sigue valiendo
+  (`MINIO_ROOT_*` hace de `RUSTFS_*`), y una imagen nueva con el `compose.yaml`
+  anterior también: la app sigue leyendo las `NORMARAG_MINIO_*` que ese compose
+  le pasa. Al revés no: el `compose.yaml` nuevo pasa `NORMARAG_S3_*` y el
+  backend del `.env`, y con `NORMARAG_RAW_STORE_BACKEND=s3` o `minio` necesita
+  una imagen publicada después de este cambio, también si un rollback vuelve a
+  una anterior. Con `s3`, una imagen anterior no arranca (no conoce el valor);
+  con `minio`, arranca pero no recibe las `NORMARAG_MINIO_*`, así que usa el
+  endpoint y las credenciales por defecto y falla cada guardado de crudos.
 
 #### Operar a mano en el VPS (`IMAGE_TAG`)
 

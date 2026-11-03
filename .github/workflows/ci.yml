@@ -66,12 +66,17 @@ jobs:
 
       # compose.yaml con el Compose del runner (2.38), más antiguo que el de
       # desarrollo: un `${VAR:?}` anidado le rompía `docker compose config`
-      # aunque estuviera definido el nombre nuevo. RustFS y la app reciben
-      # RUSTFS_*, o MINIO_ROOT_* si faltan (un .env anterior sigue valiendo), y
-      # sin ninguna el usuario por defecto y una clave vacía, no ausente: vacía,
-      # RustFS se niega a arrancar; ausente, usaría su clave por defecto.
+      # aunque estuviera definido el nombre nuevo. RustFS y la app (como
+      # NORMARAG_S3_*) reciben RUSTFS_*, o MINIO_ROOT_* si faltan (un .env
+      # anterior sigue valiendo), y sin ninguna el usuario por defecto y una
+      # clave vacía, no ausente: vacía, RustFS se niega a arrancar; ausente,
+      # usaría su clave por defecto. api, worker y scheduler reciben además, del
+      # .env, el backend de los crudos (local si falta) y el bucket
+      # (NORMARAG_S3_BUCKET, o NORMARAG_MINIO_BUCKET si falta), el endpoint de
+      # rustfs y ninguna NORMARAG_MINIO_*. Sin el .env del directorio
+      # (--env-file /dev/null): en local, sus valores se colarían en los casos.
       # Valores de usar y tirar generados aquí: ningún secreto en el log.
-      - name: Validar compose.yaml (credenciales de RustFS)
+      - name: Validar compose.yaml (RustFS y almacén de crudos)
         run: |
           set -euo pipefail
           docker compose version
@@ -80,20 +85,38 @@ jobs:
           done
           docker compose config -q
           docker compose --profile ui --profile gpu config -q
-          claves() {
-            env -u RUSTFS_ACCESS_KEY -u RUSTFS_SECRET_KEY -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD \
-              "$@" docker compose config --format json | jq -r '
-                [.services.rustfs.environment | .RUSTFS_ACCESS_KEY, .RUSTFS_SECRET_KEY]
-                + [.services.api, .services.worker, .services.scheduler | .environment
-                   | .NORMARAG_MINIO_ACCESS_KEY, .NORMARAG_MINIO_SECRET_KEY]
-                | map(tojson) | join(",")'
+          # Lo que decide cada caso: nada llega del entorno del runner ni de un .env.
+          propias=(RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY MINIO_ROOT_USER MINIO_ROOT_PASSWORD
+                   NORMARAG_RAW_STORE_BACKEND NORMARAG_S3_BUCKET NORMARAG_MINIO_BUCKET)
+          config() {
+            local sin=() v
+            for v in "${propias[@]}"; do sin+=(-u "$v"); done
+            env "${sin[@]}" "$@" docker compose --env-file /dev/null config --format json
           }
-          # rustfs y luego api, worker y scheduler: acceso y clave de cada uno.
+          # Credenciales: rustfs y luego api, worker y scheduler, acceso y clave de cada uno.
+          claves() {
+            config "$@" | jq -r '
+              [.services.rustfs.environment | .RUSTFS_ACCESS_KEY, .RUSTFS_SECRET_KEY]
+              + [.services.api, .services.worker, .services.scheduler | .environment
+                 | .NORMARAG_S3_ACCESS_KEY, .NORMARAG_S3_SECRET_KEY]
+              | map(tojson) | join(",")'
+          }
           esperado() { printf '"%s","%s",' "$1" "$2" "$1" "$2" "$1" "$2" "$1" "$2" | sed 's/,$//'; }
+          # Almacén de api, worker y scheduler: backend, bucket, endpoint y cuántas
+          # NORMARAG_MINIO_* reciben. Una entrada por combinación distinta: si los
+          # tres servicios reciben lo mismo, queda una sola.
+          almacen() {
+            config "$@" | jq -r '
+              [.services.api, .services.worker, .services.scheduler | .environment
+               | [.NORMARAG_RAW_STORE_BACKEND, .NORMARAG_S3_BUCKET, .NORMARAG_S3_ENDPOINT,
+                  ([keys[] | select(startswith("NORMARAG_MINIO_"))] | length)]
+               | map(tojson) | join(",")]
+              | unique | join(" | ")'
+          }
           comprueba() {
-            local caso=$1 esperado=$2 real
-            shift 2
-            real=$(claves "$@")
+            local caso=$1 que=$2 esperado=$3 real
+            shift 3
+            real=$("$que" "$@")
             if [ "$real" != "$esperado" ]; then
               echo "::error::compose.yaml, $caso: $real (se esperaba $esperado)"
               return 1
@@ -101,13 +124,24 @@ jobs:
             echo "$caso: OK"
           }
           a=ci-acceso-nuevo; s=ci-clave-nueva; va=ci-acceso-antiguo; vs=ci-clave-antigua
-          comprueba "solo nombres nuevos" "$(esperado "$a" "$s")" \
+          comprueba "credenciales, solo nombres nuevos" claves "$(esperado "$a" "$s")" \
             RUSTFS_ACCESS_KEY="$a" RUSTFS_SECRET_KEY="$s"
-          comprueba "solo nombres antiguos" "$(esperado "$va" "$vs")" \
+          comprueba "credenciales, solo nombres antiguos" claves "$(esperado "$va" "$vs")" \
             MINIO_ROOT_USER="$va" MINIO_ROOT_PASSWORD="$vs"
-          comprueba "ambos: gana el nuevo" "$(esperado "$a" "$s")" \
+          comprueba "credenciales, ambos: gana el nuevo" claves "$(esperado "$a" "$s")" \
             RUSTFS_ACCESS_KEY="$a" RUSTFS_SECRET_KEY="$s" MINIO_ROOT_USER="$va" MINIO_ROOT_PASSWORD="$vs"
-          comprueba "ninguno: usuario por defecto y clave vacía" "$(esperado normarag "")"
+          comprueba "credenciales, ninguno: usuario por defecto y clave vacía" claves \
+            "$(esperado normarag "")"
+          # Endpoint de rustfs y ninguna NORMARAG_MINIO_* en todos los casos.
+          e='"http://rustfs:9000",0'
+          b=ci-bucket-nuevo; vb=ci-bucket-antiguo
+          comprueba "almacén por defecto: local y normarag-raw" almacen "\"local\",\"normarag-raw\",$e"
+          comprueba "backend s3 desde el .env" almacen "\"s3\",\"normarag-raw\",$e" \
+            NORMARAG_RAW_STORE_BACKEND=s3
+          comprueba "bucket, nombre nuevo" almacen "\"local\",\"$b\",$e" NORMARAG_S3_BUCKET="$b"
+          comprueba "bucket, nombre antiguo" almacen "\"local\",\"$vb\",$e" NORMARAG_MINIO_BUCKET="$vb"
+          comprueba "bucket, ambos: gana el nuevo" almacen "\"s3\",\"$b\",$e" \
+            NORMARAG_RAW_STORE_BACKEND=s3 NORMARAG_S3_BUCKET="$b" NORMARAG_MINIO_BUCKET="$vb"
 
   # El build del reutilizable usa el EXTRAS por defecto, sin "ocr": la rama del
   # Dockerfile que instala tesseract (y su apt-get condicional) no la ejercitaba
