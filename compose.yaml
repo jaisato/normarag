@@ -15,6 +15,8 @@
 # 2. Las credenciales no tienen valor por defecto: ``${VAR:?mensaje}`` aborta el
 #    arranque si faltan. Una clave por defecto conocida (estaba en el
 #    repositorio) es una clave pública. Genera un .env con ``make secrets``.
+#    La de RustFS no puede usar ``:?`` porque admite también su nombre antiguo
+#    (ver el servicio): si falta, llega vacía y RustFS se niega a arrancar.
 
 name: normarag
 
@@ -27,10 +29,11 @@ x-app-env: &app-env
   # conservan el nombre para no romper configuraciones, pero sirven para
   # cualquier S3 compatible. Las credenciales salen de RUSTFS_ACCESS_KEY y
   # RUSTFS_SECRET_KEY; un .env anterior con MINIO_ROOT_USER/MINIO_ROOT_PASSWORD
-  # sigue valiendo.
+  # sigue valiendo. Las mismas expresiones que en el servicio rustfs, para que
+  # la app y el almacén reciban siempre los mismos valores.
   NORMARAG_MINIO_ENDPOINT: http://rustfs:9000
   NORMARAG_MINIO_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
-  NORMARAG_MINIO_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:?define RUSTFS_SECRET_KEY (ejecuta "make secrets"; MINIO_ROOT_PASSWORD es su nombre antiguo)}}
+  NORMARAG_MINIO_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
   NORMARAG_LLM_API_BASE: ${NORMARAG_LLM_API_BASE:-http://host.docker.internal:11434}
   NORMARAG_LLM_MODEL: ${NORMARAG_LLM_MODEL:-ollama/qwen3:8b}
   NORMARAG_ADMIN_API_KEY: ${NORMARAG_ADMIN_API_KEY:?define NORMARAG_ADMIN_API_KEY (ejecuta "make secrets")}
@@ -103,8 +106,13 @@ services:
     image: rustfs/rustfs:1.0.4
     environment:
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
-      # Sin valor, la imagen arrancaría con su clave por defecto (rustfsadmin).
-      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:?define RUSTFS_SECRET_KEY (MINIO_ROOT_PASSWORD es su nombre antiguo)}}
+      # Sin ":?" anidado: Compose 2.38 (el de los runners de GitHub) lo evalúa
+      # aunque RUSTFS_SECRET_KEY esté definida. Sin ninguna de las dos, la clave
+      # llega vacía y el entrypoint sale con error («RUSTFS_SECRET_KEY must not
+      # be empty»): el healthcheck no pasa y la API no arranca. La clave por
+      # defecto de la imagen (rustfsadmin) solo se usaría si la variable no
+      # existiera, y aquí siempre existe. El CI valida estos tres casos.
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"

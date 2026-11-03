@@ -1,8 +1,9 @@
 # CI en cada push a master y en cada PR. La parte Python (ruff, mypy, pytest con
 # cobertura mínima, pip-audit y build de validación de la imagen) la ejecuta el
 # workflow reutilizable de jaisato/.github; aquí solo queda lo propio de este
-# repositorio, que ningún reutilizable cubre: el smoke del gate de evaluación y
-# la imagen con OCR (EXTRAS con "ocr") probada con tesseract de verdad.
+# repositorio, que ningún reutilizable cubre: el smoke del gate de evaluación,
+# la validación de compose.yaml con el Compose del runner y la imagen con OCR
+# (EXTRAS con "ocr") probada con tesseract de verdad.
 name: ci
 
 # Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan. Un
@@ -44,7 +45,7 @@ jobs:
       docker-build: true
 
   eval-smoke:
-    name: Smoke del gate de evaluación
+    name: Smoke del gate de evaluación y compose
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,6 +63,51 @@ jobs:
       # El self-test verifica el cableado de las métricas sin necesitar Qdrant.
       - name: Smoke del gate de evaluación
         run: python scripts/eval_retrieval.py --self-test
+
+      # compose.yaml con el Compose del runner (2.38), más antiguo que el de
+      # desarrollo: un `${VAR:?}` anidado le rompía `docker compose config`
+      # aunque estuviera definido el nombre nuevo. RustFS y la app reciben
+      # RUSTFS_*, o MINIO_ROOT_* si faltan (un .env anterior sigue valiendo), y
+      # sin ninguna el usuario por defecto y una clave vacía, no ausente: vacía,
+      # RustFS se niega a arrancar; ausente, usaría su clave por defecto.
+      # Valores de usar y tirar generados aquí: ningún secreto en el log.
+      - name: Validar compose.yaml (credenciales de RustFS)
+        run: |
+          set -euo pipefail
+          docker compose version
+          for v in QDRANT_API_KEY POSTGRES_PASSWORD REDIS_PASSWORD NORMARAG_ADMIN_API_KEY; do
+            export "$v=ci-$v"
+          done
+          docker compose config -q
+          docker compose --profile ui --profile gpu config -q
+          claves() {
+            env -u RUSTFS_ACCESS_KEY -u RUSTFS_SECRET_KEY -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD \
+              "$@" docker compose config --format json | jq -r '
+                [.services.rustfs.environment | .RUSTFS_ACCESS_KEY, .RUSTFS_SECRET_KEY]
+                + [.services.api, .services.worker, .services.scheduler | .environment
+                   | .NORMARAG_MINIO_ACCESS_KEY, .NORMARAG_MINIO_SECRET_KEY]
+                | map(tojson) | join(",")'
+          }
+          # rustfs y luego api, worker y scheduler: acceso y clave de cada uno.
+          esperado() { printf '"%s","%s",' "$1" "$2" "$1" "$2" "$1" "$2" "$1" "$2" | sed 's/,$//'; }
+          comprueba() {
+            local caso=$1 esperado=$2 real
+            shift 2
+            real=$(claves "$@")
+            if [ "$real" != "$esperado" ]; then
+              echo "::error::compose.yaml, $caso: $real (se esperaba $esperado)"
+              return 1
+            fi
+            echo "$caso: OK"
+          }
+          a=ci-acceso-nuevo; s=ci-clave-nueva; va=ci-acceso-antiguo; vs=ci-clave-antigua
+          comprueba "solo nombres nuevos" "$(esperado "$a" "$s")" \
+            RUSTFS_ACCESS_KEY="$a" RUSTFS_SECRET_KEY="$s"
+          comprueba "solo nombres antiguos" "$(esperado "$va" "$vs")" \
+            MINIO_ROOT_USER="$va" MINIO_ROOT_PASSWORD="$vs"
+          comprueba "ambos: gana el nuevo" "$(esperado "$a" "$s")" \
+            RUSTFS_ACCESS_KEY="$a" RUSTFS_SECRET_KEY="$s" MINIO_ROOT_USER="$va" MINIO_ROOT_PASSWORD="$vs"
+          comprueba "ninguno: usuario por defecto y clave vacía" "$(esperado normarag "")"
 
   # El build del reutilizable usa el EXTRAS por defecto, sin "ocr": la rama del
   # Dockerfile que instala tesseract (y su apt-get condicional) no la ejercitaba
