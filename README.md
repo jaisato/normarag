@@ -91,8 +91,15 @@ Otras decisiones de diseño relevantes:
   en el payload, para no duplicar esa identidad en el prompt ni gastar la
   ventana del reranker.
 - **Re-indexado no aditivo**: cada punto lleva el `sha256` de la versión del
-  documento; tras el upsert se barren los puntos de versiones anteriores, para
-  que una norma consolidada no deje texto derogado recuperable.
+  documento, y tras un upsert completo se borran los puntos del documento que
+  ese upsert no escribió: los de versiones anteriores (una norma consolidada no
+  deja texto derogado recuperable) y también los de otro troceado del mismo
+  texto (reingerir con `--force` tras cambiar `NORMARAG_CHUNK_*` o el parser).
+  Se recorren los ids del documento y se borran por id, en lotes; si el upsert
+  falla a medias no se borra nada, así que el documento no desaparece del
+  índice durante la ingesta. Dos ingestas simultáneas del mismo documento con
+  troceados distintos (el CLI mientras el worker ingiere ese mismo día, p. ej.)
+  pueden dejarlo incompleto: se arregla reingiriéndolo con `--force`.
 - **Legislación consolidada como fuente**: el diario contiene la norma *tal como
   se publicó*, y responder hoy con el texto de 2015 de un artículo reformado en
   2018 es el peor fallo posible de un asistente normativo (la Ley 39/2015 tiene

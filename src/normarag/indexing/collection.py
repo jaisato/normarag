@@ -37,7 +37,9 @@ PAYLOAD_INDEXES: dict[str, models.PayloadSchemaType] = {
     # sin él (Qdrant filtra dentro del doc_id) y lo recibe en la siguiente
     # ingesta, porque ``ensure_collection`` crea los índices que falten.
     "orden": models.PayloadSchemaType.INTEGER,
-    # Sella la versión del documento: permite barrer chunks huérfanos por filtro.
+    # Sella la versión del documento a la que pertenece cada punto (la huella
+    # del registro). El barrido de restos de la ingesta ya no filtra por él: va
+    # por ids (``QdrantIndexer.purge_stale_points``).
     "doc_sha256": models.PayloadSchemaType.KEYWORD,
 }
 

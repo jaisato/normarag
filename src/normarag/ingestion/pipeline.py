@@ -248,7 +248,8 @@ async def ingest_boe_date(
                         url_oficial=doc.url_oficial,
                         doc_sha256=sha,
                     )
-                    # Barre los chunks de versiones anteriores de esta misma norma.
+                    # Barre los puntos de la norma que no ha escrito este upsert:
+                    # versiones anteriores y troceados anteriores del mismo texto.
                     indexer.purge_stale_points(doc.doc_id, sha)
                     registry.mark_processed(item.identificador)
                 else:
@@ -583,8 +584,9 @@ def ingest_local_files(
 
     def retire_previous_version(doc_id: str, sha: str) -> None:
         # Un documento que ya no aporta fragmentos no puede seguir respondiendo
-        # con los de su versión anterior: se barren todos los que no lleven la
-        # huella actual (que no tiene ninguno).
+        # con los de su versión anterior: sin upsert previo, el barrido retira
+        # todos sus puntos (también los que lleven la huella actual, de una
+        # pasada anterior con la misma configuración de extracción).
         if indexer is not None:
             indexer.purge_stale_points(doc_id, sha)
 
