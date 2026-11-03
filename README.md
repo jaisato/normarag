@@ -167,8 +167,13 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 > `.env` no basta: `POSTGRES_PASSWORD` solo se aplica al **inicializar** el
 > volumen, nunca a uno existente. La base conserva la contraseña vieja y la API
 > falla con `password authentication failed`, que `/ready` reporta como
-> `registro: error`. Se arregla sin perder datos (`RUSTFS_SECRET_KEY` no lo
-> necesita: RustFS la lee en cada arranque y `docker compose up -d` la aplica):
+> `registro: error`. Se arregla sin perder datos: `make rotate-secrets` cambia la
+> contraseña dentro de Postgres y recrea con `docker compose up -d` los
+> servicios cuya configuración cambió (`docker compose restart` no basta:
+> conserva el entorno con el que se creó cada contenedor). Redis, Qdrant y
+> RustFS toman su clave nueva al recrearse, y la API, el worker y el
+> planificador, las URL y claves nuevas. Recrea con la etiqueta de imagen de la
+> API en marcha (o con `IMAGE_TAG`, si está definida), no con `latest`:
 >
 > ```bash
 > make rotate-secrets          # aplica el .env a los servicios ya creados

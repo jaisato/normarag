@@ -51,7 +51,8 @@ Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
   `MINIO_ROOT_PASSWORD` como respaldo: un `.env` anterior sigue valiendo. Sin
   ninguna de las dos claves compose no arranca (la imagen usaría su clave por
   defecto). RustFS lee la clave en cada arranque: rotarla es cambiar el `.env`
-  y `docker compose up -d`.
+  y ejecutar `make rotate-secrets`, que recrea con `docker compose up -d` los
+  servicios afectados.
 - RustFS no lee el formato en disco de MinIO: usa un volumen nuevo
   (`rustfs-data`) y el antiguo (`normarag_minio-data`) queda sin uso. El stack
   no activa el backend S3 por defecto (los contenedores no reciben
