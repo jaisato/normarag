@@ -35,6 +35,9 @@ dependencies = [
     "lxml>=5.2",
     # >=1.83: deja fuera las versiones con CVE publicadas (SSRF, fuga de claves
     # en logs...) y las del incidente de cadena de suministro (1.82.7/1.82.8).
+    # Su techo filelock<4.0 deja filelock en 3.32.7, con 13 avisos triados en
+    # .github/pip-audit-ignore.txt: cuando una versión de litellm lo levante,
+    # filelock>=4.2.1 aquí y fuera esos avisos.
     "litellm>=1.106.6",  # <1.106.6 arrastra avisos (GHSA-g5ff-637f-6q2m, CVE-2026-84377...)
     "tenacity>=8.3",
     "rq>=1.16",

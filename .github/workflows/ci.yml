@@ -1,9 +1,10 @@
 # CI en cada push a master y en cada PR. La parte Python (ruff, mypy, pytest con
-# cobertura mínima, pip-audit y build de validación de la imagen) la ejecuta el
-# workflow reutilizable de jaisato/.github; aquí solo queda lo propio de este
+# cobertura mínima y build de validación de la imagen) la ejecuta el workflow
+# reutilizable de jaisato/.github; aquí solo queda lo propio de este
 # repositorio, que ningún reutilizable cubre: el smoke del gate de evaluación,
-# la validación de compose.yaml con el Compose del runner y la imagen con OCR
-# (EXTRAS con "ocr") probada con tesseract de verdad.
+# la validación de compose.yaml con el Compose del runner, pip-audit con los
+# avisos triados aparte y la imagen con OCR (EXTRAS con "ocr") probada con
+# tesseract de verdad.
 name: ci
 
 # Permisos mínimos: el GITHUB_TOKEN hereda los del repo si no se acotan. Un
@@ -36,16 +37,18 @@ jobs:
       coverage-min: 70
       coverage-source: normarag
       extra-test-args: -q
-      # Informativo (pip-audit-strict=false): una CVE sin parche aguas arriba
-      # no bloquea el CI, pero queda visible en el job.
-      run-pip-audit: true
+      # pip-audit va en el job eval-smoke, con los avisos triados de
+      # .github/pip-audit-ignore.txt aparte: aquí no caben, porque con
+      # pip-audit-args el reutilizable no instala el entorno y auditaría uno
+      # vacío. Sigue siendo informativo, como era aquí.
+      run-pip-audit: false
       # Construye la imagen de producción sin publicarla, con la misma caché de
       # capas en GHA que docker.yml: un Dockerfile roto se ve en la PR, no al
       # etiquetar la release.
       docker-build: true
 
   eval-smoke:
-    name: Smoke del gate de evaluación y compose
+    name: Smoke del gate de evaluación, compose y pip-audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,6 +145,43 @@ jobs:
           comprueba "bucket, nombre antiguo" almacen "\"local\",\"$vb\",$e" NORMARAG_MINIO_BUCKET="$vb"
           comprueba "bucket, ambos: gana el nuevo" almacen "\"s3\",\"$b\",$e" \
             NORMARAG_RAW_STORE_BACKEND=s3 NORMARAG_S3_BUCKET="$b" NORMARAG_MINIO_BUCKET="$vb"
+
+      # pip-audit del mismo entorno que los tests (.[dev], con pip al día), como
+      # lo hacía el job del reutilizable, pero con los avisos triados aparte:
+      # los de .github/pip-audit-ignore.txt, cada uno con su motivo y cuándo
+      # revisarlo. Informativo (continue-on-error), como allí: un aviso sin
+      # triar pone el paso en rojo y deja el job en verde, y también un fallo de
+      # pip-audit sin informe. Un triado que ya no aparece (la versión instalada
+      # lo corrige) sale como aviso, para quitarlo de la lista.
+      - name: Auditoría de dependencias (pip-audit, avisos triados aparte)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip pip-audit
+          # Un array por aviso triado con sus identificadores (GHSA y CVE).
+          triados=$(sed 's/#.*//' .github/pip-audit-ignore.txt | tr -s ' \t' ' ' \
+            | sed 's/^ //; s/ $//; /^$/d' | jq -R 'split(" ")' | jq -sc .)
+          informe="$RUNNER_TEMP/pip-audit.json"
+          pip-audit --progress-spinner off -f json -o "$informe" || true
+          jq -r --argjson t "$triados" '
+            [.dependencies[] | (.vulns // [])[] | .id, .aliases[]] as $vistos
+            | $t[] | select(. - $vistos == .)
+            | "::warning::\(join(" ")) ya no aparece en pip-audit: quítalo de .github/pip-audit-ignore.txt"
+          ' "$informe"
+          nuevos=$(jq -r --argjson t "$triados" '
+            ($t | add // []) as $ids
+            | .dependencies[] | .name as $n | .version as $v | (.vulns // [])[]
+            | select(([.id] + .aliases) - $ids == [.id] + .aliases)
+            | "\($n) \($v): \(.id) (\(.aliases | join(", "))), corregido en \(.fix_versions | join(", "))"
+          ' "$informe")
+          total=$(jq '[.dependencies[] | (.vulns // [])[]] | length' "$informe")
+          sin_triar=$(grep -c . <<< "$nuevos" || true)
+          echo "pip-audit: $total avisos; $((total - sin_triar)) triados aparte (.github/pip-audit-ignore.txt), $sin_triar sin triar"
+          if [ "$sin_triar" -gt 0 ]; then
+            echo "$nuevos"
+            echo "::warning::pip-audit, avisos sin triar: $sin_triar (ver el paso)"
+            exit 1
+          fi
 
   # El build del reutilizable usa el EXTRAS por defecto, sin "ocr": la rama del
   # Dockerfile que instala tesseract (y su apt-get condicional) no la ejercitaba
