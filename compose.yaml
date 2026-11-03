@@ -1,5 +1,5 @@
 # NormaRAG — stack local completo.
-# Perfil por defecto: qdrant + postgres + minio + redis + api + worker.
+# Perfil por defecto: qdrant + postgres + rustfs + redis + api + worker.
 # Perfil "ui":  interfaz Gradio.
 # Perfil "gpu": servicio Ollama propio con GPU (alternativa al Ollama del host).
 #
@@ -8,13 +8,15 @@
 #
 # SEGURIDAD — dos reglas que este fichero aplica de forma deliberada:
 #
-# 1. Los servicios de datos (qdrant, postgres, minio, redis) se publican SOLO en
+# 1. Los servicios de datos (qdrant, postgres, rustfs, redis) se publican SOLO en
 #    127.0.0.1. Antes escuchaban en 0.0.0.0, y Redis sin contraseña junto a un
 #    worker RQ es ejecución remota de código: quien alcanza el puerto encola un
 #    job que el worker ejecuta como Python. Solo la API (y la UI) se exponen.
 # 2. Las credenciales no tienen valor por defecto: ``${VAR:?mensaje}`` aborta el
 #    arranque si faltan. Una clave por defecto conocida (estaba en el
 #    repositorio) es una clave pública. Genera un .env con ``make secrets``.
+#    La de RustFS no puede usar ``:?`` porque admite también su nombre antiguo
+#    (ver el servicio): si falta, llega vacía y RustFS se niega a arrancar.
 
 name: normarag
 
@@ -23,9 +25,15 @@ x-app-env: &app-env
   NORMARAG_QDRANT_API_KEY: ${QDRANT_API_KEY:?define QDRANT_API_KEY (ejecuta "make secrets")}
   NORMARAG_POSTGRES_DSN: postgresql+psycopg://normarag:${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD (ejecuta "make secrets")}@postgres:5432/normarag
   NORMARAG_REDIS_URL: redis://:${REDIS_PASSWORD:?define REDIS_PASSWORD (ejecuta "make secrets")}@redis:6379/0
-  NORMARAG_MINIO_ENDPOINT: http://minio:9000
-  NORMARAG_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-normarag}
-  NORMARAG_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?define MINIO_ROOT_PASSWORD (ejecuta "make secrets")}
+  # Almacén S3 de los crudos: el servicio rustfs de abajo. Las NORMARAG_MINIO_*
+  # conservan el nombre para no romper configuraciones, pero sirven para
+  # cualquier S3 compatible. Las credenciales salen de RUSTFS_ACCESS_KEY y
+  # RUSTFS_SECRET_KEY; un .env anterior con MINIO_ROOT_USER/MINIO_ROOT_PASSWORD
+  # sigue valiendo. Las mismas expresiones que en el servicio rustfs, para que
+  # la app y el almacén reciban siempre los mismos valores.
+  NORMARAG_MINIO_ENDPOINT: http://rustfs:9000
+  NORMARAG_MINIO_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
+  NORMARAG_MINIO_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
   NORMARAG_LLM_API_BASE: ${NORMARAG_LLM_API_BASE:-http://host.docker.internal:11434}
   NORMARAG_LLM_MODEL: ${NORMARAG_LLM_MODEL:-ollama/qwen3:8b}
   NORMARAG_ADMIN_API_KEY: ${NORMARAG_ADMIN_API_KEY:?define NORMARAG_ADMIN_API_KEY (ejecuta "make secrets")}
@@ -89,22 +97,33 @@ services:
           memory: 1g
     restart: unless-stopped
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+  # S3 compatible para los crudos. RustFS sustituye a MinIO, que ya no se puede
+  # descargar (imagen retirada de Docker Hub; docs/adr/0004). API S3 en el 9000
+  # y consola web en http://localhost:9001/rustfs/console/. No lee el formato
+  # en disco de MinIO: usa su propio volumen y el antiguo (normarag_minio-data)
+  # queda huérfano; se borra a mano.
+  rustfs:
+    image: rustfs/rustfs:1.0.4
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-normarag}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?define MINIO_ROOT_PASSWORD}
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
+      # Sin ":?" anidado: Compose 2.38 (el de los runners de GitHub) lo evalúa
+      # aunque RUSTFS_SECRET_KEY esté definida. Sin ninguna de las dos, la clave
+      # llega vacía y el entrypoint sale con error («RUSTFS_SECRET_KEY must not
+      # be empty»): el healthcheck no pasa y la API no arranca. La clave por
+      # defecto de la imagen (rustfsadmin) solo se usaría si la variable no
+      # existiera, y aquí siempre existe. El CI valida estos tres casos.
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
     volumes:
-      - minio-data:/data
+      - rustfs-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "mc ready local || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      # La imagen trae curl. /health/ready responde 200 cuando el almacén atiende.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     deploy:
       resources:
         limits:
@@ -188,8 +207,8 @@ services:
         condition: service_started
       redis:
         condition: service_healthy
-      minio:
-        condition: service_started
+      rustfs:
+        condition: service_healthy
     extra_hosts:
       - "host.docker.internal:host-gateway"
     deploy:
@@ -293,7 +312,7 @@ services:
 volumes:
   qdrant-data:
   pg-data:
-  minio-data:
+  rustfs-data:
   app-data:
   model-cache:
   ollama-data:

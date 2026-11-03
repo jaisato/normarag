@@ -1,4 +1,4 @@
-"""Tests del almacén de crudos (local y MinIO con cliente doble)."""
+"""Tests del almacén de crudos (local y S3 con cliente doble)."""
 
 from __future__ import annotations
 

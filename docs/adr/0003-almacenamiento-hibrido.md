@@ -1,7 +1,12 @@
 # ADR 0003 — Almacenamiento híbrido: MinIO + PostgreSQL + Qdrant
 
-- **Estado**: aceptada
+- **Estado**: aceptada; enmendada por el [ADR 0004](0004-rustfs-en-lugar-de-minio.md)
 - **Fecha**: 2026-08-01
+
+> **Enmienda (2026-11-03)**: MinIO ya no se puede descargar y el S3 del stack es
+> RustFS ([ADR 0004](0004-rustfs-en-lugar-de-minio.md)). Donde este ADR dice
+> MinIO, léase «almacén S3 compatible»; los nombres `minio` de la
+> configuración se conservan.
 
 ## Contexto
 

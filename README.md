@@ -31,7 +31,7 @@ flowchart LR
     LOCAL[PDF e imágenes locales<br/>capa de texto + OCR opcional] --> W
   end
   subgraph Almacenamiento híbrido
-    W --> RAW[(Crudos<br/>data/raw - MinIO*)]
+    W --> RAW[(Crudos<br/>data/raw - S3*)]
     W --> PG[(PostgreSQL<br/>registro idempotente)]
     W --> EMB[Embedder<br/>e5+BM25 CPU o BGE-M3 GPU] --> QD[(Qdrant<br/>dense 1024 + sparse<br/>payload indexado)]
   end
@@ -47,9 +47,11 @@ flowchart LR
   RAGAS[RAGAS opcional<br/>juez configurable] -.->|eval.yml con RAGAS| API
 ```
 
-\* En local los crudos van a `data/raw`; en Docker/producción, al bucket de
-MinIO con `NORMARAG_RAW_STORE_BACKEND=minio` (grupo opcional `s3`; ver
-[ADR 0003](docs/adr/0003-almacenamiento-hibrido.md)).
+\* En local los crudos van a `data/raw`; en Docker/producción, a un bucket de
+cualquier S3 compatible (en el stack, el servicio `rustfs`) con
+`NORMARAG_RAW_STORE_BACKEND=minio`, nombre que se conserva por compatibilidad
+(grupo opcional `s3`; ver [ADR 0003](docs/adr/0003-almacenamiento-hibrido.md) y
+[ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)).
 
 ## Arquitectura y decisiones
 
@@ -59,7 +61,8 @@ Decisiones registradas como ADRs cortos en [`docs/adr/`](docs/adr):
 |---|---|
 | [0001](docs/adr/0001-qdrant-hibrido-rrf.md) | Qdrant con *named vectors* (dense 1024 cosine + sparse IDF) y **fusión RRF en el servidor** vía Query API |
 | [0002](docs/adr/0002-embeddings-e5-bm25-bge-m3.md) | Doble backend de embeddings intercambiable: **e5-large + BM25 (FastEmbed, CPU)** por defecto y **BGE-M3 (FlagEmbedding, GPU)** para ingesta por lotes |
-| [0003](docs/adr/0003-almacenamiento-hibrido.md) | **Almacenamiento híbrido**: crudos en MinIO/disco, estado en PostgreSQL, vectores+payload mínimo en Qdrant |
+| [0003](docs/adr/0003-almacenamiento-hibrido.md) | **Almacenamiento híbrido**: crudos en S3/disco, estado en PostgreSQL, vectores+payload mínimo en Qdrant |
+| [0004](docs/adr/0004-rustfs-en-lugar-de-minio.md) | **RustFS en lugar de MinIO** como S3 del stack (la imagen de MinIO ya no se puede descargar), con los nombres de configuración y las variables antiguas aún válidos |
 
 Otras decisiones de diseño relevantes:
 
@@ -161,13 +164,36 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 ## Puesta en marcha local paso a paso
 
 > **Si ya tenías el stack levantado con credenciales anteriores**, regenerar el
-> `.env` no basta: `POSTGRES_PASSWORD` y `MINIO_ROOT_PASSWORD` solo se aplican al
-> **inicializar** el volumen, nunca a uno existente. La base conserva la
-> contraseña vieja y la API falla con `password authentication failed`, que
-> `/ready` reporta como `registro: error`. Se arregla sin perder datos:
+> `.env` no basta: `POSTGRES_PASSWORD` solo se aplica al **inicializar** el
+> volumen, nunca a uno existente. La base conserva la contraseña vieja y la API
+> falla con `password authentication failed`, que `/ready` reporta como
+> `registro: error`. Se arregla sin perder datos: `make rotate-secrets` cambia la
+> contraseña dentro de Postgres y recrea con `docker compose up -d` los
+> servicios cuya configuración cambió (`docker compose restart` no basta:
+> conserva el entorno con el que se creó cada contenedor). Redis, Qdrant y
+> RustFS toman su clave nueva al recrearse, y la API, el worker y el
+> planificador, las URL y claves nuevas. Recrea con la etiqueta de imagen de la
+> API en marcha (o con `IMAGE_TAG`, si está definida), no con `latest`:
 >
 > ```bash
 > make rotate-secrets          # aplica el .env a los servicios ya creados
+> ```
+
+> **Si venías del stack con MinIO** (servicio `minio`): su imagen ya no se
+> puede descargar y el S3 del stack es RustFS
+> ([ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)). El `.env` sigue
+> valiendo: `MINIO_ROOT_USER` y `MINIO_ROOT_PASSWORD` hacen de
+> `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY` si estas no están. La primera vez,
+> levanta con `--remove-orphans`: sin él, el contenedor `minio` sigue ocupando
+> los puertos 9000/9001, `rustfs` no arranca («port is already allocated») y
+> compose no llega a levantar la API, que espera a que esté sano. RustFS no lee
+> el formato de MinIO y usa su propio volumen; el antiguo se queda y se borra a
+> mano (salvo que activaras el backend S3 en los contenedores, no guarda nada
+> de la app):
+>
+> ```bash
+> docker compose up -d --build --remove-orphans   # quita el contenedor minio; los volúmenes no
+> docker volume rm normarag_minio-data            # cuando ya no lo necesites
 > ```
 
 ```bash
@@ -175,7 +201,7 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 git clone https://github.com/jaisato/normarag.git && cd normarag
 make secrets                  # crea .env con credenciales aleatorias (chmod 600)
 
-# 2. Levantar el stack (qdrant + postgres + minio + redis + api + worker)
+# 2. Levantar el stack (qdrant + postgres + rustfs + redis + api + worker)
 make up                       # docker compose up -d --build
 
 # 3. Comprobar salud (/health = vive; /ready = puede atender de verdad)
@@ -235,6 +261,15 @@ Suite de tests (sin red, sin GPU, con retriever/generador mockeados):
 ```bash
 make test          # pytest -q
 make lint          # ruff estricto + mypy (bloqueante en CI)
+```
+
+El almacén de crudos tiene además una prueba contra un S3 de verdad, que se
+salta salvo que se le dé un endpoint (con el `rustfs` del stack levantado):
+
+```bash
+S3_TEST_ENDPOINT=http://localhost:9000 \
+S3_TEST_SECRET_KEY=$(grep '^RUSTFS_SECRET_KEY=' .env | cut -d= -f2-) \
+  pytest -q tests/test_storage_s3_integration.py
 ```
 
 Ejemplos de `curl` contra la API:
@@ -621,8 +656,8 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_INGEST_FAILURE_TTL_SECONDS` | `86400` | Segundos que RQ conserva en Redis un job de ingesta fallido, con sus argumentos (RQ, por defecto, un año) |
-| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `minio` (grupo `s3`) |
-| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint S3/MinIO de los crudos (con `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`) |
+| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `minio`, que es cualquier S3 compatible (grupo `s3`) |
+| `NORMARAG_MINIO_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`; los nombres se conservan por compatibilidad) |
 | `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
 | `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
 | `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
@@ -661,10 +696,13 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 
 Puertos del host: **todos** se publican en `127.0.0.1` por defecto, incluidos
 la API (**8010**) y Gradio (**7860**); `API_BIND` y `UI_BIND` en el `.env` los
-abren a otra interfaz si hace falta. Qdrant **6333**, Postgres **5433**, MinIO
-**9000/9001** y Redis **6379** no tienen esa opción: Redis sin contraseña junto
-al worker RQ es una vía de ejecución remota de código, así que los servicios de
-datos no salen de loopback y todos exigen credenciales (`make secrets`).
+abren a otra interfaz si hace falta. Qdrant **6333**, Postgres **5433**, RustFS
+**9000/9001** (API S3 y consola web en `http://localhost:9001/rustfs/console/`)
+y Redis **6379** no tienen esa opción: Redis sin contraseña junto al worker RQ
+es una vía de ejecución remota de código, así que los servicios de
+datos no salen de loopback y todos exigen credenciales (`make secrets`; las de
+RustFS son `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY`, y un `.env` anterior con
+`MINIO_ROOT_USER` y `MINIO_ROOT_PASSWORD` sigue valiendo).
 Variables de compose que no llevan prefijo: `IMAGE_EXTRAS` (grupos opcionales
 de la imagen), `IMAGE_TAG` (etiqueta de la imagen de GHCR; `latest` si no se
 define) y `FORWARDED_ALLOW_IPS` (proxies de confianza para `X-Forwarded-For`),
@@ -816,7 +854,7 @@ por SSH nativo con la huella del servidor fijada (sin acciones de terceros: la
 clave del VPS es el secreto más sensible), hace `compose pull && up -d` de
 `api`, `worker` y `scheduler` con `IMAGE_TAG=<tag>` en `/opt/normarag`, consulta
 `/health` con reintentos y, si no responde, vuelve a la imagen anterior. Los
-servicios de datos (Qdrant, Postgres, MinIO, Redis) no se tocan en un
+servicios de datos (Qdrant, Postgres, RustFS, Redis) no se tocan en un
 despliegue; sus imágenes se actualizan a mano. Solo despliega un tag `v*` de
 este repositorio (nunca el `workflow_run` de una PR, tampoco desde un fork),
 de uno en uno (`concurrency`) y sin volver atrás: si la imagen de un tag
@@ -837,6 +875,15 @@ termina después que la de un tag posterior, ese despliegue se omite.
   `docker compose ps`: el `HEALTHCHECK` de la imagen sí consulta `/ready` y
   marca `api` como `unhealthy` si no puede atender, y un `worker` o un
   `scheduler` en `Restarting` delatan una versión rota.
+- **El `compose.yaml` del VPS no lo actualiza el despliegue** (usa el de
+  `/opt/normarag`). Al cambiarlo por uno que ya trae `rustfs` en lugar de
+  `minio` ([ADR 0004](docs/adr/0004-rustfs-en-lugar-de-minio.md)), recrea una
+  vez con `--remove-orphans` y la etiqueta de lo desplegado (el
+  [comando de `IMAGE_TAG`](#operar-a-mano-en-el-vps-image_tag) con
+  `--remove-orphans`): sin él, el contenedor `minio` sigue ocupando los puertos
+  de `rustfs`, que no arranca, y compose no llega a recrear la API, que espera
+  a que esté sano. El `.env` del VPS sigue valiendo (`MINIO_ROOT_*` hace de
+  `RUSTFS_*`).
 
 #### Operar a mano en el VPS (`IMAGE_TAG`)
 
@@ -1016,8 +1063,8 @@ Marcados en el código con `TODO(jairo):` (buscables con `grep -rn "TODO(jairo)"
   (`retrieval/rerank.py`).
 - **Parent-document expansion completa** en el ensamblado de contexto
   (`generation/context.py`, `processing/chunker.py`).
-- **Snapshots automáticos de Qdrant a MinIO** (`indexing/collection.py`; el
-  almacén de crudos en MinIO ya existe en `ingestion/storage.py`).
+- **Snapshots automáticos de Qdrant al almacén S3** (`indexing/collection.py`;
+  el almacén de crudos en S3 ya existe en `ingestion/storage.py`).
 - **Fine-tuning del reranker** (`training/train_reranker.py`).
 - **Caché semántica de respuestas** en Redis (`generation/llm.py`).
 - **Panel Langfuse**: Langfuse acepta trazas OTLP/HTTP, así que con el grupo
@@ -1043,7 +1090,7 @@ normarag/
 │   ├── privacy.py            # qué puede salir por telemetría: huellas, ids seguros, redacción de PII
 │   ├── tracing.py            # exportación OTLP/HTTP con filtro de privacidad (grupo otel)
 │   ├── ingestion/            # boe.py, arxiv.py, local.py (PDF/imágenes), registry.py,
-│   │                         # storage.py (local/MinIO), pipeline.py, run.py (CLI),
+│   │                         # storage.py (local/S3), pipeline.py, run.py (CLI),
 │   │                         # worker.py (RQ), scheduler.py
 │   ├── processing/           # parser.py (lxml), ocr.py (pypdfium2 + Tesseract), plaintext.py,
 │   │                         # chunker.py, contextual.py, dedup.py

@@ -50,7 +50,8 @@ secrets:
 	    echo "# Generado por 'make secrets'. NUNCA subas este fichero al repo."; \
 	    echo "POSTGRES_PASSWORD=$$(openssl rand -hex 24)"; \
 	    echo "REDIS_PASSWORD=$$(openssl rand -hex 24)"; \
-	    echo "MINIO_ROOT_PASSWORD=$$(openssl rand -hex 24)"; \
+	    echo "RUSTFS_ACCESS_KEY=normarag"; \
+	    echo "RUSTFS_SECRET_KEY=$$(openssl rand -hex 24)"; \
 	    K=$$(openssl rand -hex 24); \
 	    echo "QDRANT_API_KEY=$$K"; \
 	    echo "# Mismo valor con el prefijo NORMARAG_: compose traduce las"; \
@@ -74,9 +75,15 @@ secrets:
 	  fi; \
 	fi
 
-## rotate-secrets: aplica a los servicios ya creados las credenciales del .env
-## POSTGRES_PASSWORD y MINIO_ROOT_PASSWORD solo actuan al inicializar su volumen:
-## sobre un volumen existente hay que cambiar la credencial dentro del servicio.
+## rotate-secrets: aplica a los servicios ya creados las credenciales del .env.
+## POSTGRES_PASSWORD solo actua al inicializar su volumen: sobre uno existente
+## se cambia dentro de Postgres (ALTER ROLE). Despues, 'docker compose up -d'
+## recrea los servicios cuya configuracion cambio: api, worker y scheduler con
+## las URL y claves nuevas, y postgres, redis, qdrant y rustfs con las suyas
+## (redis, qdrant y rustfs las leen al arrancar). 'docker compose restart' no
+## basta: reinicia con el entorno de cuando se creo cada contenedor. Recrea con
+## la etiqueta de imagen de la API en marcha (o con IMAGE_TAG, si esta
+## definida): en el VPS, 'latest' no es necesariamente lo desplegado.
 ## Requiere el stack levantado. No destruye datos.
 rotate-secrets:
 	@test -f .env || { echo "No hay .env: ejecuta 'make secrets' primero."; exit 1; }
@@ -86,10 +93,14 @@ rotate-secrets:
 	  | docker compose exec -T postgres psql -U normarag -d normarag -v pw="$$PW" \
 	  && echo "Contrasena de Postgres actualizada." \
 	  || { echo "Fallo al actualizar Postgres (¿esta levantado?)"; exit 1; }
-	@docker compose restart api worker >/dev/null 2>&1 || true
-	@echo "Servicios reiniciados. Comprueba con: curl -s http://localhost:8010/ready"
+	@API=$$(docker compose ps -q api | head -n 1); \
+	IMG=$$(test -n "$$API" && docker inspect -f '{{.Config.Image}}' "$$API"); \
+	TAG=$${IMAGE_TAG:-$${IMG##*:}}; \
+	IMAGE_TAG=$${TAG:-latest} docker compose up -d \
+	  || { echo "Fallo al recrear los servicios con el .env."; exit 1; }
+	@echo "Recreados los servicios cuya configuracion cambio. Comprueba con: curl -s http://localhost:8010/ready"
 
-## up: stack completo (qdrant+postgres+minio+redis+api+worker)
+## up: stack completo (qdrant+postgres+rustfs+redis+api+worker)
 up: secrets
 	docker compose up -d --build
 

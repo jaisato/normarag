@@ -93,12 +93,15 @@ class Settings(BaseSettings):
     #: info``, el panel) y relanzarlo. Los reintentos no cuentan: solo caduca
     #: el job que ya no se va a reintentar.
     ingest_failure_ttl_seconds: int = Field(default=24 * 3600, gt=0)
+    # Almacén S3 de los crudos. Los nombres minio_* (NORMARAG_MINIO_*) se
+    # conservan para no romper configuraciones, pero valen para cualquier S3
+    # compatible: RustFS en el stack local de compose, MinIO, AWS S3...
     minio_endpoint: str = "http://localhost:9000"
     minio_access_key: str = "normarag"
     minio_secret_key: str = "normarag-secret"
     minio_bucket: str = "normarag-raw"
-    #: Backend del almacén de crudos: disco local o MinIO/S3 (grupo opcional
-    #: "s3", que aporta boto3).
+    #: Backend del almacén de crudos: disco local o S3 compatible ("minio", por
+    #: compatibilidad; grupo opcional "s3", que aporta boto3).
     raw_store_backend: Literal["local", "minio"] = "local"
     #: Directorio para datos locales (XML crudos, SQLite...).
     data_dir: Path = Path("data")

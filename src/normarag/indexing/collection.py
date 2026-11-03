@@ -7,7 +7,7 @@ Esquema de la colección:
 * ``sparse``: vector disperso con modificador IDF (recomendado con BM25).
 * Índices de payload sobre los campos de filtrado habituales.
 
-TODO(jairo): snapshots automáticos de la colección hacia MinIO (backup/restore
+TODO(jairo): snapshots automáticos de la colección hacia el almacén S3 (backup/restore
 programado) y ajuste fino de HNSW (m, ef_construct) medido con el golden set.
 """
 

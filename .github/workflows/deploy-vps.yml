@@ -92,7 +92,7 @@ jobs:
       tag: ${{ github.event.workflow_run.head_branch || 'latest' }}
       compose-path: /opt/normarag
       # Solo los servicios que usan la imagen: un despliegue no recrea Qdrant,
-      # Postgres, MinIO ni Redis (sus imágenes se actualizan a mano).
+      # Postgres, RustFS ni Redis (sus imágenes se actualizan a mano).
       services: api worker scheduler
       # Sonda de vida, no /ready: /ready responde 503 mientras no exista la
       # colección de Qdrant, así que un primer despliegue (antes de ingerir)

@@ -2,8 +2,9 @@
 
 Arquitectura híbrida: el documento crudo se conserva íntegro para poder
 re-procesar y re-indexar sin volver a descargar. En local se usa el sistema de
-ficheros (``data/raw``); en producción, MinIO/S3 vía el backend ``minio``
-(``NORMARAG_RAW_STORE_BACKEND=minio``, grupo opcional ``s3``).
+ficheros (``data/raw``); en producción, cualquier S3 compatible (RustFS en el
+stack local de compose) vía el backend ``minio``, nombre que se conserva por
+compatibilidad (``NORMARAG_RAW_STORE_BACKEND=minio``, grupo opcional ``s3``).
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ class LocalRawStore:
 
 
 class MinioRawStore:
-    """Almacén en MinIO/S3 (boto3, grupo opcional ``s3``).
+    """Almacén en un S3 compatible (RustFS, MinIO, AWS S3...; boto3, grupo opcional ``s3``).
 
     Claves ``raw/{source}/{doc_id}{suffix}`` en ``settings.minio_bucket``. El
     cliente se crea de forma perezosa y el bucket se asegura una vez: importar
@@ -75,8 +76,8 @@ class MinioRawStore:
                 import boto3
             except ImportError as exc:  # pragma: no cover - mensaje, no lógica
                 raise RuntimeError(
-                    "El backend MinIO requiere boto3: pip install -e '.[s3]' "
-                    "o usa NORMARAG_RAW_STORE_BACKEND=local"
+                    "El backend S3 (NORMARAG_RAW_STORE_BACKEND=minio) requiere boto3: "
+                    "pip install -e '.[s3]' o usa NORMARAG_RAW_STORE_BACKEND=local"
                 ) from exc
             self._client = boto3.client(
                 "s3",

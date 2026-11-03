@@ -92,7 +92,8 @@ embed-gpu = [
 ratelimit = [
     "slowapi>=0.1.9",
 ]
-# Almacén de crudos en MinIO/S3 (NORMARAG_RAW_STORE_BACKEND=minio).
+# Almacén de crudos en cualquier S3 compatible, RustFS en el stack local
+# (NORMARAG_RAW_STORE_BACKEND=minio: el nombre se conserva por compatibilidad).
 s3 = [
     "boto3>=1.34",
 ]

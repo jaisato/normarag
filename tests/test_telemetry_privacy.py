@@ -855,7 +855,7 @@ def test_un_fallo_al_guardar_el_crudo_no_saca_su_nombre(
     tmp_path: Path, logs: InMemoryLogExporter
 ) -> None:
     """El crudo se guarda en ``raw/local/<raw_id>.pdf`` y ``raw_id`` es el slug del
-    nombre: un OSError del almacén (o un error de MinIO con la clave) lo llevaba."""
+    nombre: un OSError del almacén (o un error del S3 con la clave) lo llevaba."""
     pytest.importorskip("pypdfium2")
     raiz = tmp_path / "buzon"
     raiz.mkdir()
@@ -1299,7 +1299,7 @@ def test_en_debug_el_sdk_de_openai_no_escribe_el_prompt(logs: InMemoryLogExporte
 def test_en_debug_botocore_y_urllib3_no_escriben_la_clave_del_crudo(
     tmp_path: Path, logs: InMemoryLogExporter
 ) -> None:
-    """Con el almacén de crudos en MinIO/S3, la clave del objeto es
+    """Con el almacén de crudos en un S3 compatible, la clave del objeto es
     ``raw/local/<slug del nombre>.pdf``: botocore y urllib3 la escriben en DEBUG."""
     pytest.importorskip("boto3")
     from normarag.ingestion.storage import build_raw_store
