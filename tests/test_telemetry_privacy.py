@@ -1109,17 +1109,20 @@ def _retriever_con_etapas():
         def embed_query(self, query):
             return [0.0] * 4, SimpleNamespace(indices=[1], values=[1.0])
 
+    ids = [f"{i}" * 8 + "-1111-5111-8111-111111111111" for i in range(len(payloads))]
+
     class Client:
         def query_points(self, **kwargs):
             puntos = [
-                SimpleNamespace(id=f"{i}" * 8 + "-1111-5111-8111-111111111111",
-                                score=0.5 - i / 10, payload=p)
-                for i, p in enumerate(payloads)
+                SimpleNamespace(id=pid, score=0.5 - i / 10, payload=p)
+                for i, (pid, p) in enumerate(zip(ids, payloads, strict=True))
             ]
             return SimpleNamespace(points=puntos)
 
         def scroll(self, **kwargs):
-            return [SimpleNamespace(payload=p) for p in payloads], None
+            # Como los puntos de Qdrant: con su id, que es parte de la clave de orden.
+            hermanos = zip(ids, payloads, strict=True)
+            return [SimpleNamespace(id=pid, payload=p) for pid, p in hermanos], None
 
     class Reranker:
         def rerank(self, query, chunks, top_k):

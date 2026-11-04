@@ -11,17 +11,22 @@ configuración, cada uno con su fila en la tabla de ablations del README.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from normarag import privacy
 from normarag.config import Settings
+from normarag.indexing.orden import ORDEN_DESCONOCIDO, clave_de_orden
 from normarag.observability import observe_span
 from normarag.retrieval.filters import RetrievalFilters, build_qdrant_filter
 from normarag.retrieval.rerank import CrossEncoderReranker
 
 logger = logging.getLogger("normarag.retrieval.hybrid")
+
+#: ``clave_de_orden`` se reexporta: la clave de la ordenación del documento vive
+#: en :mod:`normarag.indexing.orden`, compartida con la expansión a padres de
+#: ``/ask`` y con la renumeración en sitio, y se sigue pudiendo importar de aquí.
+__all__ = ["DocumentPage", "HybridRetriever", "RetrievedChunk", "clave_de_orden"]
 
 
 @dataclass(slots=True)
@@ -379,7 +384,7 @@ class HybridRetriever:
         )
         if len(claves) > MAX_FRAGMENTOS_DOCUMENTO:
             raise _OrdenAnomalo("demasiados fragmentos sin orden numérico")
-        if any(clave[0] != _ORDEN_DESCONOCIDO for clave in claves):
+        if any(clave[0] != ORDEN_DESCONOCIDO for clave in claves):
             raise _OrdenAnomalo("orden negativo o numérico escrito como texto")
         claves.sort()
         return claves
@@ -546,34 +551,6 @@ class HybridRetriever:
             exact=True,
         )
         return int(resultado.count)
-
-
-def _orden(valor: Any) -> int:
-    """``orden`` del payload como entero; uno ausente o corrupto va al final.
-
-    ``int()`` directo convertía un payload con ``orden`` no numérico (o nulo)
-    en un 500 de ``GET /documents/{doc_id}``.
-    """
-    if isinstance(valor, bool):
-        return _ORDEN_DESCONOCIDO
-    try:
-        return int(valor)
-    except (TypeError, ValueError, OverflowError):
-        return _ORDEN_DESCONOCIDO
-
-
-_ORDEN_DESCONOCIDO = 2**62
-
-
-def clave_de_orden(payload: Mapping[str, Any], punto_id: Any) -> tuple[int, str, str]:
-    """Clave de la ordenación del documento: (``orden``, ``parent_id``, id).
-
-    Un ``orden`` ausente o no numérico va al final (:func:`_orden`). Define las
-    posiciones de :meth:`HybridRetriever.get_document_page`, y la renumeración
-    en sitio (:mod:`normarag.indexing.maintenance`) numera con ella para no
-    mover ningún fragmento.
-    """
-    return (_orden(payload.get("orden")), str(payload.get("parent_id", "")), str(punto_id))
 
 
 def _clave_chunk(chunk: RetrievedChunk) -> tuple[int, str, str]:

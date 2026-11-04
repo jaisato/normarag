@@ -29,7 +29,7 @@ from typing import Any
 from qdrant_client import models
 
 from normarag import privacy
-from normarag.retrieval.hybrid import clave_de_orden
+from normarag.indexing.orden import clave_de_orden
 
 logger = logging.getLogger("normarag.indexing.maintenance")
 

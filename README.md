@@ -486,10 +486,10 @@ docker compose exec api python -m normarag.ingestion.run --renumber-order --appl
 - **Mismo orden, otra numeración.** Cada documento se ordena como lo pagina la
   API —(`orden`, `parent_id`, id), con los `orden` ausentes o no numéricos al
   final— y cada fragmento recibe su posición: nada cambia de sitio en
-  `GET /documents/{doc_id}` y, si los `orden` eran enteros, tampoco dentro de
-  un artículo al recomponerlo en `/ask`. Un `orden` que no era un entero
-  (ausente, texto, decimal, booleano) pasa a serlo en la posición que le daba
-  la paginación, que desde entonces es también la de `/ask`.
+  `GET /documents/{doc_id}` ni dentro de un artículo al recomponerlo en `/ask`,
+  que ordena los fragmentos con la misma clave (`normarag.indexing.orden`, la
+  única que lee `orden`). Un `orden` que no era un entero (ausente, texto,
+  decimal, booleano) pasa a serlo en la posición que ya ocupaba.
 - **Solo `orden`, solo donde cambia.** `set_payload` por lotes sobre los
   puntos cuyo valor no es ya su posición; textos, resto del payload y vectores
   no se tocan. Siempre se escribe un entero, el tipo del índice de `orden`, así

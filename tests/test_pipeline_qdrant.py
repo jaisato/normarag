@@ -48,7 +48,8 @@ from normarag.processing.chunker import Chunk, chunk_document
 from normarag.processing.contextual import enrich_chunks, header_reserve_for
 from normarag.processing.dedup import content_hash, deduplicate_chunks
 from normarag.processing.parser import parse_boe_document
-from normarag.retrieval.hybrid import HybridRetriever, clave_de_orden
+from normarag.retrieval.expansion import expand_to_parents
+from normarag.retrieval.hybrid import HybridRetriever, RetrievedChunk, clave_de_orden
 
 DOC_ID = "BOE-A-2026-77777"
 XML_URL = "https://www.boe.es/diario_boe/xml.php"
@@ -839,6 +840,42 @@ def test_renumerar_conserva_el_orden_de_la_paginacion_con_empates_y_anomalias(
     assert ids == esperado and total == len(ordenes)
     assert conteos <= 2
     assert "barrido" not in caplog.text, "sin orden anómalo: ya no hace falta el barrido"
+
+
+def test_ask_recompone_cada_articulo_en_el_orden_de_la_paginacion(
+    settings: Settings, qdrant: QdrantClient
+) -> None:
+    """Con un ``orden`` anómalo, ``/ask`` y ``GET /documents/{doc_id}`` coinciden.
+
+    Los dos caminos leen la misma clave (``indexing.orden``): el artículo que
+    recibe el LLM lleva sus fragmentos en el orden en que los pagina la API,
+    también con empates, no numéricos y ausentes, y ninguno revienta.
+    """
+    ordenes = [3, 3, 3, 3, 0, 10, -2, None, _SIN_ORDEN, "texto", True, "7", 2.5, 3, 40]
+    _documento(qdrant, settings, "DOC-E", ordenes)
+    pagina = _retriever(settings, qdrant).get_document_page("DOC-E", limit=100)
+    assert len(pagina.chunks) == len(ordenes)
+    por_articulo: dict[str, list[str]] = {}
+    for chunk in pagina.chunks:
+        por_articulo.setdefault(chunk.payload["parent_id"], []).append(chunk.payload["texto"])
+    assert len(por_articulo) == 3
+
+    # El primer fragmento de cada artículo (en el orden de la página) es el
+    # «recuperado»; la expansión lo sustituye por el artículo entero.
+    recuperados = [
+        next(c for c in pagina.chunks if c.payload["parent_id"] == parent_id)
+        for parent_id in por_articulo
+    ]
+    expandidos = expand_to_parents(
+        [RetrievedChunk(id=c.id, score=1.0, payload=c.payload) for c in recuperados],
+        qdrant,
+        settings,
+    )
+
+    assert [c.payload["parent_id"] for c in expandidos] == list(por_articulo)
+    for chunk in expandidos:
+        assert chunk.payload["expandido"] is True
+        assert chunk.payload["texto"].split("\n") == por_articulo[chunk.payload["parent_id"]]
 
 
 async def test_renumerar_solo_los_documentos_pedidos(

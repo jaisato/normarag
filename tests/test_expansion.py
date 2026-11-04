@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from normarag.config import Settings
-from normarag.retrieval.expansion import expand_to_parents
+from normarag.indexing.orden import clave_de_orden
+from normarag.retrieval.expansion import _merge_siblings, expand_to_parents
 from normarag.retrieval.hybrid import RetrievedChunk
 
 PADRE = "BOE-A-2015-10565#art-21"
 
 
-def _payload(orden: int, texto: str, parent_id: str = PADRE) -> dict[str, Any]:
+def _payload(orden: Any, texto: str, parent_id: str = PADRE) -> dict[str, Any]:
     return {
         "parent_id": parent_id,
         "doc_id": parent_id.split("#")[0],
@@ -24,12 +27,21 @@ def _payload(orden: int, texto: str, parent_id: str = PADRE) -> dict[str, Any]:
 
 
 class FakeClient:
-    """Cliente Qdrant mínimo: devuelve los hermanos que se le configuren."""
+    """Cliente Qdrant mínimo: devuelve los hermanos que se le configuren.
+
+    Cada hermano es un payload (el id del punto sale de su posición) o una
+    tupla ``(id, payload)``, para los tests que necesitan el id.
+    """
 
     def __init__(
-        self, payloads: list[dict[str, Any]], falla: bool = False, cortado: bool = False
+        self,
+        payloads: list[dict[str, Any] | tuple[str, dict[str, Any]]],
+        falla: bool = False,
+        cortado: bool = False,
     ) -> None:
-        self._payloads = payloads
+        self._hermanos = [
+            h if isinstance(h, tuple) else (f"hermano-{i}", h) for i, h in enumerate(payloads)
+        ]
         self._falla = falla
         #: Simula un scroll que llegó al límite: Qdrant devuelve el offset de la
         #: siguiente página en vez de None.
@@ -40,7 +52,7 @@ class FakeClient:
         self.llamadas += 1
         if self._falla:
             raise RuntimeError("Qdrant no responde")
-        puntos = [type("P", (), {"payload": p})() for p in self._payloads]
+        puntos = [type("P", (), {"id": pid, "payload": p})() for pid, p in self._hermanos]
         return puntos, ("siguiente-pagina" if self._cortado else None)
 
 
@@ -164,3 +176,61 @@ def test_no_sustituye_el_fragmento_si_no_esta_entre_sus_hermanos() -> None:
     salida = expand_to_parents([recuperado], cliente, _settings())
     assert salida[0].payload["texto"] == "Texto recuperado."
     assert "expandido" not in salida[0].payload
+
+
+# --- El orden de los hermanos es el de la paginación del documento ---------------
+
+
+def test_un_hermano_sin_orden_va_al_final() -> None:
+    """Un fragmento sin ``orden`` va detrás de los numerados, como en la paginación.
+
+    Antes se ordenaba con ``int(p.get("orden", 0))``: el que no tenía ``orden``
+    se colaba el primero, delante del apartado 1.
+    """
+    recuperado = RetrievedChunk(id="p1", score=0.9, payload=_payload(0, "Apartado 1."))
+    sin_orden = {k: v for k, v in _payload(0, "Sin orden.").items() if k != "orden"}
+    cliente = FakeClient([sin_orden, _payload(1, "Apartado 2."), _payload(0, "Apartado 1.")])
+    salida = expand_to_parents([recuperado], cliente, _settings())
+    assert salida[0].payload["texto"] == "Apartado 1.\nApartado 2.\nSin orden."
+    assert salida[0].payload["n_fragmentos"] == 3
+
+
+@pytest.mark.parametrize("anomalo", ["texto", None, True, "", [1]], ids=repr)
+def test_un_orden_no_numerico_no_revienta_y_va_al_final(anomalo: Any) -> None:
+    """Un ``orden`` corrupto en el índice no puede convertir ``/ask`` en un 500.
+
+    ``int("texto")`` levantaba un ``ValueError`` fuera del ``try`` que protege
+    la consulta a Qdrant; ahora ese fragmento va al final, con los que no tienen
+    ``orden``, y el artículo se recompone igual.
+    """
+    recuperado = RetrievedChunk(id="p1", score=0.9, payload=_payload(1, "Apartado 2."))
+    cliente = FakeClient(
+        [_payload(anomalo, "Corrupto."), _payload(1, "Apartado 2."), _payload(0, "Apartado 1.")]
+    )
+    salida = expand_to_parents([recuperado], cliente, _settings())
+    assert salida[0].payload["texto"] == "Apartado 1.\nApartado 2.\nCorrupto."
+    assert salida[0].payload["expandido"] is True
+
+
+def test_el_articulo_se_recompone_en_el_orden_de_la_paginacion() -> None:
+    """Mismos payloads, misma clave: el orden de ``/ask`` es el de ``GET /documents``.
+
+    Empates de ``orden`` (restos de otro troceado), negativos, decimales, textos
+    numéricos, booleanos, nulos y ausentes, en el orden que les da la clave de
+    la paginación (``orden``, ``parent_id``, id), con el id como último
+    desempate.
+    """
+    ordenes: list[Any] = [3, 3, 0, 10, -2, None, "texto", True, "7", 2.5, 3]
+    hermanos = [(f"id-{i:02d}", _payload(orden, f"t{i}")) for i, orden in enumerate(ordenes)]
+    hermanos.append(("id-00-bis", _payload(3, "t-bis")))  # empate de orden y parent_id
+    sin_orden = {k: v for k, v in _payload(0, "t-sin").items() if k != "orden"}
+    hermanos.append(("id-sin", sin_orden))
+    esperado = sorted(hermanos, key=lambda h: clave_de_orden(h[1], h[0]))
+
+    assert _merge_siblings(hermanos) == "\n".join(h[1]["texto"] for h in esperado)
+    # Por el camino completo, con el fragmento recuperado en medio.
+    recuperado = RetrievedChunk(id="id-02", score=0.9, payload=_payload(0, "t2"))
+    salida = expand_to_parents([recuperado], FakeClient(hermanos), _settings())
+    assert salida[0].payload["texto"] == "\n".join(h[1]["texto"] for h in esperado)
+    assert salida[0].payload["texto"].startswith("t4\nt2\n"), "-2 y 0 primero"
+    assert salida[0].payload["texto"].endswith("\nt-sin"), "sin orden, el último por id"
