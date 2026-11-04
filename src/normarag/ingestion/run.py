@@ -96,7 +96,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Mantenimiento, en vez de ingerir: renumera el 'orden' de los fragmentos ya "
             "indexados a 0..n-1 por documento, en sitio (sin reingerir ni volver a "
             "embeber) y sin cambiar su orden relativo; con --doc-id, solo esos "
-            "documentos. Sin --apply es una pasada en seco que solo informa"
+            "documentos. Con --apply crea ademas el indice de payload de 'orden' si la "
+            "coleccion no lo tiene (una creada antes de que existiera). Sin --apply es "
+            "una pasada en seco que solo informa, tambien de si falta ese indice "
+            "(orden_index)"
         ),
     )
     parser.add_argument(
@@ -128,8 +131,9 @@ def _opciones_de_ingesta(args: argparse.Namespace) -> list[str]:
 def _renumerar_orden(settings: Settings, doc_ids: list[str] | None, *, apply: bool) -> int:
     """``--renumber-order``: informe JSON por la salida estándar y código de salida.
 
-    0 si todo va bien (también en seco); 1 si algún ``--doc-id`` no está en la
-    colección; 2 si la colección no existe.
+    0 si todo va bien (también en seco, y aunque falte el índice de ``orden``:
+    el informe lo dice en ``orden_index``); 1 si algún ``--doc-id`` no está en
+    la colección; 2 si la colección no existe.
     """
     from normarag.indexing.collection import get_client
     from normarag.indexing.maintenance import renumber_order

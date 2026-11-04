@@ -14,6 +14,7 @@ programado) y ajuste fino de HNSW (m, ef_construct) medido con el golden set.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from qdrant_client import QdrantClient, models
 
@@ -35,7 +36,8 @@ PAYLOAD_INDEXES: dict[str, models.PayloadSchemaType] = {
     # Posición del fragmento en su documento: GET /documents/{doc_id} pagina y
     # cuenta con rangos de ``orden``. Una colección creada antes funciona igual
     # sin él (Qdrant filtra dentro del doc_id) y lo recibe en la siguiente
-    # ingesta, porque ``ensure_collection`` crea los índices que falten.
+    # ingesta, porque ``ensure_collection`` crea los índices que falten, o con
+    # ``--renumber-order --apply`` (``maintenance.renumber_order``).
     "orden": models.PayloadSchemaType.INTEGER,
     # Sella la versión del documento a la que pertenece cada punto (la huella
     # del registro). El barrido de restos de la ingesta ya no filtra por él: va
@@ -142,12 +144,40 @@ def ensure_collection(client: QdrantClient, settings: Settings) -> None:
     else:
         _verify_existing_schema(client, settings)
 
+    ensure_payload_indexes(client, settings.qdrant_collection)
+
+
+def ensure_payload_indexes(
+    client: QdrantClient, collection_name: str, fields: Iterable[str] | None = None
+) -> None:
+    """Crea los índices de payload de :data:`PAYLOAD_INDEXES` que falten (idempotente).
+
+    ``fields`` limita la pasada a esos campos (uno que no esté en
+    :data:`PAYLOAD_INDEXES` se ignora): es lo que usa ``--renumber-order
+    --apply`` para asegurar solo el de ``orden``. Es la única definición de los
+    índices; quien los necesite los crea desde aquí. Crear uno que ya existe no
+    es un error en Qdrant, y cualquier otro fallo (dos procesos creándolo a la
+    vez) se degrada a un log de depuración, como siempre hizo la ingesta.
+    """
     for field_name, schema in PAYLOAD_INDEXES.items():
+        if fields is not None and field_name not in fields:
+            continue
         try:
             client.create_payload_index(
-                collection_name=settings.qdrant_collection,
+                collection_name=collection_name,
                 field_name=field_name,
                 field_schema=schema,
             )
         except Exception:  # noqa: BLE001 - índice ya existente u otra carrera benigna
             logger.debug("Índice de payload '%s' ya existente", field_name)
+
+
+def payload_index_exists(client: QdrantClient, collection_name: str, field_name: str) -> bool:
+    """``True`` si la colección tiene un índice de payload sobre ``field_name``.
+
+    Lo dice el ``payload_schema`` de la colección. El modo en memoria del
+    cliente no tiene índices de payload (``create_payload_index`` no hace
+    nada): ahí es siempre ``False``.
+    """
+    info = client.get_collection(collection_name)
+    return field_name in (info.payload_schema or {})

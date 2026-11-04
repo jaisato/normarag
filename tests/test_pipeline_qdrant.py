@@ -654,6 +654,33 @@ class _Escrituras(_Contado):
         return self._cliente.batch_update_points(**kwargs)
 
 
+class _Indices(_Escrituras):
+    """Como ``_Escrituras``, y simula los índices de payload que el modo en memoria no tiene.
+
+    ``create_payload_index`` anota el campo y el esquema pedidos (y, contra un
+    Qdrant de verdad, lo crea de verdad); ``get_collection`` los lista en
+    ``payload_schema`` como haría un servidor.
+    """
+
+    def __init__(self, cliente: QdrantClient) -> None:
+        super().__init__(cliente)
+        self.creados: list[tuple[str, Any]] = []
+
+    def create_payload_index(self, **kwargs: Any) -> Any:
+        self.llamadas.append("create_payload_index")
+        self.creados.append((kwargs["field_name"], kwargs["field_schema"]))
+        # En memoria no hace nada (y avisa, que con filterwarnings=error es una excepción).
+        return self._cliente.create_payload_index(**kwargs) if QDRANT_TEST_URL else None
+
+    def get_collection(self, *args: Any, **kwargs: Any) -> Any:
+        self.llamadas.append("get_collection")
+        info = self._cliente.get_collection(*args, **kwargs)
+        esquema = dict(info.payload_schema or {})
+        for campo, tipo in self.creados:
+            esquema.setdefault(campo, models.PayloadIndexInfo(data_type=tipo, points=0))
+        return info.model_copy(update={"payload_schema": esquema})
+
+
 async def _ingerir_con_huecos(settings: Settings) -> None:
     """``XML_V1`` indexado con la deduplicación de antes: ``orden`` 0, 1, 2, 4, 6 y 7."""
     with pytest.MonkeyPatch.context() as parche:
@@ -731,6 +758,8 @@ async def test_renumerar_cierra_los_huecos_sin_mover_nada_y_solo_toca_orden(
         "points_changed": 3,
         "changes": {DOC_ID: 3},
         "missing_ids": [],
+        # La ingesta creó el índice de ``orden``; el modo en memoria no tiene índices.
+        "orden_index": "present" if QDRANT_TEST_URL else "missing",
     }
     despues = _completos(qdrant, settings)
     assert [pid for pid, _ in _por_orden({pid: p for pid, (p, _) in despues.items()})] == (
@@ -762,7 +791,48 @@ async def test_renumerar_en_seco_no_cambia_nada(settings: Settings, qdrant: Qdra
     assert (informe.documents_changed, informe.points_changed) == (1, 3)
     assert informe.changes == {DOC_ID: 3}
     assert escrituras.lotes == [] and "batch_update_points" not in escrituras.llamadas
+    assert "create_payload_index" not in escrituras.llamadas, "en seco tampoco se crean índices"
     assert _completos(qdrant, settings) == antes
+
+
+async def test_renumerar_con_apply_crea_el_indice_de_orden_si_falta(
+    settings: Settings, qdrant: QdrantClient
+) -> None:
+    """Una colección de antes de que ``orden`` tuviera índice lo recibe con ``--apply``.
+
+    En seco solo se comprueba (``orden_index: missing``); con ``--apply`` se
+    crea al terminar de renumerar, con la definición de la ingesta (entero), y
+    una segunda pasada lo encuentra (``present``) sin volver a crearlo.
+    """
+    await _ingerir_con_huecos(settings)
+    if QDRANT_TEST_URL:  # la ingesta lo creó: se quita, como en una colección antigua
+        qdrant.delete_payload_index(settings.qdrant_collection, "orden", wait=True)
+        assert "orden" not in qdrant.get_collection(settings.qdrant_collection).payload_schema
+    indices = _Indices(qdrant)
+
+    en_seco = renumber_order(indices, settings.qdrant_collection)
+
+    assert en_seco.orden_index == "missing"
+    assert indices.creados == [] and "create_payload_index" not in indices.llamadas
+
+    aplicado = renumber_order(indices, settings.qdrant_collection, apply=True)
+
+    assert aplicado.orden_index == "created"
+    assert aplicado.as_dict()["orden_index"] == "created"
+    assert indices.creados == [("orden", models.PayloadSchemaType.INTEGER)]
+    # Después de las escrituras: el índice se construye ya sobre los enteros.
+    assert indices.llamadas.index("create_payload_index") > indices.llamadas.index(
+        "batch_update_points"
+    )
+    if QDRANT_TEST_URL:
+        esquema = qdrant.get_collection(settings.qdrant_collection).payload_schema["orden"]
+        assert esquema.data_type == models.PayloadSchemaType.INTEGER
+        assert int(esquema.points or 0) == len(TEXTOS_V1), "cubre todos los fragmentos"
+
+    otra = renumber_order(indices, settings.qdrant_collection, apply=True)
+
+    assert (otra.orden_index, otra.points_changed) == ("present", 0)
+    assert len(indices.creados) == 1, "no se vuelve a crear"
 
 
 async def test_renumerar_es_idempotente_y_no_toca_lo_ya_contiguo(

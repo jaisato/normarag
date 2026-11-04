@@ -494,6 +494,14 @@ docker compose exec api python -m normarag.ingestion.run --renumber-order --appl
   puntos cuyo valor no es ya su posición; textos, resto del payload y vectores
   no se tocan. Siempre se escribe un entero, el tipo del índice de `orden`, así
   que el índice pasa a cubrir todos los puntos del documento.
+- **Y el índice de `orden`, si falta.** Una colección creada antes de que
+  `orden` tuviera índice de payload (entero) pagina igual, pero más despacio, y
+  solo lo recibía en la siguiente ingesta (`ensure_collection` crea los índices
+  que faltan). `--apply` lo crea al terminar de renumerar, ya sobre los
+  enteros, con el mismo código y la misma definición que la ingesta
+  (`indexing.collection.PAYLOAD_INDEXES`); en seco solo lo comprueba. El
+  informe lo dice en `orden_index`: `present` (ya estaba), `missing` (falta;
+  en seco, lo que `--apply` crearía) o `created` (lo ha creado esta pasada).
 - **En seco por defecto.** Sin `--apply` no escribe nada. El informe (JSON por
   la salida estándar) da los documentos y fragmentos revisados, los que cambian
   o cambiarían (`changes`, por documento) y los `--doc-id` que no están en la
