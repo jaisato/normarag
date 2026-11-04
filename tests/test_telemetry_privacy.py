@@ -1292,7 +1292,13 @@ def test_en_debug_el_sdk_de_openai_no_escribe_el_prompt(logs: InMemoryLogExporte
         cliente.close()
 
     assert completado.choices[0].message.content == "ok"
-    assert CONSULTA in testigo.text(), "sin la política, el SDK escribe el prompt en DEBUG"
+    # La premisa, para que el test no sea vacuo: sin la política, el SDK escribe
+    # en DEBUG. Hasta openai 2.x, con el cuerpo de la petición (el prompt:
+    # consulta y fragmentos); openai 3 (que litellm >= 1.108 ya instala) escribe
+    # la petición sin su cuerpo. En los dos casos, nada de eso llega al log.
+    assert "openai._base_client" in testigo.text(), "sin la política, el SDK escribe en DEBUG"
+    if CONSULTA not in testigo.text():
+        assert int(openai.__version__.split(".")[0]) >= 3, "openai 2.x escribe el prompt"
     texto = logs.text()
     for prohibido in PROHIBIDO:
         assert prohibido not in texto, f"{prohibido!r} en los logs"
