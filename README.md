@@ -211,8 +211,9 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 > contenedores las `NORMARAG_MINIO_*`, la única forma de activar el backend S3
 > en el stack antes de que el backend y el bucket salieran del `.env`, ya no
 > manda: compose pasa las `NORMARAG_S3_*`, que ganan, y los crudos irían a
-> `rustfs` y a `normarag-raw`. Renombra esas variables a `NORMARAG_S3_*`; si las
-> dos difieren, la app lo avisa en el log al arrancar.
+> `rustfs` y a `normarag-raw`. Renombra esas variables a `NORMARAG_S3_*`: la app
+> avisa en el log al arrancar de cada `NORMARAG_MINIO_*` que siga en uso sin su
+> `NORMARAG_S3_*` (son alias obsoletos) y, si las dos difieren, de cuál manda.
 
 ```bash
 # 1. Clonar y generar credenciales
@@ -245,7 +246,7 @@ docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --sou
 #     "Ingesta local y OCR". Necesita una imagen construida con el grupo "ocr"
 #     (pypdfium2 lee los PDF; tesseract reconoce los escaneos): la imagen por
 #     defecto y la de GHCR no lo llevan. Añade al .env
-#         IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr
+#         IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,ocr
 #         NORMARAG_OCR_ENABLED=true          # OCR de escaneos e imágenes
 #     y reconstruye (api, worker y scheduler comparten imagen):
 docker compose up -d --build
@@ -486,14 +487,22 @@ docker compose exec api python -m normarag.ingestion.run --renumber-order --appl
 - **Mismo orden, otra numeración.** Cada documento se ordena como lo pagina la
   API —(`orden`, `parent_id`, id), con los `orden` ausentes o no numéricos al
   final— y cada fragmento recibe su posición: nada cambia de sitio en
-  `GET /documents/{doc_id}` y, si los `orden` eran enteros, tampoco dentro de
-  un artículo al recomponerlo en `/ask`. Un `orden` que no era un entero
-  (ausente, texto, decimal, booleano) pasa a serlo en la posición que le daba
-  la paginación, que desde entonces es también la de `/ask`.
+  `GET /documents/{doc_id}` ni dentro de un artículo al recomponerlo en `/ask`,
+  que ordena los fragmentos con la misma clave (`normarag.indexing.orden`, la
+  única que lee `orden`). Un `orden` que no era un entero (ausente, texto,
+  decimal, booleano) pasa a serlo en la posición que ya ocupaba.
 - **Solo `orden`, solo donde cambia.** `set_payload` por lotes sobre los
   puntos cuyo valor no es ya su posición; textos, resto del payload y vectores
   no se tocan. Siempre se escribe un entero, el tipo del índice de `orden`, así
   que el índice pasa a cubrir todos los puntos del documento.
+- **Y el índice de `orden`, si falta.** Una colección creada antes de que
+  `orden` tuviera índice de payload (entero) pagina igual, pero más despacio, y
+  solo lo recibía en la siguiente ingesta (`ensure_collection` crea los índices
+  que faltan). `--apply` lo crea al terminar de renumerar, ya sobre los
+  enteros, con el mismo código y la misma definición que la ingesta
+  (`indexing.collection.PAYLOAD_INDEXES`); en seco solo lo comprueba. El
+  informe lo dice en `orden_index`: `present` (ya estaba), `missing` (falta;
+  en seco, lo que `--apply` crearía) o `created` (lo ha creado esta pasada).
 - **En seco por defecto.** Sin `--apply` no escribe nada. El informe (JSON por
   la salida estándar) da los documentos y fragmentos revisados, los que cambian
   o cambiarían (`changes`, por documento) y los `--doc-id` que no están en la
@@ -533,7 +542,7 @@ se llama `clientes/Ana García/nómina.pdf`. Sale esto:
 | Filtros de `/search` y `/ask` | sus nombres (`fuente,fecha_desde`), no sus valores |
 | Consulta de una ingesta de arXiv | viaja a arXiv en el cuerpo de un POST, no en la URL (que registran httpx y cualquier proxy); en el log, longitud y huella. La descripción del job de RQ solo dice que la lleva, igual que de las rutas de una ingesta local dice cuántas son, y los argumentos del job se quitan de los registros de RQ |
 | Redis | la clave de la caché de respuestas es el HMAC de la pregunta con la clave del despliegue (no un sha256 que se pudiera confirmar por diccionario); el resultado de un job de ingesta, que RQ escribe en su log y guarda en Redis, lleva los ids locales como seudónimo; y un job que falla del todo, que RQ guarda con sus argumentos (la consulta de arXiv, las rutas del buzón) y su traza, caduca en `NORMARAG_INGEST_FAILURE_TTL_SECONDS` (un día; RQ lo guardaba un año) |
-| Bibliotecas de terceros | httpx, httpcore, LiteLLM, los SDK de OpenAI y Anthropic, botocore, boto3, s3transfer y urllib3 escriben por debajo de WARNING la URL o el cuerpo de cada petición (el prompt, con la consulta y los fragmentos) o la clave de cada objeto del almacén de crudos (`raw/local/<slug del nombre>.pdf`): eso no sale nunca, con o sin captura, aunque el proceso esté en DEBUG (`--verbose`) y aunque la biblioteca suba su nivel al importarse (`OPENAI_LOG`, `LITELLM_LOG`), porque es un filtro en los handlers del logger raíz y no solo su nivel. Se descarta el registro entero, no se resume en logger y nivel: esa línea no ayuda a depurar, y un formateador que vuelque los atributos del registro sacaría el contenido igualmente. Sus avisos y errores sí salen |
+| Bibliotecas de terceros | httpx y httpcore (también `httpx2` y `httpcore2`, la pila HTTP del SDK de OpenAI 3), LiteLLM, los SDK de OpenAI y Anthropic, botocore, boto3, s3transfer y urllib3 escriben por debajo de WARNING la URL o el cuerpo de cada petición (el prompt, con la consulta y los fragmentos) o la clave de cada objeto del almacén de crudos (`raw/local/<slug del nombre>.pdf`): eso no sale nunca, con o sin captura, aunque el proceso esté en DEBUG (`--verbose`) y aunque la biblioteca suba su nivel al importarse (`OPENAI_LOG`, `LITELLM_LOG`), porque es un filtro en los handlers del logger raíz y no solo su nivel. Se descarta el registro entero, no se resume en logger y nivel: esa línea no ayuda a depurar, y un formateador que vuelque los atributos del registro sacaría el contenido igualmente. Sus avisos y errores sí salen |
 | Errores | en los spans, solo el tipo (`error.type`, con el formato de FastAPI: `RuntimeError`, `httpx.ConnectError`; también en el span de servidor de una petición que falla sin control, que antes decía `500`); en los logs, la traza con los tipos y los marcos (que son código: salen tal cual) y, en lugar del mensaje, `<mensaje omitido>` (de un `OSError`, su errno y el texto del sistema, sin la ruta). El mensaje no lo escribe normarag: el de un `OSError` lleva la ruta con `repr` (escapada, si tiene comillas o no es UTF-8), el de SQLAlchemy sus parámetros (el registro los oculta con `hide_parameters`), el de Qdrant el filtro, el de Redis la orden y el de un proveedor LLM puede repetir el prompt como `repr` o JSON. Además, de las líneas de mensaje se retiran los textos conocidos (la consulta, los fragmentos, la ruta), también escapados (los de menos de 8 caracteres, solo como palabra entera), y se redacta la PII básica. Todos los registros de excepciones de `src/` pasan por ahí (`privacy.log_exception`; un test lo comprueba y la única excepción es la carga del modelo del reranker, que no toca datos de usuario). Lo que sale de un job de RQ que revienta es `IngestJobError` con solo el tipo. Ninguna excepción no controlada de una petición llega a uvicorn (se registra saneada y la respuesta es un 500), y un fallo al arrancar le llega como `RuntimeError: fallo al arrancar: <Tipo>`, con la traza saneada en el log de normarag. Las excepciones que no recoge nadie (las que terminan el CLI, el worker o el planificador, las de un hilo, las de una tarea de asyncio) y los avisos de Python (sin su mensaje: dónde y la categoría) salen igual de saneados |
 
 **Huellas y seudónimos con clave.** Son un HMAC-SHA256 con
@@ -590,7 +599,7 @@ el CLI aplican la misma política a sus logs):
 
 ```bash
 # .env (compose pasa estas variables a la API); reconstruye la imagen con "otel"
-IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,otel
+IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,otel
 NORMARAG_TRACING_ENABLED=true
 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318   # OTLP/HTTP: Collector, Jaeger, Tempo, Langfuse...
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20...     # si el destino pide credenciales
@@ -721,8 +730,8 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_INGEST_FAILURE_TTL_SECONDS` | `86400` | Segundos que RQ conserva en Redis un job de ingesta fallido, con sus argumentos (RQ, por defecto, un año) |
-| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `s3`, cualquier S3 compatible (grupo `s3`); `minio`, su nombre anterior, vale `s3` con un aviso en el log |
-| `NORMARAG_S3_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `S3_ACCESS_KEY`, `S3_SECRET_KEY` y `S3_BUCKET`, este por defecto `normarag-raw`). Las `NORMARAG_MINIO_*` de antes siguen valiendo; si están las dos en la misma fuente, manda la nueva, y el entorno pesa más que el `.env` |
+| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `s3`, cualquier S3 compatible (grupo `s3`, en la imagen por defecto); `minio`, su nombre anterior, vale `s3` con un aviso en el log |
+| `NORMARAG_S3_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `S3_ACCESS_KEY`, `S3_SECRET_KEY` y `S3_BUCKET`, este por defecto `normarag-raw`). Las `NORMARAG_MINIO_*` de antes son **alias obsoletos**: siguen valiendo, pero el log avisa una vez por proceso (sin valores) de cada una que se use sin su `NORMARAG_S3_*`, en el entorno o en el `.env`, y dejarán de leerse en una versión posterior. Si están las dos en la misma fuente, manda la nueva, y el entorno pesa más que el `.env` |
 | `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
 | `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
 | `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
@@ -1000,7 +1009,7 @@ marcha:
 ```bash
 # Con el repositorio en la versión desplegada (en el VPS o en otra máquina):
 git checkout v1.2.0
-docker build --build-arg EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr \
+docker build --build-arg EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,ocr \
   -t ghcr.io/jaisato/normarag:v1.2.0-ocr .
 # (si se construyó fuera: docker save ghcr.io/jaisato/normarag:v1.2.0-ocr | ssh vps docker load)
 
@@ -1020,10 +1029,11 @@ variante en la release y desplegarla en lugar de la estándar.
 
 ### Extras de la imagen y cabeceras de proxy
 
-La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank`** (valor
-por defecto del `Dockerfile`, de `IMAGE_EXTRAS` en `compose.yaml` y del
-`build-args` de `docker.yml`). Durante meses se construyó solo con `embed-cpu`
-y nadie lo notó, porque cada grupo ausente degrada en silencio:
+La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank,s3`**
+(valor por defecto del `Dockerfile` y de `IMAGE_EXTRAS` en `compose.yaml`;
+`docker.yml` pasa su propia lista en `build-args`). Durante meses se construyó
+solo con `embed-cpu` y nadie lo notó, porque cada grupo ausente degrada en
+silencio:
 
 | Grupo | Aporta | Sin él |
 |---|---|---|
@@ -1032,17 +1042,18 @@ y nadie lo notó, porque cada grupo ausente degrada en silencio:
 | `obs` | `prometheus-client` | sin `/metrics` |
 | `otel` *(no incluido por defecto)* | `opentelemetry-sdk` + exportador OTLP/HTTP | sin trazas; con `NORMARAG_TRACING_ENABLED=true`, la API no arranca |
 | `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
+| `s3` | `boto3` | con `NORMARAG_RAW_STORE_BACKEND=s3`, el worker falla en el primer guardado de un crudo (hoy boto3 llega también con litellm; el grupo lo declara como dependencia propia de la imagen, no heredada) |
 | `ocr` *(no incluido por defecto ni en la imagen de GHCR)* | pypdfium2 + Pillow **y** los paquetes `tesseract-ocr` + `tesseract-ocr-spa` (~110 MB; el `Dockerfile` los instala solo si `ocr` está en `EXTRAS`) | la ingesta del BOE no cambia; `--source local` falla con el paquete a instalar |
 
 Por eso la imagen lleva **`NORMARAG_REQUIRE_EXTRAS=true`**: si la configuración
 da por activa una capacidad (`RATE_LIMIT_ENABLED`, `METRICS_ENABLED`,
-`RERANK_ENABLED`, el backend de embeddings) y su grupo no está instalado, la
-API **no arranca** y el mensaje lista lo que falta. Con `OCR_ENABLED` el que no
+`RERANK_ENABLED`, el backend de embeddings, `RAW_STORE_BACKEND=s3`) y su grupo
+no está instalado, la API **no arranca** y el mensaje lista lo que falta. Con `OCR_ENABLED` el que no
 arranca es el **worker**, que es quien reconoce documentos, y comprueba además
 el binario y sus idiomas (`tesseract --list-langs`); la API no lo exige. En
 desarrollo (`false`) se conserva la degradación elegante. Para una imagen con
-OCR: `IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr` en el `.env` (o el mismo
-valor en `--build-arg EXTRAS=...`; los espacios entre grupos se toleran) y
+OCR: `IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,ocr` en el `.env` (o el
+mismo valor en `--build-arg EXTRAS=...`; los espacios entre grupos se toleran) y
 `NORMARAG_OCR_ENABLED=true`, que compose pasa a los contenedores (no leen el
 `.env` del host). `docker compose exec worker python scripts/ocr_smoke.py`
 comprueba la imagen con el binario de verdad.

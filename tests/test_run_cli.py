@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from qdrant_client import QdrantClient, models
@@ -135,13 +136,40 @@ def test_un_path_que_no_sirve_es_un_error_de_uso_en_una_linea(
 # --- --renumber-order: mantenimiento del índice -----------------------------------
 
 
+class _ClienteConIndices(QdrantClient):
+    """Qdrant en memoria que simula los índices de payload que ese modo no tiene.
+
+    ``create_payload_index`` solo los anota y ``get_collection`` los lista en
+    ``payload_schema``, como haría un servidor: lo justo para ver qué índice pide
+    el CLI y qué informa después.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(":memory:")
+        self.indices: list[tuple[str, Any]] = []
+
+    def create_payload_index(self, collection_name: str, field_name: str, **kwargs: Any) -> Any:
+        self.indices.append((field_name, kwargs.get("field_schema")))
+        return models.UpdateResult(operation_id=0, status=models.UpdateStatus.COMPLETED)
+
+    def get_collection(self, collection_name: str, **kwargs: Any) -> Any:
+        info = super().get_collection(collection_name, **kwargs)
+        esquema = {
+            campo: models.PayloadIndexInfo(data_type=tipo, points=0) for campo, tipo in self.indices
+        }
+        return info.model_copy(update={"payload_schema": esquema})
+
+
 def _coleccion(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ordenes: list[int]
-) -> tuple[QdrantClient, list[str]]:
-    """Qdrant en memoria con un documento ``DOC`` de esos ``orden``, detrás del CLI."""
+) -> tuple[_ClienteConIndices, list[str]]:
+    """Qdrant en memoria con un documento ``DOC`` de esos ``orden``, detrás del CLI.
+
+    Sin índice de payload de ``orden``: una colección de antes de que existiera.
+    """
     monkeypatch.chdir(tmp_path)  # sin un .env del desarrollador
     monkeypatch.setenv("NORMARAG_QDRANT_COLLECTION", "mantenimiento")
-    cliente = QdrantClient(":memory:")
+    cliente = _ClienteConIndices()
     cliente.create_collection(
         "mantenimiento",
         vectors_config={"v": models.VectorParams(size=2, distance=models.Distance.COSINE)},
@@ -181,15 +209,22 @@ def test_renumber_order_es_en_seco_salvo_con_apply(
         "points_changed": 2,
         "changes": {"DOC": 2},
         "missing_ids": [],
+        "orden_index": "missing",
     }
     assert _ordenes(cliente, ids) == [0, 2, 5], "en seco no se escribe nada"
+    assert cliente.indices == [], "en seco tampoco se crea el índice"
 
     assert run.main(["--renumber-order", "--apply", "--doc-id", "DOC"]) == 0
-    assert json.loads(capsys.readouterr().out)["dry_run"] is False
+    informe = json.loads(capsys.readouterr().out)
+    assert (informe["dry_run"], informe["orden_index"]) == (False, "created")
     assert _ordenes(cliente, ids) == [0, 1, 2]
+    # El índice que crea la ingesta, con su misma definición (entero).
+    assert cliente.indices == [("orden", models.PayloadSchemaType.INTEGER)]
 
     assert run.main(["--renumber-order", "--apply"]) == 0
-    assert json.loads(capsys.readouterr().out)["points_changed"] == 0, "idempotente"
+    informe = json.loads(capsys.readouterr().out)
+    assert (informe["points_changed"], informe["orden_index"]) == (0, "present"), "idempotente"
+    assert len(cliente.indices) == 1, "el índice no se vuelve a crear"
 
 
 def test_renumber_order_con_un_doc_id_que_no_esta_sale_con_1(

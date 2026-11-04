@@ -1109,17 +1109,20 @@ def _retriever_con_etapas():
         def embed_query(self, query):
             return [0.0] * 4, SimpleNamespace(indices=[1], values=[1.0])
 
+    ids = [f"{i}" * 8 + "-1111-5111-8111-111111111111" for i in range(len(payloads))]
+
     class Client:
         def query_points(self, **kwargs):
             puntos = [
-                SimpleNamespace(id=f"{i}" * 8 + "-1111-5111-8111-111111111111",
-                                score=0.5 - i / 10, payload=p)
-                for i, p in enumerate(payloads)
+                SimpleNamespace(id=pid, score=0.5 - i / 10, payload=p)
+                for i, (pid, p) in enumerate(zip(ids, payloads, strict=True))
             ]
             return SimpleNamespace(points=puntos)
 
         def scroll(self, **kwargs):
-            return [SimpleNamespace(payload=p) for p in payloads], None
+            # Como los puntos de Qdrant: con su id, que es parte de la clave de orden.
+            hermanos = zip(ids, payloads, strict=True)
+            return [SimpleNamespace(id=pid, payload=p) for pid, p in hermanos], None
 
     class Reranker:
         def rerank(self, query, chunks, top_k):
@@ -1289,7 +1292,13 @@ def test_en_debug_el_sdk_de_openai_no_escribe_el_prompt(logs: InMemoryLogExporte
         cliente.close()
 
     assert completado.choices[0].message.content == "ok"
-    assert CONSULTA in testigo.text(), "sin la política, el SDK escribe el prompt en DEBUG"
+    # La premisa, para que el test no sea vacuo: sin la política, el SDK escribe
+    # en DEBUG. Hasta openai 2.x, con el cuerpo de la petición (el prompt:
+    # consulta y fragmentos); openai 3 (que litellm >= 1.108 ya instala) escribe
+    # la petición sin su cuerpo. En los dos casos, nada de eso llega al log.
+    assert "openai._base_client" in testigo.text(), "sin la política, el SDK escribe en DEBUG"
+    if CONSULTA not in testigo.text():
+        assert int(openai.__version__.split(".")[0]) >= 3, "openai 2.x escribe el prompt"
     texto = logs.text()
     for prohibido in PROHIBIDO:
         assert prohibido not in texto, f"{prohibido!r} en los logs"
