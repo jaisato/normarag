@@ -61,7 +61,7 @@ jobs:
           # Dockerfile; explícito aquí para que un cambio se vea en el diff).
           # Solo embed-cpu dejaba la API sin cuota, sin /metrics y sin reranker.
           build-args: |
-            EXTRAS=embed-cpu,ratelimit,obs,rerank
+            EXTRAS=embed-cpu,ratelimit,obs,rerank,s3
           tags: |
             ${{ env.IMAGE }}:${{ github.ref_name }}
             ${{ env.IMAGE }}:latest

@@ -175,7 +175,7 @@ jobs:
           # Dockerfile tiene que tolerarlo (con "rerank, ocr" el case del
           # apt-get no casaba y la imagen salía sin tesseract).
           build-args: |
-            EXTRAS=embed-cpu,ratelimit,obs,rerank, ocr
+            EXTRAS=embed-cpu,ratelimit,obs,rerank,s3, ocr
           # Caché propia: la del build por defecto es otra variante y se
           # pisarían en cada ejecución.
           cache-from: type=gha,scope=docker-ocr
