@@ -68,10 +68,12 @@ Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
   `EXTRAS` por defecto de la imagen (`Dockerfile`, `IMAGE_EXTRAS` en
   `compose.yaml`): boto3 ya estaba en ella como dependencia de litellm, y una
   dependencia de la imagen se declara; `api/extras.py` lo exige con
-  `NORMARAG_RAW_STORE_BACKEND=s3`, como al resto de grupos. **Pendiente**:
-  añadir `s3` al `build-args` de `docker.yml` (la imagen de GHCR) y retirar
-  los alias `NORMARAG_MINIO_*`, `minio` y `MinioRawStore` en una versión
-  posterior, cuando ningún despliegue avise.
+  `NORMARAG_RAW_STORE_BACKEND=s3`, como al resto de grupos. **Hecho el
+  2026-11-04**: `s3` también en el `build-args` de `docker.yml` (la imagen de
+  GHCR) y en la imagen con OCR de `ci.yml`, los dos sitios donde los workflows
+  fijan el `EXTRAS` explícitamente. **Pendiente**: retirar los alias
+  `NORMARAG_MINIO_*`, `minio` y `MinioRawStore` en una versión posterior,
+  cuando ningún despliegue avise.
 - Las variables de compose pasan a `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY`
   (las que genera `make secrets`), con `MINIO_ROOT_USER` y
   `MINIO_ROOT_PASSWORD` como respaldo: un `.env` anterior sigue valiendo (el

@@ -1,8 +1,10 @@
-# Avisos de pip-audit triados. El CI (job eval-smoke de ci.yml) audita el
-# entorno de `pip install -e ".[dev]"` y deja aparte estos identificadores: un
-# aviso por línea, con su GHSA y su CVE y, tras «#», a qué afecta. Ningún otro
-# aviso se silencia, y si uno de estos deja de aparecer (la versión instalada ya
-# lo corrige), el CI lo marca con un ::warning:: para quitarlo de aquí.
+# Avisos de pip-audit triados. El CI (job de auditoría del reutilizable
+# python-ci, que recibe este fichero por pip-audit-ignore-file en ci.yml) audita
+# el entorno de `pip install -e ".[dev]"` y deja aparte estos identificadores:
+# un aviso por línea, con su GHSA y su CVE y, tras «#», a qué afecta. Ningún
+# otro aviso se silencia, y si uno de estos deja de aparecer (la versión
+# instalada ya lo corrige), el CI lo marca con un ::warning:: sobre su línea
+# para quitarlo de aquí.
 #
 # filelock 3.32.7: 13 avisos, corregidos en 4.2.1 (uno ya en 4.0.9). Triados el
 # 2026-11-03.
