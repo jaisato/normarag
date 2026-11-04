@@ -10,12 +10,14 @@ from __future__ import annotations
 import logging
 import os
 import warnings
+from collections.abc import Collection, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, SettingsConfigDict
+from pydantic_settings.sources import ENV_FILE_SENTINEL
 
 logger = logging.getLogger("normarag.config")
 
@@ -52,7 +54,16 @@ def _log_deprecation(message: str) -> None:
         logger.warning(message)
 
 
-def _log_s3_env_conflicts() -> None:
+def _s3_variable_pairs() -> list[tuple[str, str]]:
+    """(``NORMARAG_S3_*``, ``NORMARAG_MINIO_*``) de cada ajuste renombrado."""
+    pares = []
+    for nuevo_campo in RENAMED_S3_SETTINGS.values():
+        sufijo = nuevo_campo.removeprefix("s3_").upper()
+        pares.append((f"NORMARAG_S3_{sufijo}", f"NORMARAG_MINIO_{sufijo}"))
+    return pares
+
+
+def _log_s3_env_conflicts(entorno: Mapping[str, str]) -> None:
     """Avisa si una ``NORMARAG_MINIO_*`` del entorno choca con su ``NORMARAG_S3_*``.
 
     Con las dos en el entorno manda la nueva, y la antigua se ignora sin error.
@@ -61,10 +72,7 @@ def _log_s3_env_conflicts() -> None:
     compose ya pasa las ``NORMARAG_S3_*``. El aviso nombra las variables, nunca
     sus valores (una es la clave secreta).
     """
-    entorno = {nombre.upper(): valor for nombre, valor in os.environ.items()}
-    for nuevo_campo in RENAMED_S3_SETTINGS.values():
-        sufijo = nuevo_campo.removeprefix("s3_").upper()
-        nueva, antigua = f"NORMARAG_S3_{sufijo}", f"NORMARAG_MINIO_{sufijo}"
+    for nueva, antigua in _s3_variable_pairs():
         if nueva in entorno and antigua in entorno and entorno[nueva] != entorno[antigua]:
             _log_deprecation(
                 f"{antigua} y {nueva} tienen valores distintos en el entorno: se usa "
@@ -72,6 +80,47 @@ def _log_s3_env_conflicts() -> None:
                 f"compose.override.yaml o de un `docker compose run -e`, renómbrala a "
                 f"{nueva} (compose ya pasa las NORMARAG_S3_*)."
             )
+
+
+def _log_s3_legacy_names(entorno: Collection[str], fichero: Collection[str]) -> None:
+    """Avisa de cada ``NORMARAG_MINIO_*`` en uso sin su ``NORMARAG_S3_*``.
+
+    Es el aviso que permitirá retirar los alias algún día: sin él, un
+    despliegue podía seguir con los nombres de antes sin enterarse. Se avisa
+    cuando la antigua es la que manda: está en el entorno sin la nueva (el
+    entorno pesa más que el ``.env``, esté donde esté la nueva), o está en el
+    ``.env`` y la nueva no está ni ahí ni en el entorno. Con las dos en la
+    misma fuente manda la nueva, así que no hay nada que avisar (y, si
+    difieren en el entorno, ya lo dice :func:`_log_s3_env_conflicts`). Una vez
+    por proceso y por variable, y nunca con los valores.
+    """
+    for nueva, antigua in _s3_variable_pairs():
+        if antigua in entorno and nueva not in entorno:
+            fuente = "en el entorno"
+        elif antigua in fichero and nueva not in fichero and nueva not in entorno:
+            fuente = "en el fichero .env"
+        else:
+            continue
+        _log_deprecation(
+            f"{antigua} ({fuente}) es el nombre antiguo de {nueva}: renómbrala. De momento "
+            f"sigue valiendo como alias, pero dejará de leerse en una versión posterior."
+        )
+
+
+def _dotenv_names(
+    settings_cls: type[BaseSettings], env_file: Any, encoding: str | None
+) -> set[str]:
+    """Variables (en mayúsculas) definidas en los ``.env`` que lee ``Settings``.
+
+    Los mismos ficheros y la misma lectura que pydantic-settings
+    (:class:`DotEnvSettingsSource`): el ``env_file`` del ``model_config`` salvo
+    que ``Settings(_env_file=...)`` diga otra cosa, y ``None`` desactiva el
+    fichero. Solo los nombres: los valores no salen de aquí.
+    """
+    if env_file is None:
+        return set()
+    fuente = DotEnvSettingsSource(settings_cls, env_file=env_file, env_file_encoding=encoding)
+    return {nombre.upper() for nombre in fuente.env_vars}
 
 
 def _s3_env(suffix: str) -> AliasChoices:
@@ -113,7 +162,16 @@ class Settings(BaseSettings):
                 )
                 values.setdefault(new, values.pop(old))
         super().__init__(**values)
-        _log_s3_env_conflicts()
+        entorno = {nombre.upper(): valor for nombre, valor in os.environ.items()}
+        _log_s3_env_conflicts(entorno)
+        _log_s3_legacy_names(
+            entorno,
+            _dotenv_names(
+                type(self),
+                values.get("_env_file", ENV_FILE_SENTINEL),
+                values.get("_env_file_encoding"),
+            ),
+        )
 
     # --- API ---------------------------------------------------------------
     api_title: str = "NormaRAG API"

@@ -3,7 +3,8 @@
 El proyecto instala lo pesado en grupos opcionales y lo importa de forma
 perezosa: sin ``slowapi`` la API arranca y solo avisa por log de que no hay
 cuota; sin ``sentence-transformers`` el reranker degrada al orden de la fusión;
-sin ``prometheus-client`` los hooks de métricas son no-op. Es la degradación
+sin ``prometheus-client`` los hooks de métricas son no-op; sin ``boto3`` el
+almacén S3 de crudos falla en el primer guardado. Es la degradación
 correcta en desarrollo, y la equivocada en producción: la imagen se construyó
 durante meses solo con ``embed-cpu`` y nadie lo notó, porque cada pieza que
 faltaba se calló educadamente. El resultado fue una API pública sin limitación
@@ -66,6 +67,12 @@ def missing_extras(settings: Settings) -> list[str]:
         faltan.append("embed-cpu (fastembed) <- NORMARAG_EMBEDDING_BACKEND=fastembed")
     elif settings.embedding_backend == "bge_m3" and not _importable("FlagEmbedding"):
         faltan.append("embed-gpu (FlagEmbedding) <- NORMARAG_EMBEDDING_BACKEND=bge_m3")
+    # El almacén de crudos lo escribe el worker, pero la imagen es la misma que
+    # la de la API y compose les pasa el mismo backend: si aquí falta boto3,
+    # allí también, y mejor saberlo en el arranque que en el primer guardado.
+    # boto3 llega hoy además con litellm; el grupo "s3" lo declara a propósito.
+    if settings.raw_store_backend == "s3" and not _importable("boto3"):
+        faltan.append("s3 (boto3) <- NORMARAG_RAW_STORE_BACKEND=s3")
     return faltan
 
 
@@ -83,8 +90,8 @@ def ensure_extras(settings: Settings) -> None:
             "Faltan grupos opcionales que la configuración da por instalados "
             "(NORMARAG_REQUIRE_EXTRAS=true): "
             + "; ".join(faltan)
-            + ". Construye la imagen con EXTRAS=embed-cpu,ratelimit,obs,rerank (más otel "
-            "si activas las trazas) o desactiva la capacidad correspondiente de forma "
-            "explícita."
+            + ". Construye la imagen con EXTRAS=embed-cpu,ratelimit,obs,rerank,s3 (más "
+            "otel si activas las trazas) o desactiva la capacidad correspondiente de "
+            "forma explícita."
         )
     logger.info("Grupos opcionales exigidos por la configuración: todos presentes")

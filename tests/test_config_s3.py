@@ -117,6 +117,8 @@ def test_sin_choque_no_hay_aviso(
     avisos: set[str],
     antigua: str | None,
 ) -> None:
+    """Solo el nombre nuevo, o los dos con el mismo valor: ni choque ni alias en uso
+    (con las dos definidas manda la nueva, así que la antigua no es la que vale)."""
     valor = _valor()
     monkeypatch.setenv("NORMARAG_S3_BUCKET", valor)
     if antigua:
@@ -124,6 +126,129 @@ def test_sin_choque_no_hay_aviso(
     with caplog.at_level(logging.WARNING, logger="normarag.config"):
         Settings(_env_file=None)
     assert not caplog.records
+
+
+# --- Aviso al usar solo los nombres antiguos ------------------------------------
+def _avisos(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "normarag.config"]
+
+
+def test_solo_el_nombre_antiguo_en_el_entorno_avisa_una_vez(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, avisos: set[str]
+) -> None:
+    """Un despliegue que sigue con NORMARAG_MINIO_* funciona, pero el log lo dice:
+    una vez por proceso y por variable, con la antigua y la nueva, nunca el valor."""
+    bucket, secreto = _valor(), _valor()
+    monkeypatch.setenv("NORMARAG_MINIO_BUCKET", bucket)
+    monkeypatch.setenv("NORMARAG_MINIO_SECRET_KEY", secreto)
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        settings = Settings(_env_file=None)
+        Settings(_env_file=None)  # el segundo Settings() del proceso no repite el aviso
+    assert (settings.s3_bucket, settings.s3_secret_key) == (bucket, secreto)
+    mensajes = _avisos(caplog)
+    assert len(mensajes) == 2, mensajes
+    for antigua, nueva in (
+        ("NORMARAG_MINIO_BUCKET", "NORMARAG_S3_BUCKET"),
+        ("NORMARAG_MINIO_SECRET_KEY", "NORMARAG_S3_SECRET_KEY"),
+    ):
+        [aviso] = [m for m in mensajes if m.startswith(antigua)]
+        assert f"nombre antiguo de {nueva}" in aviso and "en el entorno" in aviso
+    assert all(r.levelno == logging.WARNING for r in caplog.records)
+    texto = "\n".join(mensajes)
+    assert bucket not in texto and secreto not in texto
+
+
+def test_solo_el_nombre_antiguo_en_el_env_avisa(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, avisos: set[str]
+) -> None:
+    """Lo mismo con un .env anterior (y sin la ruta del fichero en el aviso)."""
+    secreto = _valor()
+    env = tmp_path / ".env"
+    env.write_text(f"normarag_minio_secret_key={secreto}\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        settings = Settings(_env_file=env)
+    assert settings.s3_secret_key == secreto
+    [aviso] = _avisos(caplog)
+    assert aviso.startswith("NORMARAG_MINIO_SECRET_KEY (en el fichero .env)")
+    assert "nombre antiguo de NORMARAG_S3_SECRET_KEY" in aviso
+    assert secreto not in aviso and str(tmp_path) not in aviso
+
+
+@pytest.mark.parametrize("fuente", ["entorno", "env"])
+def test_solo_el_nombre_nuevo_no_avisa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    avisos: set[str], fuente: str,
+) -> None:
+    valor = _valor()
+    env: Path | None = None
+    if fuente == "entorno":
+        monkeypatch.setenv("NORMARAG_S3_BUCKET", valor)
+    else:
+        env = tmp_path / ".env"
+        env.write_text(f"NORMARAG_S3_BUCKET={valor}\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        assert Settings(_env_file=env).s3_bucket == valor
+    assert not caplog.records
+
+
+def test_con_los_dos_nombres_distintos_solo_avisa_el_choque(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, avisos: set[str]
+) -> None:
+    """Con las dos en el entorno manda la nueva: el aviso es el del choque, no el de
+    alias en uso (iguales, ninguno: test_sin_choque_no_hay_aviso)."""
+    monkeypatch.setenv("NORMARAG_S3_BUCKET", _valor())
+    monkeypatch.setenv("NORMARAG_MINIO_BUCKET", _valor())
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        Settings(_env_file=None)
+    [aviso] = _avisos(caplog)
+    assert aviso.startswith("NORMARAG_MINIO_BUCKET y NORMARAG_S3_BUCKET tienen valores distintos")
+
+
+def test_la_antigua_en_el_env_con_la_nueva_en_el_entorno_no_avisa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    avisos: set[str],
+) -> None:
+    """La línea antigua del .env no manda (el entorno pesa más): nada que avisar."""
+    del_entorno = _valor()
+    env = tmp_path / ".env"
+    env.write_text(f"NORMARAG_MINIO_BUCKET={_valor()}\n", encoding="utf-8")
+    monkeypatch.setenv("NORMARAG_S3_BUCKET", del_entorno)
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        assert Settings(_env_file=env).s3_bucket == del_entorno
+    assert not caplog.records
+
+
+def test_la_antigua_en_el_entorno_con_la_nueva_solo_en_el_env_avisa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    avisos: set[str],
+) -> None:
+    """Al revés sí: la antigua del entorno es la que vale, aunque el .env ya use la nueva."""
+    del_entorno = _valor()
+    env = tmp_path / ".env"
+    env.write_text(f"NORMARAG_S3_BUCKET={_valor()}\n", encoding="utf-8")
+    monkeypatch.setenv("NORMARAG_MINIO_BUCKET", del_entorno)
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        assert Settings(_env_file=env).s3_bucket == del_entorno
+    [aviso] = _avisos(caplog)
+    assert aviso.startswith("NORMARAG_MINIO_BUCKET (en el entorno)")
+
+
+def test_sin_fichero_env_no_se_lee_ninguno(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    avisos: set[str],
+) -> None:
+    """``_env_file=None`` desactiva el fichero también para el aviso: un .env con los
+    nombres antiguos en el directorio de trabajo ni se lee ni se avisa."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(f"NORMARAG_MINIO_BUCKET={_valor()}\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        assert Settings(_env_file=None).s3_bucket == DEFECTOS["s3_bucket"]
+    assert not caplog.records
+    # Y por defecto (sin _env_file) se lee el .env del directorio, como siempre.
+    with caplog.at_level(logging.WARNING, logger="normarag.config"):
+        assert Settings().s3_bucket != DEFECTOS["s3_bucket"]
+    [aviso] = _avisos(caplog)
+    assert aviso.startswith("NORMARAG_MINIO_BUCKET (en el fichero .env)")
 
 
 # --- Fichero .env ---------------------------------------------------------------

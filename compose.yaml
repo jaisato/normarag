@@ -167,9 +167,11 @@ services:
         # Grupos opcionales de la imagen compartida por api, worker y scheduler.
         # El conjunto de producción completo: con solo embed-cpu la API quedaba
         # sin cuota, sin /metrics y sin reranker, y cada ausencia se callaba
-        # (api/extras.py lo convierte ahora en un fallo de arranque). embed-gpu
-        # sigue fuera: onnxruntime y torch a la vez son varios GB para usar uno.
-        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
+        # (api/extras.py lo convierte ahora en un fallo de arranque). s3 es el
+        # boto3 del almacén de crudos (NORMARAG_RAW_STORE_BACKEND=s3), declarado
+        # en vez de heredado de litellm. embed-gpu sigue fuera: onnxruntime y
+        # torch a la vez son varios GB para usar uno.
+        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank,s3}
     # La imagen que publica docker.yml. NORMARAG_IMAGE permite usar otro
     # registro o namespace (la comparten api, worker y scheduler). IMAGE_TAG es
     # la etiqueta que despliega deploy-vps.yml (la versión del tag, p. ej.
@@ -235,7 +237,7 @@ services:
         # La misma imagen que la API: comparten etiqueta, así que el worker no
         # es "más ligero" por declarar menos grupos (y la imagen se almacena
         # una sola vez en disco).
-        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
+        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank,s3}
     image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:${IMAGE_TAG:-latest}
     command: ["python", "-m", "normarag.ingestion.worker"]
     # La imagen trae un HEALTHCHECK que consulta /ready, pero el worker no
@@ -276,7 +278,7 @@ services:
         # EXTRAS distintos haría que el último build pisara la imagen de los
         # otros. El planificador solo encola, pero el peso extra es de la
         # imagen compartida, no de este servicio.
-        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank}
+        EXTRAS: ${IMAGE_EXTRAS:-embed-cpu,ratelimit,obs,rerank,s3}
     image: ${NORMARAG_IMAGE:-ghcr.io/jaisato/normarag}:${IMAGE_TAG:-latest}
     command: ["python", "-m", "normarag.ingestion.scheduler"]
     environment:

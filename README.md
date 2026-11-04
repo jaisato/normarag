@@ -211,8 +211,9 @@ Entorno de referencia (Windows + WSL2 + Docker + CUDA):
 > contenedores las `NORMARAG_MINIO_*`, la única forma de activar el backend S3
 > en el stack antes de que el backend y el bucket salieran del `.env`, ya no
 > manda: compose pasa las `NORMARAG_S3_*`, que ganan, y los crudos irían a
-> `rustfs` y a `normarag-raw`. Renombra esas variables a `NORMARAG_S3_*`; si las
-> dos difieren, la app lo avisa en el log al arrancar.
+> `rustfs` y a `normarag-raw`. Renombra esas variables a `NORMARAG_S3_*`: la app
+> avisa en el log al arrancar de cada `NORMARAG_MINIO_*` que siga en uso sin su
+> `NORMARAG_S3_*` (son alias obsoletos) y, si las dos difieren, de cuál manda.
 
 ```bash
 # 1. Clonar y generar credenciales
@@ -245,7 +246,7 @@ docker compose exec api python -m normarag.ingestion.run --date 2026-07-30 --sou
 #     "Ingesta local y OCR". Necesita una imagen construida con el grupo "ocr"
 #     (pypdfium2 lee los PDF; tesseract reconoce los escaneos): la imagen por
 #     defecto y la de GHCR no lo llevan. Añade al .env
-#         IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr
+#         IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,ocr
 #         NORMARAG_OCR_ENABLED=true          # OCR de escaneos e imágenes
 #     y reconstruye (api, worker y scheduler comparten imagen):
 docker compose up -d --build
@@ -598,7 +599,7 @@ el CLI aplican la misma política a sus logs):
 
 ```bash
 # .env (compose pasa estas variables a la API); reconstruye la imagen con "otel"
-IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,otel
+IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,otel
 NORMARAG_TRACING_ENABLED=true
 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318   # OTLP/HTTP: Collector, Jaeger, Tempo, Langfuse...
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20...     # si el destino pide credenciales
@@ -729,8 +730,8 @@ Variables de entorno (prefijo `NORMARAG_`; completas y comentadas en
 | `NORMARAG_POSTGRES_DSN` | `sqlite:///data/normarag.db` | DSN SQLAlchemy del registro de ingesta |
 | `NORMARAG_REDIS_URL` | `redis://localhost:6379/0` | Cola RQ para ingesta en segundo plano |
 | `NORMARAG_INGEST_FAILURE_TTL_SECONDS` | `86400` | Segundos que RQ conserva en Redis un job de ingesta fallido, con sus argumentos (RQ, por defecto, un año) |
-| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `s3`, cualquier S3 compatible (grupo `s3`); `minio`, su nombre anterior, vale `s3` con un aviso en el log |
-| `NORMARAG_S3_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `S3_ACCESS_KEY`, `S3_SECRET_KEY` y `S3_BUCKET`, este por defecto `normarag-raw`). Las `NORMARAG_MINIO_*` de antes siguen valiendo; si están las dos en la misma fuente, manda la nueva, y el entorno pesa más que el `.env` |
+| `NORMARAG_RAW_STORE_BACKEND` | `local` | Almacén de crudos: `local` (`data/raw`) o `s3`, cualquier S3 compatible (grupo `s3`, en la imagen por defecto); `minio`, su nombre anterior, vale `s3` con un aviso en el log |
+| `NORMARAG_S3_ENDPOINT` | `http://localhost:9000` | Endpoint del S3 de los crudos, RustFS en el stack (con `S3_ACCESS_KEY`, `S3_SECRET_KEY` y `S3_BUCKET`, este por defecto `normarag-raw`). Las `NORMARAG_MINIO_*` de antes son **alias obsoletos**: siguen valiendo, pero el log avisa una vez por proceso (sin valores) de cada una que se use sin su `NORMARAG_S3_*`, en el entorno o en el `.env`, y dejarán de leerse en una versión posterior. Si están las dos en la misma fuente, manda la nueva, y el entorno pesa más que el `.env` |
 | `NORMARAG_QDRANT_URL` | `http://localhost:6333` | URL de Qdrant |
 | `NORMARAG_QDRANT_API_KEY` | *(vacía)* | API key (solo Qdrant Cloud) |
 | `NORMARAG_QDRANT_COLLECTION` | `normativa` | Nombre de la colección |
@@ -1008,7 +1009,7 @@ marcha:
 ```bash
 # Con el repositorio en la versión desplegada (en el VPS o en otra máquina):
 git checkout v1.2.0
-docker build --build-arg EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr \
+docker build --build-arg EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,ocr \
   -t ghcr.io/jaisato/normarag:v1.2.0-ocr .
 # (si se construyó fuera: docker save ghcr.io/jaisato/normarag:v1.2.0-ocr | ssh vps docker load)
 
@@ -1028,10 +1029,11 @@ variante en la release y desplegarla en lugar de la estándar.
 
 ### Extras de la imagen y cabeceras de proxy
 
-La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank`** (valor
-por defecto del `Dockerfile`, de `IMAGE_EXTRAS` en `compose.yaml` y del
-`build-args` de `docker.yml`). Durante meses se construyó solo con `embed-cpu`
-y nadie lo notó, porque cada grupo ausente degrada en silencio:
+La imagen se construye con **`EXTRAS=embed-cpu,ratelimit,obs,rerank,s3`**
+(valor por defecto del `Dockerfile` y de `IMAGE_EXTRAS` en `compose.yaml`;
+`docker.yml` pasa su propia lista en `build-args`). Durante meses se construyó
+solo con `embed-cpu` y nadie lo notó, porque cada grupo ausente degrada en
+silencio:
 
 | Grupo | Aporta | Sin él |
 |---|---|---|
@@ -1040,17 +1042,18 @@ y nadie lo notó, porque cada grupo ausente degrada en silencio:
 | `obs` | `prometheus-client` | sin `/metrics` |
 | `otel` *(no incluido por defecto)* | `opentelemetry-sdk` + exportador OTLP/HTTP | sin trazas; con `NORMARAG_TRACING_ENABLED=true`, la API no arranca |
 | `rerank` | `sentence-transformers` | orden RRF y, con `MIN_SCORE_THRESHOLD_RRF=0.0`, **sin abstención**: toda consulta llega al LLM |
+| `s3` | `boto3` | con `NORMARAG_RAW_STORE_BACKEND=s3`, el worker falla en el primer guardado de un crudo (hoy boto3 llega también con litellm; el grupo lo declara como dependencia propia de la imagen, no heredada) |
 | `ocr` *(no incluido por defecto ni en la imagen de GHCR)* | pypdfium2 + Pillow **y** los paquetes `tesseract-ocr` + `tesseract-ocr-spa` (~110 MB; el `Dockerfile` los instala solo si `ocr` está en `EXTRAS`) | la ingesta del BOE no cambia; `--source local` falla con el paquete a instalar |
 
 Por eso la imagen lleva **`NORMARAG_REQUIRE_EXTRAS=true`**: si la configuración
 da por activa una capacidad (`RATE_LIMIT_ENABLED`, `METRICS_ENABLED`,
-`RERANK_ENABLED`, el backend de embeddings) y su grupo no está instalado, la
-API **no arranca** y el mensaje lista lo que falta. Con `OCR_ENABLED` el que no
+`RERANK_ENABLED`, el backend de embeddings, `RAW_STORE_BACKEND=s3`) y su grupo
+no está instalado, la API **no arranca** y el mensaje lista lo que falta. Con `OCR_ENABLED` el que no
 arranca es el **worker**, que es quien reconoce documentos, y comprueba además
 el binario y sus idiomas (`tesseract --list-langs`); la API no lo exige. En
 desarrollo (`false`) se conserva la degradación elegante. Para una imagen con
-OCR: `IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,ocr` en el `.env` (o el mismo
-valor en `--build-arg EXTRAS=...`; los espacios entre grupos se toleran) y
+OCR: `IMAGE_EXTRAS=embed-cpu,ratelimit,obs,rerank,s3,ocr` en el `.env` (o el
+mismo valor en `--build-arg EXTRAS=...`; los espacios entre grupos se toleran) y
 `NORMARAG_OCR_ENABLED=true`, que compose pasa a los contenedores (no leen el
 `.env` del host). `docker compose exec worker python scripts/ocr_smoke.py`
 comprueba la imagen con el binario de verdad.
