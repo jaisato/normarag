@@ -4,7 +4,9 @@
 # Stage builder: instala el paquete y sus dependencias en un prefix aislado.
 # Stage runtime: imagen slim con solo lo necesario para ejecutar.
 # ARG EXTRAS elige los grupos opcionales. Por defecto, el conjunto de
-# producción: embeddings CPU + limitación de tasa + métricas + reranker. Durante
+# producción: embeddings CPU + limitación de tasa + métricas + reranker + boto3
+# para el almacén S3 de crudos (grupo s3: llegaba ya como dependencia de
+# litellm, pero una dependencia de la imagen se declara, no se hereda). Durante
 # meses la imagen se construyó solo con embed-cpu y cada pieza ausente calló
 # educadamente (ver api/extras.py): API pública sin cuota, sin /metrics y sin
 # la abstención calibrada del reranker. La UI Gradio se construye con EXTRAS=ui.
@@ -13,7 +15,7 @@
 FROM python:3.12-slim AS builder
 
 WORKDIR /build
-ARG EXTRAS="embed-cpu,ratelimit,obs,rerank"
+ARG EXTRAS="embed-cpu,ratelimit,obs,rerank,s3"
 # El grupo rerank arrastra torch. Desde PyPI llega la variante con CUDA y sus
 # librerías nvidia (varios GB) que una API en CPU nunca usa; con el índice de
 # PyTorch para CPU como índice extra, pip elige la variante "+cpu" del mismo
@@ -58,7 +60,7 @@ LABEL org.opencontainers.image.source="https://github.com/jaisato/normarag" \
 
 # Mismo ARG que en el builder (un ARG no cruza etapas): decide si se instala
 # el binario de Tesseract.
-ARG EXTRAS="embed-cpu,ratelimit,obs,rerank"
+ARG EXTRAS="embed-cpu,ratelimit,obs,rerank,s3"
 
 # curl para el HEALTHCHECK. Tesseract (motor OCR de la ingesta local, con el
 # idioma español; tesseract-ocr trae además eng y osd como dependencias) solo

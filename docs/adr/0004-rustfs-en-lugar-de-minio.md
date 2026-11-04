@@ -60,6 +60,18 @@ Usar **RustFS** (`rustfs/rustfs:1.0.4`, Apache-2.0) como servicio `rustfs`:
   backend (`local` si no se define) y el bucket (`NORMARAG_S3_BUCKET`, o
   `NORMARAG_MINIO_BUCKET` si falta); antes no les llegaba ninguno de los dos y
   el backend S3 no se podía activar en el stack sin tocar `compose.yaml`.
+  **Seguimiento (2026-11-04)**: la app avisa en el log, una vez por proceso y
+  sin valores, de cada `NORMARAG_MINIO_*` que se use sin su `NORMARAG_S3_*`
+  (en el entorno, o en el `.env` sin la nueva en ningún sitio); hasta
+  entonces nada avisaba cuando solo se usaban los nombres antiguos y los alias
+  no se podían retirar con garantías. El grupo `s3` (boto3) entra en el
+  `EXTRAS` por defecto de la imagen (`Dockerfile`, `IMAGE_EXTRAS` en
+  `compose.yaml`): boto3 ya estaba en ella como dependencia de litellm, y una
+  dependencia de la imagen se declara; `api/extras.py` lo exige con
+  `NORMARAG_RAW_STORE_BACKEND=s3`, como al resto de grupos. **Pendiente**:
+  añadir `s3` al `build-args` de `docker.yml` (la imagen de GHCR) y retirar
+  los alias `NORMARAG_MINIO_*`, `minio` y `MinioRawStore` en una versión
+  posterior, cuando ningún despliegue avise.
 - Las variables de compose pasan a `RUSTFS_ACCESS_KEY` y `RUSTFS_SECRET_KEY`
   (las que genera `make secrets`), con `MINIO_ROOT_USER` y
   `MINIO_ROOT_PASSWORD` como respaldo: un `.env` anterior sigue valiendo (el

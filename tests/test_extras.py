@@ -81,6 +81,32 @@ def test_las_trazas_exigen_el_grupo_otel(monkeypatch: pytest.MonkeyPatch) -> Non
     assert extras.missing_extras(_settings(tracing_enabled=True)) == []
 
 
+def test_el_almacen_s3_exige_el_grupo_s3(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Con el almacén local no se exige nada; con ``s3`` (o ``minio``, su nombre
+    anterior), boto3. La imagen lo lleva por el grupo ``s3`` de su EXTRAS por
+    defecto, no por ser una dependencia de litellm."""
+    _instalados(monkeypatch, *_TODOS)
+    assert extras.missing_extras(_settings()) == []
+    falta = "s3 (boto3) <- NORMARAG_RAW_STORE_BACKEND=s3"
+    assert extras.missing_extras(_settings(raw_store_backend="s3")) == [falta]
+    with caplog.at_level("WARNING", logger="normarag.config"):  # el aviso de "minio"
+        assert extras.missing_extras(_settings(raw_store_backend="minio")) == [falta]
+    _instalados(monkeypatch, *_TODOS, "boto3")
+    assert extras.missing_extras(_settings(raw_store_backend="s3")) == []
+
+
+def test_con_require_extras_el_backend_s3_sin_boto3_no_arranca(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """La misma imagen sirve a la API y al worker: mejor saberlo en el arranque de
+    la API que en el primer crudo que el worker no puede guardar."""
+    _instalados(monkeypatch, "fastembed", "prometheus_client", "sentence_transformers", "slowapi")
+    with pytest.raises(RuntimeError, match=r"s3 \(boto3\) <- NORMARAG_RAW_STORE_BACKEND=s3"):
+        create_app(_settings(require_extras=True, raw_store_backend="s3", rate_limit_enabled=False))
+
+
 def test_la_api_no_exige_el_ocr_aunque_este_activo(monkeypatch: pytest.MonkeyPatch) -> None:
     """La API no reconoce documentos: sin pypdfium2 ni tesseract arranca igual.
 
@@ -122,7 +148,7 @@ def test_con_require_extras_la_app_no_arranca_si_falta_un_grupo(
         create_app(_settings(require_extras=True))
     mensaje = str(excinfo.value)
     assert "ratelimit (slowapi)" in mensaje
-    assert "EXTRAS=embed-cpu,ratelimit,obs,rerank" in mensaje
+    assert "EXTRAS=embed-cpu,ratelimit,obs,rerank,s3" in mensaje
 
 
 def test_con_require_extras_y_todo_instalado_arranca(monkeypatch: pytest.MonkeyPatch) -> None:

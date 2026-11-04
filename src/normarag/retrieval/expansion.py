@@ -21,14 +21,18 @@ from typing import Any
 
 from normarag import privacy
 from normarag.config import Settings
+from normarag.indexing.orden import clave_de_orden
 from normarag.retrieval.hybrid import RetrievedChunk
 
 logger = logging.getLogger("normarag.retrieval.expansion")
 
+#: Un fragmento de un artículo tal como lo trae la consulta: id del punto y payload.
+_Hermano = tuple[str, dict[str, Any]]
+
 
 def _fetch_siblings(
     client: Any, collection: str, parent_ids: list[str], limit: int
-) -> dict[str, list[dict[str, Any]]] | None:
+) -> dict[str, list[_Hermano]] | None:
     """Trae todos los fragmentos de los artículos indicados, en una sola consulta.
 
     Devuelve ``None`` si la consulta se cortó en ``limit``: el ``scroll`` recorre
@@ -36,6 +40,9 @@ def _fetch_siblings(
     a cualquier artículo con un subconjunto arbitrario de sus fragmentos, y
     "recomponerlo" con ellos sustituía el fragmento recuperado por otros apartados
     del mismo artículo sin él.
+
+    Cada fragmento va con el id de su punto: es el último desempate de la clave
+    con la que se ordenan (:func:`clave_de_orden`).
     """
     from qdrant_client import models
 
@@ -53,21 +60,30 @@ def _fetch_siblings(
     )
     if siguiente is not None:
         return None
-    por_padre: dict[str, list[dict[str, Any]]] = {}
+    por_padre: dict[str, list[_Hermano]] = {}
     for punto in puntos:
         payload = dict(punto.payload or {})
         parent_id = str(payload.get("parent_id", ""))
         if parent_id:
-            por_padre.setdefault(parent_id, []).append(payload)
+            por_padre.setdefault(parent_id, []).append((str(punto.id), payload))
     return por_padre
 
 
-def _merge_siblings(payloads: list[dict[str, Any]]) -> str:
-    """Recompone el texto del artículo a partir de sus fragmentos, en orden."""
-    ordenados = sorted(payloads, key=lambda p: int(p.get("orden", 0)))
+def _merge_siblings(hermanos: list[_Hermano]) -> str:
+    """Recompone el texto del artículo a partir de sus fragmentos, en orden.
+
+    El orden es el del documento en ``GET /documents/{doc_id}``
+    (:func:`clave_de_orden`: ``orden``, ``parent_id`` e id del punto, con los
+    ``orden`` ausentes o no numéricos al final), así que el artículo que recibe
+    el LLM y el que pagina la API coinciden por construcción. Antes se ordenaba
+    con ``int(p.get("orden", 0))``: un fragmento sin ``orden`` se ponía el
+    primero y uno con un ``orden`` no numérico levantaba un ``ValueError``
+    fuera del ``try`` de la consulta, que convertía ``/ask`` en un 500.
+    """
+    ordenados = sorted(hermanos, key=lambda hermano: clave_de_orden(hermano[1], hermano[0]))
     vistos: set[str] = set()
     partes: list[str] = []
-    for payload in ordenados:
+    for _, payload in ordenados:
         texto = str(payload.get("texto", "")).strip()
         # Un mismo fragmento puede aparecer repetido si el índice trae residuos:
         # deduplicar evita entregar el mismo párrafo dos veces al LLM.

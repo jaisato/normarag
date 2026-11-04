@@ -315,7 +315,9 @@ def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
 
 # --- Configuración -------------------------------------------------------------
 #: Bibliotecas que, por debajo de WARNING, escriben lo que envían o adónde:
-#: httpx y httpcore (la URL de cada petición, con su query); LiteLLM y los SDK
+#: httpx y httpcore (la URL de cada petición, con su query), también en su
+#: segunda versión mayor, que se distribuye como ``httpx2`` y ``httpcore2`` con
+#: loggers de ese nombre y es la pila HTTP del SDK de OpenAI 3; LiteLLM y los SDK
 #: de OpenAI y Anthropic (en DEBUG, el cuerpo de cada petición al proveedor: el
 #: prompt, con la consulta y los fragmentos), y botocore, boto3, s3transfer y
 #: urllib3 (la clave de cada objeto del almacén de crudos, que en la ingesta
@@ -327,6 +329,8 @@ def trace_event(kind: str, payload: dict[str, Any] | None = None) -> None:
 _QUIET_LOGGERS = (
     "httpx",
     "httpcore",
+    "httpx2",
+    "httpcore2",
     "LiteLLM",
     "LiteLLM Router",
     "LiteLLM Proxy",

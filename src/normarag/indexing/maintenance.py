@@ -13,6 +13,14 @@ reescribe la clave ``orden`` de los puntos que la tienen mal.
 CLI: ``python -m normarag.ingestion.run --renumber-order [--doc-id ID]... [--apply]``
 (en seco salvo con ``--apply``).
 
+Con ``--apply`` asegura además el índice de payload de ``orden`` (entero, el
+que define ``indexing.collection.PAYLOAD_INDEXES``): una colección creada
+antes de que existiera no lo recibía hasta la siguiente ingesta
+(``ensure_collection``), y la paginación por rangos de ``orden`` lo aprovecha.
+Se crea al terminar de renumerar, ya sobre los enteros. En seco solo se
+comprueba, y el informe lo dice (``orden_index``: ``present``, ``missing`` o
+``created``).
+
 No conviene lanzarla mientras se ingiere el mismo documento: la ingesta escribe
 su propio ``orden`` y el de la renumeración sale de lo leído antes, así que el
 documento podría quedar con una mezcla de los dos. Si coinciden, se arregla
@@ -24,12 +32,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from qdrant_client import models
 
 from normarag import privacy
-from normarag.retrieval.hybrid import clave_de_orden
+from normarag.indexing.collection import ensure_payload_indexes, payload_index_exists
+from normarag.indexing.orden import clave_de_orden
 
 logger = logging.getLogger("normarag.indexing.maintenance")
 
@@ -38,6 +47,11 @@ logger = logging.getLogger("normarag.indexing.maintenance")
 LOTE_LECTURA = 1000
 #: Operaciones ``set_payload`` por petición ``batch_update_points``.
 LOTE_ESCRITURA = 500
+
+#: Estado del índice de payload de ``orden`` en el informe: lo tenía la
+#: colección (``present``), le falta (``missing``; en seco, ``--apply`` lo
+#: crearía) o lo ha creado esta pasada (``created``).
+OrdenIndex = Literal["present", "missing", "created"]
 
 
 @dataclass(slots=True)
@@ -56,6 +70,8 @@ class RenumberReport:
     changes: dict[str, int] = field(default_factory=dict)
     #: Documentos pedidos (``--doc-id``) sin ningún punto en la colección.
     missing_ids: list[str] = field(default_factory=list)
+    #: El índice de payload de ``orden`` (ver :data:`OrdenIndex`).
+    orden_index: OrdenIndex = "missing"
 
     def as_dict(self) -> dict[str, object]:
         """El informe tal como lo imprime el CLI (ids completos)."""
@@ -67,6 +83,7 @@ class RenumberReport:
             "points_changed": self.points_changed,
             "changes": dict(self.changes),
             "missing_ids": list(self.missing_ids),
+            "orden_index": self.orden_index,
         }
 
     def for_log(self) -> dict[str, object]:
@@ -99,11 +116,24 @@ def renumber_order(
     o igual que el que tenía), cada estado intermedio conserva el orden del
     documento: la API puede seguir paginándolo mientras tanto.
 
+    Al terminar, con ``apply``, crea el índice de payload de ``orden`` si la
+    colección no lo tiene (el mismo que crea la ingesta,
+    :func:`~normarag.indexing.collection.ensure_payload_indexes`), ya sobre
+    los enteros recién escritos; en seco solo lo comprueba. El informe lo
+    refleja en ``orden_index``.
+
     Args:
         doc_ids: documentos a renumerar; ``None``, todos los de la colección.
         apply: escribe los cambios. Sin él, solo los cuenta (en seco).
     """
     informe = RenumberReport(dry_run=not apply)
+    if payload_index_exists(client, collection, "orden"):
+        informe.orden_index = "present"
+    else:
+        logger.info(
+            "La colección no tiene el índice de payload de 'orden': %s",
+            "se crea al terminar" if apply else "--apply lo crearía (en seco)",
+        )
     if doc_ids is None:
         documentos = _documentos(client, collection)
     else:
@@ -130,12 +160,32 @@ def renumber_order(
             len(puntos),
             "cambian" if apply else "cambiarían (en seco)",
         )
+    if apply and informe.orden_index == "missing":
+        _asegurar_indice_de_orden(client, collection, informe)
     logger.info(
         "Renumeración de orden %s: %s",
         "aplicada" if apply else "en seco",
         informe.for_log(),
     )
     return informe
+
+
+def _asegurar_indice_de_orden(client: Any, collection: str, informe: RenumberReport) -> None:
+    """Crea el índice de ``orden`` con el código de la ingesta y anota si ya está.
+
+    La creación degrada sus errores a un log de depuración (es idempotente y
+    tolera la carrera con otra ingesta), así que el informe no se fía de la
+    llamada: vuelve a mirar el esquema. El modo en memoria del cliente no tiene
+    índices de payload y se queda en ``missing``.
+    """
+    ensure_payload_indexes(client, collection, fields=("orden",))
+    if payload_index_exists(client, collection, "orden"):
+        informe.orden_index = "created"
+    else:
+        logger.warning(
+            "No se pudo crear el índice de payload de 'orden'; la siguiente ingesta lo "
+            "volverá a intentar (ensure_collection)"
+        )
 
 
 def _documentos(client: Any, collection: str) -> list[str]:
