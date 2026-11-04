@@ -20,7 +20,7 @@ on:
 jobs:
   python:
     name: Python
-    uses: jaisato/.github/.github/workflows/python-ci.yml@main
+    uses: jaisato/.github/.github/workflows/python-ci.yml@feat/python-ci-pip-audit-ignore-file
     with:
       python-versions: '["3.12"]'
       install-command: pip install -e ".[dev]"
@@ -41,7 +41,7 @@ jobs:
       # .github/pip-audit-ignore.txt aparte: aquí no caben, porque con
       # pip-audit-args el reutilizable no instala el entorno y auditaría uno
       # vacío. Sigue siendo informativo, como era aquí.
-      run-pip-audit: false
+      run-pip-audit: true
       # Construye la imagen de producción sin publicarla, con la misma caché de
       # capas en GHA que docker.yml: un Dockerfile roto se ve en la PR, no al
       # etiquetar la release.
