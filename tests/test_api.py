@@ -793,3 +793,49 @@ def test_ui_helpers_filtros_y_documento_por_id(respx_mock):
     out = ui_app.get_document_api("BOE-A-2015-10565", limit=50, offset=0)
     assert '"total_chunks": 2' in out
     assert doc_route.calls.last.request.url.params["limit"] == "50"
+
+
+def test_cita_a_un_fragmento_que_no_cabia_en_el_contexto_no_esta_verificada() -> None:
+    """Regresión: las citas se verificaban contra todo lo recuperado.
+
+    Con la expansión a artículo padre, dos o tres bloques llenan el presupuesto
+    y el resto no llega al modelo. Una cita a uno de esos artículos (de memoria,
+    no de la evidencia) salía ``verificada`` y la respuesta, ``grounded``.
+    """
+    visible = _chunk()
+    oculto = RetrievedChunk(
+        id="22222222-2222-5222-8222-222222222222",
+        score=0.80,
+        payload={**_chunk().payload, "articulo": "Artículo 24",
+                 "parent_id": "BOE-A-2015-10565#art-24", "texto": "Silencio. " * 2000},
+    )
+    settings = Settings(
+        _env_file=None, admin_api_key="clave-test", min_score_threshold=0.0,
+        context_token_budget=200,
+    )
+
+    class CitaElOculto:
+        def answer(self, question, chunks) -> str:
+            return "El silencio es estimatorio [BOE-A-2015-10565, art. 24]."
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield "El silencio es estimatorio [BOE-A-2015-10565, art. 24]."
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever([visible, oculto])
+    app.dependency_overrides[get_generator] = lambda: CitaElOculto()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿silencio administrativo?"}).json()
+        stream = client.post("/ask/stream", json={"question": "¿silencio administrativo?"})
+    assert body["citations"] == [
+        {"doc_id": "BOE-A-2015-10565", "articulo": "24",
+         "url_oficial": "https://www.boe.es/diario_boe/txt.php?id=BOE-A-2015-10565",
+         "verificada": False}
+    ]
+    assert body["grounded"] is False
+    # El fragmento sigue en la respuesta como resultado de la búsqueda.
+    assert [c["articulo"] for c in body["chunks"]] == ["Artículo 21", "Artículo 24"]
+    eventos = [json.loads(ln[6:]) for ln in stream.text.splitlines() if ln.startswith("data: ")]
+    done = eventos[-1]
+    assert done["grounded"] is False and done["citations"][0]["verificada"] is False

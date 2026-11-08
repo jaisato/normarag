@@ -77,7 +77,9 @@ Otras decisiones de diseño relevantes:
   `NORMARAG_REQUIRE_EXTRAS` lo convierte en un fallo de arranque.
 - **Citas verificadas contra la evidencia**: extraer una cita del texto generado
   no es lo mismo que verificarla. Cada cita se contrasta con los fragmentos
-  realmente recuperados y sale marcada con `verificada: true|false`; si ninguna
+  realmente recuperados que entraron en el contexto del modelo (los que no
+  cabían en `NORMARAG_CONTEXT_TOKEN_BUDGET` no cuentan: citarlos sería citar de
+  memoria) y sale marcada con `verificada: true|false`; si ninguna
   resiste el contraste, la respuesta se devuelve con `grounded: false`. Una
   alucinación como `[BOE-A-2015-99999, art. 300]` no puede pasar por cita real
   solo porque su URL de boe.es esté bien formada.

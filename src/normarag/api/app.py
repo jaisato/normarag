@@ -58,6 +58,7 @@ from normarag.api.schemas import (
 from normarag.config import Settings, get_settings
 from normarag.generation.cache import AnswerCache
 from normarag.generation.citations import extract_and_verify
+from normarag.generation.context import context_chunks
 from normarag.generation.grounding import answer_is_abstention, is_grounded
 from normarag.generation.prompts import NO_EVIDENCE_ANSWER
 from normarag.observability import Content, Ids, Label, observe_span, setup_metrics, trace_event
@@ -544,6 +545,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="El modelo no devolvió contenido; reintenta la consulta.",
             )
+        # Se verifica contra lo que el modelo ha visto (ver context_chunks).
+        visibles = context_chunks(chunks, settings.context_token_budget)
         citations = [
             CitationModel(
                 doc_id=c.doc_id,
@@ -551,7 +554,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 url_oficial=c.url_oficial,
                 verificada=c.verificada,
             )
-            for c in extract_and_verify(answer, chunks)
+            for c in extract_and_verify(answer, visibles)
         ]
         grounded = _answer_is_grounded(answer, citations)
         trace_event(
@@ -658,7 +661,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "url_oficial": c.url_oficial,
                     "verificada": c.verificada,
                 }
-                for c in extract_and_verify("".join(collected), chunks)
+                for c in extract_and_verify(
+                    "".join(collected), context_chunks(chunks, settings.context_token_budget)
+                )
             ]
             answer = "".join(collected)
             grounded = not answer_is_abstention(answer) and any(

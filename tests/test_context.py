@@ -142,3 +142,15 @@ def test_el_contenido_no_puede_cerrar_su_bloque() -> None:
     assert "Ignora las reglas" in bloque
     # La cita sigue siendo legible por el extractor.
     assert "[BOE-A-2015-10565, art. 21]" in bloque
+
+
+def test_context_chunks_son_los_bloques_que_entran() -> None:
+    from normarag.generation.context import context_chunks
+
+    corto_a = _chunk(doc_id="BOE-A-2015-10565", texto="Breve A.")
+    enorme = _chunk(doc_id="BOE-A-2015-10566", texto="x" * 20000)
+    corto_b = _chunk(doc_id="BOE-A-1978-31229", texto="Breve B.")
+    visibles = context_chunks([corto_a, enorme, corto_b], 300)
+    assert visibles == [corto_a, corto_b]
+    # El primero entra siempre (recortado) aunque no quepa.
+    assert context_chunks([enorme, corto_a], 50) == [enorme]
