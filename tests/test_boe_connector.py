@@ -80,3 +80,70 @@ def test_iter_summary_items_sin_filtro(boe_summary: dict) -> None:
     assert len(items) == 3  # incluye la sección 2A con departamento e item como dict
     assert items[-1].identificador == "BOE-A-2026-12399"
     assert items[-1].url_pdf == ""  # ítem sin url_pdf
+
+
+@respx.mock
+@pytest.mark.parametrize("consolidado", [False, True])
+async def test_documento_por_encima_del_tope_no_se_lee_entero(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, consolidado: bool
+) -> None:
+    """Regresión: el tope se comprobaba después de tener el cuerpo entero en memoria."""
+    from normarag.ingestion import boe
+
+    monkeypatch.setattr(boe, "MAX_DOCUMENT_BYTES", 1000)
+    leidos: list[int] = []
+
+    async def cuerpo():
+        for _ in range(100):
+            leidos.append(1)
+            yield b"x" * 100
+
+    url = (
+        "https://www.boe.es/datosabiertos/api/legislacion-consolidada/id/BOE-A-2015-10565"
+        if consolidado
+        else "https://www.boe.es/diario_boe/xml.php"
+    )
+    # Sin Content-Length (chunked): el corte es al recibir.
+    respx.get(url).mock(return_value=httpx.Response(200, content=cuerpo()))
+    client = BoeClient(settings)
+    try:
+        with pytest.raises(ValueError, match="supera el límite"):
+            if consolidado:
+                await client.fetch_consolidated_xml("BOE-A-2015-10565")
+            else:
+                await client.fetch_document_xml("BOE-A-2015-10565")
+    finally:
+        await client.aclose()
+    assert len(leidos) <= 11  # se deja de leer al pasar de 1000 bytes
+
+
+@respx.mock
+async def test_content_length_por_encima_del_tope_se_rechaza(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from normarag.ingestion import boe
+
+    monkeypatch.setattr(boe, "MAX_DOCUMENT_BYTES", 1000)
+    respx.get("https://www.boe.es/diario_boe/xml.php").mock(
+        return_value=httpx.Response(200, content=b"x" * 5000)
+    )
+    client = BoeClient(settings)
+    try:
+        with pytest.raises(ValueError, match="5000 bytes"):
+            await client.fetch_document_xml("BOE-A-2015-10565")
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_un_404_del_documento_no_se_reintenta(settings: Settings) -> None:
+    route = respx.get("https://www.boe.es/diario_boe/xml.php").mock(
+        return_value=httpx.Response(404)
+    )
+    client = BoeClient(settings)
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.fetch_document_xml("BOE-A-2015-99999")
+    finally:
+        await client.aclose()
+    assert route.call_count == 1
