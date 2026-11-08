@@ -35,10 +35,14 @@ dependencies = [
     "lxml>=5.2",
     # >=1.83: deja fuera las versiones con CVE publicadas (SSRF, fuga de claves
     # en logs...) y las del incidente de cadena de suministro (1.82.7/1.82.8).
-    # Su techo filelock<4.0 deja filelock en 3.32.7, con 13 avisos triados en
-    # .github/pip-audit-ignore.txt: cuando una versión de litellm lo levante,
-    # filelock>=4.2.1 aquí y fuera esos avisos.
-    "litellm>=1.106.6",  # <1.106.6 arrastra avisos (GHSA-g5ff-637f-6q2m, CVE-2026-84377...)
+    # <1.106.6 arrastra avisos (GHSA-g5ff-637f-6q2m, CVE-2026-84377...). >=1.108.3:
+    # la primera estable sin el techo filelock<4.0 (pasa a <5), que dejaba
+    # filelock en 3.32.7 con 13 avisos triados en .github/pip-audit-ignore.txt.
+    "litellm>=1.108.3",
+    # No la importa normarag (la usan huggingface_hub y litellm). >=4.2.1: corrige
+    # los 13 avisos de 3.32.7 (CVE-2026-112907..112940); el suelo evita que una
+    # resolución vuelva a la 3.x.
+    "filelock>=4.2.1",
     "tenacity>=8.3",
     "rq>=1.16",
     "redis>=5.0",
