@@ -107,6 +107,27 @@ def test_primer_bloque_entra_truncado_si_no_cabe() -> None:
     assert approx_tokens(contexto) <= 50
 
 
+def test_el_bloque_truncado_sigue_cerrado_y_citable() -> None:
+    """Regresión: el recorte se llevaba ``</fragmento>`` por delante.
+
+    La pregunta y las instrucciones que siguen al contexto en el prompt de
+    usuario quedaban dentro de un fragmento sin cerrar (zona de evidencia).
+    """
+    from normarag.generation.prompts import build_user_prompt
+
+    contexto = assemble_context([_chunk(texto="x" * 20000)], 100)
+    assert approx_tokens(contexto) <= 100
+    assert contexto.startswith("<fragmento>\n")
+    assert contexto.endswith("…\n</fragmento>")
+    assert len(re.findall(r"<\s*/?\s*fragmento", contexto, re.IGNORECASE)) == 2
+    assert "[BOE-A-2015-10565, art. 21]" in contexto
+    prompt = build_user_prompt("¿Plazo?", contexto)
+    assert prompt.index("</fragmento>") < prompt.index("PREGUNTA:")
+    # Con un presupuesto mínimo las dos etiquetas siguen ahí.
+    minimo = assemble_context([_chunk(texto="x" * 20000)], 1)
+    assert minimo.startswith("<fragmento>") and minimo.endswith("</fragmento>")
+
+
 def test_el_contenido_no_puede_cerrar_su_bloque() -> None:
     """Un ``</fragmento>`` en el texto (BOE u OCR local) no cierra el bloque."""
     chunk = _chunk(
