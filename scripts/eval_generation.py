@@ -62,6 +62,7 @@ def _responder(golden: list[GoldenExample], top_k: int) -> list[dict[str, object
     """Genera una respuesta por pregunta con el pipeline real."""
     from normarag.config import Settings
     from normarag.generation.citations import extract_and_verify
+    from normarag.generation.context import context_chunks
     from normarag.generation.grounding import answer_is_abstention, is_grounded
     from normarag.generation.llm import AnswerGenerator
     from normarag.retrieval.hybrid import HybridRetriever
@@ -85,7 +86,9 @@ def _responder(golden: list[GoldenExample], top_k: int) -> list[dict[str, object
             citas: list[object] = []
         else:
             respuesta = generator.answer(ejemplo.question, chunks)
-            citas = list(extract_and_verify(respuesta, chunks))
+            # Como la API: contra los fragmentos que entraron en el contexto.
+            visibles = context_chunks(chunks, settings.context_token_budget)
+            citas = list(extract_and_verify(respuesta, visibles))
         muestras.append(
             {
                 "qid": ejemplo.qid,

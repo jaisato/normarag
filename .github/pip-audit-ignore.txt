@@ -6,39 +6,6 @@
 # instalada ya lo corrige), el CI lo marca con un ::warning:: sobre su línea
 # para quitarlo de aquí.
 #
-# filelock 3.32.7: 13 avisos, corregidos en 4.2.1 (uno ya en 4.0.9). Triados el
-# 2026-11-03.
-# - Por qué no se sube: litellm 1.106.6 exige filelock>=3.16.1,<4.0, y es la
-#   única versión que admite el suelo de seguridad de pyproject.toml
-#   (litellm>=1.106.6) y la última publicada; las pre-releases 1.108.0rc1 y
-#   1.109.0.dev2 mantienen el <4.0. `pip install -e ".[dev]" "filelock>=4.2.1"`
-#   da ResolutionImpossible por ese techo, y ningún otro paquete de ningún grupo
-#   opcional pone otro (huggingface_hub, datasets y torch piden filelock sin
-#   techo).
-# - Alcance en normarag: no importa filelock. Lo usan huggingface_hub (FileLock,
-#   es decir UnixFileLock, en la caché de modelos; SoftFileLock solo si el
-#   sistema de ficheros no admite flock) y litellm (solo en su CLI de proxy, que
-#   normarag no ejecuta). ReadWriteLock, StrictSoftFileLock y SoftReadWriteLock
-#   no los usa ninguna dependencia. Todos los avisos piden otra cuenta local con
-#   escritura en el directorio del lock, o Windows; en el despliegue, la caché
-#   de modelos es un volumen propio (model-cache) de un único usuario sin
-#   privilegios (appuser) en una imagen Linux. Solo sería explotable con la
-#   caché (HF_HOME) compartida entre usuarios de una misma máquina.
-# - Revisar: cuando litellm publique una versión estable sin el techo (su rama
-#   principal ya admite filelock<5 desde BerriAI/litellm#49137, del
-#   30-10-2026), pip instalará filelock 4.x y el CI avisará de que estas líneas
-#   sobran: borrarlas y añadir filelock>=4.2.1 a pyproject.toml para que no
-#   vuelva atrás. Antes, si la caché de modelos pasa a un directorio compartido.
-GHSA-v4x8-3wr5-3wq8 CVE-2026-112940  # ReadWriteLock (SQLite): ficheros -journal/-wal/-shm por nombre
-GHSA-9vhv-jxww-xfm5 CVE-2026-112913  # ReadWriteLock en Windows: ficheros auxiliares de SQLite
-GHSA-j8f7-rjxc-mr56 CVE-2026-112936  # ReadWriteLock sigue un enlace simbólico en la ruta (4.0.9)
-GHSA-cwqr-hh33-gh44 CVE-2026-112915  # ReadWriteLock carga el esquema de un fichero ajeno (DoS)
-GHSA-m462-7rxw-wvpg CVE-2026-112938  # StrictSoftFileLock: enlace simbólico en <ruta>.filelock
-GHSA-9c4x-gm8v-wgc4 CVE-2026-112911  # StrictSoftFileLock y SoftReadWriteLock adoptan un directorio ajeno
-GHSA-6627-m3xw-93mp CVE-2026-112908  # StrictSoftFileLock: directorios de reclamaciones sin modo
-GHSA-567q-5qvw-pf92 CVE-2026-112907  # bloqueos blandos en Windows (oplocks)
-GHSA-8mx5-7m5m-r77g CVE-2026-112910  # Windows ignora el modo del fichero de bloqueo
-GHSA-69hj-f68j-2879 CVE-2026-112909  # UnixFileLock trunca (y con modo, chmod) lo que haya en la ruta
-GHSA-rfpc-qcw5-3pc4 CVE-2026-112939  # SoftFileLock: marcador reescrito con un PID muerto
-GHSA-fq56-3cx3-fjxp CVE-2026-112935  # SoftFileLock: inodo reutilizado al romper un lock caducado
-GHSA-9j6q-wvj5-jgjg CVE-2026-112912  # SoftFileLock: comprobación de escritura que sigue enlaces
+# Sin avisos triados ahora mismo. Los 13 de filelock 3.32.7 (triados el
+# 2026-11-03) dejaron de aplicar el 2026-11-08: litellm 1.108.3 levantó el techo
+# filelock<4.0 y pyproject.toml exige filelock>=4.2.1 y litellm>=1.108.3.

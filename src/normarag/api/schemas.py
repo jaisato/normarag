@@ -151,9 +151,12 @@ class CitationModel(BaseModel):
     verificada: bool = Field(
         default=False,
         description=(
-            "True si la cita corresponde a un fragmento realmente recuperado. "
-            "False señala una cita que el modelo se ha inventado: su URL apunta "
-            "a un identificador que no está entre las fuentes consultadas."
+            "True si la cita corresponde a un fragmento realmente recuperado y "
+            "presente en el contexto que vio el modelo. False señala una cita "
+            "que el modelo se ha inventado o que no sale de la evidencia que "
+            "tenía delante (p. ej. un artículo recuperado que no cabía en el "
+            "contexto): su URL apunta a un identificador o artículo que no "
+            "estaba entre las fuentes consultadas."
         ),
     )
 

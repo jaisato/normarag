@@ -102,6 +102,43 @@ class BoeClient:
             response.raise_for_status()
         return response
 
+    @retry(
+        reraise=True,
+        stop=stop_after_attempt(4),
+        wait=wait_exponential(multiplier=0.5, max=8),
+        retry=retry_if_exception(_is_retryable),
+    )
+    async def _get_capped(self, url: str, *, what: str, **kwargs: Any) -> bytes:
+        """Cuerpo de un GET (2xx) sin pasar nunca de :data:`MAX_DOCUMENT_BYTES` en memoria.
+
+        Antes se descargaba la respuesta entera (``response.content``) y el tope
+        se comprobaba después: una respuesta anómala de varios GB (o un
+        ``NORMARAG_BOE_BASE_URL`` mal apuntado) ya estaba en la memoria del
+        worker cuando se rechazaba. Ahora se rechaza por ``Content-Length`` o
+        en cuanto lo recibido (ya descomprimido: cubre también una bomba gzip)
+        supera el tope.
+        """
+        async with self._client.stream("GET", url, **kwargs) as response:
+            # 5xx: tenacity reintenta; 3xx/4xx: error definitivo, como antes.
+            response.raise_for_status()
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_DOCUMENT_BYTES:
+                raise ValueError(
+                    f"{what} de {declared} bytes: supera el límite de {MAX_DOCUMENT_BYTES} "
+                    "(NORMARAG no descarga documentos ilimitados)"
+                )
+            parts: list[bytes] = []
+            received = 0
+            async for part in response.aiter_bytes():
+                received += len(part)
+                if received > MAX_DOCUMENT_BYTES:
+                    raise ValueError(
+                        f"{what}: más de {MAX_DOCUMENT_BYTES} bytes, supera el límite "
+                        "(NORMARAG no descarga documentos ilimitados)"
+                    )
+                parts.append(part)
+        return b"".join(parts)
+
     async def fetch_summary(self, date: dt.date) -> dict[str, Any] | None:
         """Descarga el sumario diario en JSON.
 
@@ -123,15 +160,9 @@ class BoeClient:
         historial de versiones. Solo sirve XML: pedir JSON devuelve 400.
         """
         url = self._base + CONSOLIDATED_PATH.format(doc_id=doc_id)
-        response = await self._get(url, headers={"Accept": "application/xml"})
-        response.raise_for_status()
-        content = response.content
-        if len(content) > MAX_DOCUMENT_BYTES:
-            raise ValueError(
-                f"Consolidado {doc_id} de {len(content)} bytes: supera el límite de "
-                f"{MAX_DOCUMENT_BYTES}"
-            )
-        return content
+        return await self._get_capped(
+            url, what=f"Consolidado {doc_id}", headers={"Accept": "application/xml"}
+        )
 
     async def fetch_document_xml(self, doc_id: str) -> bytes:
         """Descarga el XML completo de un documento por su identificador BOE.
@@ -142,17 +173,12 @@ class BoeClient:
                 ``NORMARAG_BOE_BASE_URL``) puede agotar la memoria del worker.
         """
         url = self._base + DOCUMENT_XML_PATH
-        response = await self._get(
-            url, params={"id": doc_id}, headers={"Accept": "application/xml"}
+        return await self._get_capped(
+            url,
+            what=f"Documento {doc_id}",
+            params={"id": doc_id},
+            headers={"Accept": "application/xml"},
         )
-        response.raise_for_status()
-        content = response.content
-        if len(content) > MAX_DOCUMENT_BYTES:
-            raise ValueError(
-                f"Documento {doc_id} de {len(content)} bytes: supera el límite de "
-                f"{MAX_DOCUMENT_BYTES} (NORMARAG no descarga documentos ilimitados)"
-            )
-        return content
 
 
 def iter_summary_items(

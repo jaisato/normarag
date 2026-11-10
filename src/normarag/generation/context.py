@@ -18,6 +18,8 @@ from normarag.retrieval.hybrid import RetrievedChunk
 
 _CHARS_PER_TOKEN = 4
 _SEPARATOR = "\n\n---\n\n"
+_OPENING = "<fragmento>\n"
+_CLOSING = "\n</fragmento>"
 #: Una etiqueta <fragmento> o </fragmento> (con espacios o mayúsculas) dentro
 #: del contenido de un bloque.
 _FENCE_RE = re.compile(r"<\s*(/?)\s*fragmento\b", re.IGNORECASE)
@@ -76,11 +78,52 @@ def format_chunk_block(chunk: RetrievedChunk) -> str:
         header = f"{header}\n{url}"
     header = _neutralize_fences(header)
     texto = _neutralize_fences(str(payload.get("texto", "")))
-    return f"<fragmento>\n{header}\n{texto}\n</fragmento>"
+    return f"{_OPENING}{header}\n{texto}{_CLOSING}"
+
+
+def _truncate_block(block: str, max_chars: int) -> str:
+    """Recorta un bloque a ``max_chars`` sin perder ``</fragmento>``.
+
+    Antes se cortaba el bloque entero (``block[:n]``) y el cierre se perdía:
+    la PREGUNTA y las instrucciones finales del prompt de usuario quedaban
+    dentro de un ``<fragmento>`` sin cerrar, en la zona que la regla 6 manda
+    tratar como evidencia, justo cuando el fragmento era tan largo que no cabía.
+    Se recorta el interior (cabecera primero, luego el texto) y se marca con
+    «…»; las dos etiquetas se conservan aunque el presupuesto sea mínimo.
+    """
+    if len(block) <= max_chars:
+        return block
+    inner = block[len(_OPENING) : len(block) - len(_CLOSING)]
+    room = max(0, max_chars - len(_OPENING) - len(_CLOSING) - 1)
+    return f"{_OPENING}{inner[:room].rstrip()}…{_CLOSING}"
 
 
 def assemble_context(chunks: Sequence[RetrievedChunk], budget_tokens: int) -> str:
     """Concatena bloques de contexto sin exceder el presupuesto de tokens.
+
+    Qué fragmentos entran lo decide :func:`select_context`.
+    """
+    return _SEPARATOR.join(block for _, block in select_context(chunks, budget_tokens))
+
+
+def context_chunks(
+    chunks: Sequence[RetrievedChunk], budget_tokens: int
+) -> list[RetrievedChunk]:
+    """Los fragmentos que de verdad ve el modelo (los que entran en el contexto).
+
+    Las citas se verifican contra estos y no contra todo lo recuperado: con la
+    expansión a artículo padre (hasta ``parent_expansion_max_chars`` cada uno)
+    dos o tres bloques llenan el presupuesto y el resto se salta. Una cita a un
+    artículo recuperado pero fuera del contexto sale de la memoria del modelo,
+    no de la evidencia, y no puede contar como verificada.
+    """
+    return [chunk for chunk, _ in select_context(chunks, budget_tokens)]
+
+
+def select_context(
+    chunks: Sequence[RetrievedChunk], budget_tokens: int
+) -> list[tuple[RetrievedChunk, str]]:
+    """Fragmentos que entran en el contexto, con su bloque ya formateado.
 
     Dos detalles que antes se escapaban:
 
@@ -92,18 +135,20 @@ def assemble_context(chunks: Sequence[RetrievedChunk], budget_tokens: int) -> st
       dejar fuera a seis fragmentos cortos y relevantes.
     """
     separator_cost = approx_tokens(_SEPARATOR)
-    blocks: list[str] = []
+    selected: list[tuple[RetrievedChunk, str]] = []
     remaining = budget_tokens
     for chunk in chunks:
         block = format_chunk_block(chunk)
-        cost = approx_tokens(block) + (separator_cost if blocks else 0)
+        cost = approx_tokens(block) + (separator_cost if selected else 0)
         if cost > remaining:
-            if not blocks:
+            if not selected:
                 # Sin ningún bloque todavía: entra truncado, para no devolver
-                # un contexto vacío teniendo evidencia.
-                blocks.append(block[: max(0, remaining) * _CHARS_PER_TOKEN])
+                # un contexto vacío teniendo evidencia (y cerrado, ver
+                # _truncate_block).
+                truncated = _truncate_block(block, max(0, remaining) * _CHARS_PER_TOKEN)
+                selected.append((chunk, truncated))
                 remaining = 0
             continue
-        blocks.append(block)
+        selected.append((chunk, block))
         remaining -= cost
-    return _SEPARATOR.join(blocks)
+    return selected
