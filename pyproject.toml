@@ -127,9 +127,12 @@ eval = [
     "ragas>=0.2",
     "datasets>=2.19",
 ]
-# Interfaz de demostración.
+# Interfaz de demostración. >=6.32.0: gradio 4.44.1 (el sdk_version que fijaba
+# el Space público) acumula 43 avisos de pip-audit (lectura de ficheros fuera
+# de su raíz, CORS, SSRF...) y 5.50.0 todavía 13; 6.32.0 es la primera sin
+# ninguno. space/README.md y space/requirements.txt van a juego.
 ui = [
-    "gradio>=4.36",
+    "gradio>=6.32.0",
 ]
 
 [project.urls]

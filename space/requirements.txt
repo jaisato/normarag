@@ -1,2 +1,2 @@
-gradio>=4.36
+gradio>=6.32.0
 httpx>=0.27
