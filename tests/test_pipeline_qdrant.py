@@ -15,7 +15,7 @@ Con ``QDRANT_TEST_URL`` los mismos tests corren contra un Qdrant de verdad, con
 sus índices de payload (el entero de ``orden`` incluido) y una colección propia
 por test que se borra al terminar::
 
-    docker run -d --name qdrant-pruebas -p 127.0.0.1:6333:6333 qdrant/qdrant:v1.13.4
+    docker run -d --name qdrant-pruebas -p 127.0.0.1:6333:6333 qdrant/qdrant:v1.13.6
     QDRANT_TEST_URL=http://localhost:6333 pytest -q tests/test_pipeline_qdrant.py
 
 La variable no lleva el prefijo ``NORMARAG_`` porque ``conftest`` las quita del
