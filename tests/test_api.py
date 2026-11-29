@@ -198,6 +198,36 @@ def test_ask_marca_las_citas_alucinadas(settings: Settings) -> None:
     assert body["grounded"] is False
 
 
+def test_ask_contrasta_cada_cita_de_unos_corchetes_agrupados(settings: Settings) -> None:
+    """Regresión: en ``[real; inventada]`` la inventada salía dentro de la cita real
+    "verificada", como su artículo, sin contrastar (en /ask y en /ask/stream)."""
+
+    agrupada = "El plazo es de tres meses [BOE-A-2015-10565, art. 21; BOE-A-2015-99999, art. 300]."
+
+    class AgrupaCitas:
+        def answer(self, question, chunks) -> str:
+            return agrupada
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            yield agrupada
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: AgrupaCitas()
+    with TestClient(app) as client:
+        body = client.post("/ask", json={"question": "¿Cuál es el plazo?"}).json()
+        stream = client.post("/ask/stream", json={"question": "¿Cuál es el plazo?"}).text
+
+    citas = [(c["doc_id"], c["articulo"], c["verificada"]) for c in body["citations"]]
+    assert citas == [("BOE-A-2015-10565", "21", True), ("BOE-A-2015-99999", "300", False)]
+    done = json.loads(stream.strip().split("\n\n")[-1].removeprefix("data: "))
+    assert [(c["doc_id"], c["verificada"]) for c in done["citations"]] == [
+        ("BOE-A-2015-10565", True),
+        ("BOE-A-2015-99999", False),
+    ]
+
+
 def test_ask_articulo_correcto_pero_documento_no_recuperado(settings: Settings) -> None:
     """Acertar el número de artículo no basta si el documento no se recuperó."""
 
