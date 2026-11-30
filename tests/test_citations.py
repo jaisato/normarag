@@ -251,3 +251,43 @@ def test_separadores_largos_entre_citas_agrupadas_cuestan_tiempo_lineal() -> Non
         ("BOE-A-2015-10565", "21"),
         ("BOE-A-2015-10566", None),
     ]
+
+
+@pytest.mark.parametrize(
+    ("texto", "esperado"),
+    [
+        # Una sola cita: exactamente lo mismo que antes de partir los corchetes.
+        ("[BOE-A-2015-10565, art. 47.1 e]", [("BOE-A-2015-10565", "47.1 e")]),
+        ("[BOE-A-2015-10565, art. 5, letra e]", [("BOE-A-2015-10565", "5, letra e")]),
+        # Agrupadas: «e» seguida de «;» es el subapartado, no la conjunción.
+        (
+            "[BOE-A-2015-10565, art. 47.1 e; BOE-A-2015-10566, art. 3]",
+            [("BOE-A-2015-10565", "47.1 e"), ("BOE-A-2015-10566", "3")],
+        ),
+        (
+            "[BOE-A-2015-10565, art. 21; y BOE-A-2015-10566, art. 3]",
+            [("BOE-A-2015-10565", "21"), ("BOE-A-2015-10566", "3")],
+        ),
+    ],
+)
+def test_quitar_separadores_no_se_come_el_subapartado(
+    texto: str, esperado: list[tuple[str, str]]
+) -> None:
+    """Regresión: «y»/«e» se quitaba del final de cualquier cita, también de la única
+    o de la última de unos corchetes, y «art. 47.1 e» se quedaba en «47.1»."""
+    assert [(c.doc_id, c.articulo) for c in extract_citations(texto)] == esperado
+
+
+@pytest.mark.parametrize("ajena", ["DOUE-L-2099-99999", "BOE-B-2099-1234"])
+@pytest.mark.parametrize("separador", ["; ", ", ", " y "])
+def test_un_identificador_no_citable_no_viaja_dentro_de_una_cita_verificada(
+    ajena: str, separador: str
+) -> None:
+    """Regresión: el mismo fallo de las citas agrupadas con un identificador que no es
+    citable (DOUE-L-…, BOE-B-…): ``[real, art. 21; DOUE-L-2099-99999, art. 300]`` salía
+    como una cita verificada de artículo ``"21; DOUE-L-2099-99999, art. 300"``."""
+    texto = f"Procede [BOE-A-2015-10565, art. 21{separador}{ajena}, art. 300]."
+    citations = extract_and_verify(texto, [_chunk("BOE-A-2015-10565", "Artículo 21")])
+    assert [(c.doc_id, c.articulo, c.verificada) for c in citations] == [
+        ("BOE-A-2015-10565", "21", True)
+    ]
