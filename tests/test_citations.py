@@ -199,3 +199,95 @@ def test_una_cita_local_no_tiene_url_del_boe() -> None:
 def test_normaliza_las_paginas_sin_colapsarlas(entrada: str, esperado: str) -> None:
     assert normalize_article(entrada) == esperado
     assert article_base(esperado) == esperado, "la página 3 no es la página 30"
+
+
+@pytest.mark.parametrize("separador", ["; ", ", ", " y ", " e "])
+def test_citas_agrupadas_en_unos_corchetes_se_verifican_por_separado(separador: str) -> None:
+    """Regresión: la segunda cita de unos mismos corchetes no se contrastaba.
+
+    ``[BOE-A-2015-10565, art. 21; BOE-A-2099-99999, art. 300]`` salía como una
+    sola cita verificada con artículo ``"21; BOE-A-2099-99999, art. 300"``: la
+    referencia inventada quedaba dentro de una cita "verificada".
+    """
+    texto = f"Procede [BOE-A-2015-10565, art. 21{separador}BOE-A-2099-99999, art. 300]."
+    citations = extract_and_verify(texto, [_chunk("BOE-A-2015-10565", "Artículo 21")])
+    assert [(c.doc_id, c.articulo, c.verificada) for c in citations] == [
+        ("BOE-A-2015-10565", "21", True),
+        ("BOE-A-2099-99999", "300", False),
+    ]
+
+
+def test_citas_agrupadas_sin_articulo_en_la_primera() -> None:
+    # Antes no casaba en absoluto: se perdían las dos citas.
+    citations = extract_citations(
+        "Según [BOE-A-2015-10565; local:convenio-1a2b3c4d, pág. 3; BOE-A-2015-10566, art. 14 bis]."
+    )
+    assert [(c.doc_id, c.articulo) for c in citations] == [
+        ("BOE-A-2015-10565", None),
+        ("local:convenio-1a2b3c4d", "pág. 3"),
+        ("BOE-A-2015-10566", "14 bis"),
+    ]
+
+
+def test_varios_articulos_del_mismo_documento_siguen_siendo_una_cita() -> None:
+    # Sin un segundo identificador no se parte nada: lo mismo que antes.
+    (cita,) = extract_citations("[BOE-A-2015-10565, arts. 21 y 22] y [nota] y [1].")
+    assert (cita.doc_id, cita.articulo) == ("BOE-A-2015-10565", "21 y 22")
+
+
+def test_separadores_largos_entre_citas_agrupadas_cuestan_tiempo_lineal() -> None:
+    """Una alternancia ``(?:\\s*[;,]|\\s+[ye])*\\s*$`` tardaba 32 s con 40 000 caracteres.
+
+    La respuesta del modelo puede traer cualquier cosa (inyección de prompt desde
+    un documento ingerido): partir unos corchetes no puede ser cuadrático.
+    """
+    import time
+
+    texto = "[BOE-A-2015-10565, art. 21" + " ;" * 20_000 + " BOE-A-2015-10566]"
+    inicio = time.perf_counter()
+    citations = extract_citations(texto)
+    assert time.perf_counter() - inicio < 1.0
+    assert [(c.doc_id, c.articulo) for c in citations] == [
+        ("BOE-A-2015-10565", "21"),
+        ("BOE-A-2015-10566", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("texto", "esperado"),
+    [
+        # Una sola cita: exactamente lo mismo que antes de partir los corchetes.
+        ("[BOE-A-2015-10565, art. 47.1 e]", [("BOE-A-2015-10565", "47.1 e")]),
+        ("[BOE-A-2015-10565, art. 5, letra e]", [("BOE-A-2015-10565", "5, letra e")]),
+        # Agrupadas: «e» seguida de «;» es el subapartado, no la conjunción.
+        (
+            "[BOE-A-2015-10565, art. 47.1 e; BOE-A-2015-10566, art. 3]",
+            [("BOE-A-2015-10565", "47.1 e"), ("BOE-A-2015-10566", "3")],
+        ),
+        (
+            "[BOE-A-2015-10565, art. 21; y BOE-A-2015-10566, art. 3]",
+            [("BOE-A-2015-10565", "21"), ("BOE-A-2015-10566", "3")],
+        ),
+    ],
+)
+def test_quitar_separadores_no_se_come_el_subapartado(
+    texto: str, esperado: list[tuple[str, str]]
+) -> None:
+    """Regresión: «y»/«e» se quitaba del final de cualquier cita, también de la única
+    o de la última de unos corchetes, y «art. 47.1 e» se quedaba en «47.1»."""
+    assert [(c.doc_id, c.articulo) for c in extract_citations(texto)] == esperado
+
+
+@pytest.mark.parametrize("ajena", ["DOUE-L-2099-99999", "BOE-B-2099-1234"])
+@pytest.mark.parametrize("separador", ["; ", ", ", " y "])
+def test_un_identificador_no_citable_no_viaja_dentro_de_una_cita_verificada(
+    ajena: str, separador: str
+) -> None:
+    """Regresión: el mismo fallo de las citas agrupadas con un identificador que no es
+    citable (DOUE-L-…, BOE-B-…): ``[real, art. 21; DOUE-L-2099-99999, art. 300]`` salía
+    como una cita verificada de artículo ``"21; DOUE-L-2099-99999, art. 300"``."""
+    texto = f"Procede [BOE-A-2015-10565, art. 21{separador}{ajena}, art. 300]."
+    citations = extract_and_verify(texto, [_chunk("BOE-A-2015-10565", "Artículo 21")])
+    assert [(c.doc_id, c.articulo, c.verificada) for c in citations] == [
+        ("BOE-A-2015-10565", "21", True)
+    ]

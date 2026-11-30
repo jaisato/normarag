@@ -72,7 +72,7 @@ x-app-env: &app-env
 
 services:
   qdrant:
-    image: qdrant/qdrant:v1.13.4
+    image: qdrant/qdrant:v1.13.6
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?define QDRANT_API_KEY}
     ports:
@@ -114,7 +114,7 @@ services:
   # en disco de MinIO: usa su propio volumen y el antiguo (normarag_minio-data)
   # queda huérfano; se borra a mano.
   rustfs:
-    image: rustfs/rustfs:1.0.4
+    image: rustfs/rustfs:1.0.7
     environment:
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${MINIO_ROOT_USER:-normarag}}
       # Sin ":?" anidado: Compose 2.38 (el de los runners de GitHub) lo evalúa

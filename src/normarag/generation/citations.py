@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
@@ -50,6 +50,15 @@ CITATION_RE = re.compile(
     r"\s*\]",
     re.IGNORECASE,
 )
+
+#: Dónde empieza cada referencia de unos corchetes (ver ``_citation_matches``): un
+#: identificador citable o cualquier otro con forma de diario oficial (``BOE-B-…``,
+#: ``DOUE-L-…``). Los segundos no son citas, pero tampoco pueden quedarse dentro del
+#: artículo de la cita anterior, que se da por verificada mirando solo su base.
+_REFERENCE_START_RE = re.compile(rf"{_DOC_ID}|\b[A-Z]{{2,6}}-[A-Z]-\d{{4}}-\d+", re.IGNORECASE)
+#: Unos corchetes que empiezan por un identificador citable, hasta el primer «]»
+#: (lo mismo que abarca una cita de :data:`CITATION_RE`).
+_BRACKET_RE = re.compile(rf"\[(?=(?:{_DOC_ID}))([^\]]*)\]", re.IGNORECASE)
 
 #: Número/ordinal dentro de una etiqueta de artículo ("Artículo 14 bis" -> "14 bis").
 _ARTICLE_NUMBER_RE = re.compile(rf"^\s*{_ARTICLE_PREFIX}\s*", re.IGNORECASE)
@@ -144,15 +153,62 @@ def normalize_article(label: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
+def _strip_joiners(piece: str) -> str:
+    """Quita del final lo que separa una cita de la siguiente: espacios, «;», «,» y «y»/«e».
+
+    La conjunción solo cuenta justo antes de la cita siguiente («art. 21 y BOE-…»,
+    «art. 21; y BOE-…»): en «art. 47.1 e; BOE-…» la «e» es el subapartado. Recorridos
+    lineales desde el final y no una expresión regular: con una alternancia como
+    ``(?:\\s*[;,]|\\s+[ye])*\\s*$``, una tirada larga de «; » o de espacios en la
+    respuesta del modelo costaba tiempo cuadrático (32 s con 40 000 caracteres).
+    """
+    end = len(piece)
+    while end and piece[end - 1].isspace():
+        end -= 1
+    if end >= 2 and piece[end - 1] in "yYeE" and piece[end - 2].isspace():
+        end -= 2
+    while end and (piece[end - 1].isspace() or piece[end - 1] in ";,"):
+        end -= 1
+    return piece[:end]
+
+
+def _citation_matches(text: str) -> Iterator[re.Match[str]]:
+    """Cada cita del texto como una ``Match`` de :data:`CITATION_RE`, una por cita.
+
+    Unos corchetes pueden agrupar varias: ``[BOE-A-2015-10565, art. 21;
+    BOE-A-2099-99999, art. 300]`` casaba con :data:`CITATION_RE` como **una**
+    cita, con artículo ``"21; BOE-A-2099-99999, art. 300"``. La verificación solo
+    miraba la base ``"21"`` y la marcaba como verificada, así que la segunda
+    referencia, inventada o no, no se contrastaba nunca y salía en la API dentro
+    de una cita "verificada". Y ``[BOE-A-2015-10565; BOE-A-2015-10566, art. 3]``
+    no casaba en absoluto: se perdían las dos. El prompt pide citar todas las
+    normas que apliquen (regla 5) y los modelos las agrupan así a menudo. El
+    contenido se parte en cada identificador y cada trozo se lee como una cita
+    independiente; unos corchetes con una sola cita dan lo mismo que antes. Un
+    trozo que empieza por un identificador no citable (``DOUE-L-…``) no es una
+    cita y se descarta, igual que si fuera solo en sus corchetes.
+    """
+    for bracket in _BRACKET_RE.finditer(text):
+        inner = bracket.group(1)
+        starts = [found.start() for found in _REFERENCE_START_RE.finditer(inner)]
+        for begin, end in zip(starts, [*starts[1:], len(inner)], strict=True):
+            # La última (o la única) no lleva separador detrás: se lee tal cual.
+            piece = inner[begin:end] if end == len(inner) else _strip_joiners(inner[begin:end])
+            single = CITATION_RE.fullmatch(f"[{piece}]")
+            if single is not None:
+                yield single
+
+
 def extract_citations(text: str) -> list[Citation]:
     """Extrae las citas únicas de un texto, preservando el orden de aparición.
 
-    Las citas salen con ``verificada=False``: contrastarlas es trabajo de
-    :func:`verify_citations`.
+    Varias citas en unos mismos corchetes (``[A, art. 1; B, art. 2]``) cuentan
+    como citas distintas (ver ``_citation_matches``). Las citas salen con
+    ``verificada=False``: contrastarlas es trabajo de :func:`verify_citations`.
     """
     seen: set[tuple[str, str | None]] = set()
     citations: list[Citation] = []
-    for match in CITATION_RE.finditer(text):
+    for match in _citation_matches(text):
         doc_id = canonical_doc_id(match.group(1))
         if match.group(3):
             articulo: str | None = f"pág. {int(match.group(3))}"
