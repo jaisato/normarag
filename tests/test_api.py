@@ -904,6 +904,10 @@ def test_ui_helpers_filtros_y_documento_por_id(respx_mock):
         ruta = enviada.raw_path.split(b"?")[0]
         assert ruta.startswith(b"/documents/") and ruta.count(b"/") == 2, ruta
         assert enviada.params["limit"] == "100"
+    # "." y ".." no se escapan y httpx los resuelve (".." pedía GET / a la API): no
+    # son ids y no llegan a la API (respx falla si se pide una ruta sin simular).
+    for doc_id in (".", " .. "):
+        assert ui_app.get_document_api(doc_id).startswith("Indica un doc_id")
 
 
 def test_cita_a_un_fragmento_que_no_cabia_en_el_contexto_no_esta_verificada() -> None:
