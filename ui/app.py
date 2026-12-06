@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+from urllib.parse import quote
 
 import httpx
 
@@ -104,8 +105,11 @@ def get_document_api(doc_id: str, limit: int = 100, offset: int = 0) -> str:
     if not clean_id:
         return "Indica un doc_id (por ejemplo, BOE-A-2015-10565)."
     try:
+        # El id va escapado como un único segmento: tal cual, "../ready" o "x/../.."
+        # (httpx resuelve los "..") hacían que la UI pidiera otra ruta de la API, y
+        # "?" o "#" cambiaban la consulta. La API decodifica el segmento ("local:..." vale).
         response = httpx.get(
-            f"{API_URL}/documents/{clean_id}",
+            f"{API_URL}/documents/{quote(clean_id, safe='')}",
             params={"limit": int(limit), "offset": int(offset)},
             timeout=TIMEOUT,
         )

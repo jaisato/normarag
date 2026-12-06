@@ -887,6 +887,24 @@ def test_ui_helpers_filtros_y_documento_por_id(respx_mock):
     assert '"total_chunks": 2' in out
     assert doc_route.calls.last.request.url.params["limit"] == "50"
 
+    local = respx_mock.get(f"{ui_app.API_URL}/documents/local%3Aconvenio-1a2b3c4d").mock(
+        return_value=httpx.Response(200, json={"doc_id": "local:convenio-1a2b3c4d"})
+    )
+    assert "local:convenio-1a2b3c4d" in ui_app.get_document_api("local:convenio-1a2b3c4d")
+    assert local.called
+    # El doc_id que escribe el usuario es un único segmento de la ruta: antes
+    # "../ready" (httpx resuelve los "..") pedía GET /ready a la API, y "?"/"#"
+    # cambiaban la consulta.
+    escapado = respx_mock.get(url__regex=r"/documents/[^/?#]+\?").mock(
+        return_value=httpx.Response(404, json={"detail": "Documento no encontrado en el índice"})
+    )
+    for doc_id in ("../ready", "BOE-A-2015-1/../../metrics", "x?limit=9#y"):
+        ui_app.get_document_api(doc_id)
+        enviada = escapado.calls.last.request.url
+        ruta = enviada.raw_path.split(b"?")[0]
+        assert ruta.startswith(b"/documents/") and ruta.count(b"/") == 2, ruta
+        assert enviada.params["limit"] == "100"
+
 
 def test_cita_a_un_fragmento_que_no_cabia_en_el_contexto_no_esta_verificada() -> None:
     """Regresión: las citas se verificaban contra todo lo recuperado.
