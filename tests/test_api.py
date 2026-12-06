@@ -480,6 +480,35 @@ def test_generacion_vacia_es_502_y_no_se_cachea(settings: Settings) -> None:
     assert response.status_code == 502
 
 
+@pytest.mark.parametrize(
+    "tokens", [[""], ["  ", "\n"], []], ids=["vacio", "espacios", "sin-tokens"]
+)
+def test_generacion_vacia_en_streaming_termina_en_error(settings: Settings, tokens) -> None:
+    """Lo mismo que el 502 de /ask en /ask/stream: ya no se puede cambiar el código
+    de estado, pero el evento terminal es ``error`` y no un ``done`` que presentaba
+    la respuesta en blanco como completa."""
+
+    class GeneradorVacio:
+        def answer(self, question, chunks) -> str:
+            return ""
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            for token in tokens:
+                yield token
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: GeneradorVacio()
+    with TestClient(app) as client:
+        response = client.post("/ask/stream", json={"question": "¿Plazo para resolver?"})
+    eventos = [json.loads(ln[6:]) for ln in response.text.splitlines() if ln.startswith("data: ")]
+    assert response.status_code == 200
+    assert eventos[-1]["event"] == "error"
+    assert "reintenta" in eventos[-1]["detail"]
+    assert not any(e.get("event") == "done" for e in eventos)
+
+
 def test_solo_se_cachean_respuestas_fundamentadas(settings: Settings, monkeypatch) -> None:
     """Una abstención del modelo puede ser transitoria: no se congela 24 h."""
     guardadas: list[dict] = []
@@ -512,6 +541,40 @@ def test_solo_se_cachean_respuestas_fundamentadas(settings: Settings, monkeypatc
     with TestClient(app) as client:
         body = client.post("/ask", json={"question": "¿Plazo?"}).json()
     assert body["grounded"] is True
+    assert len(guardadas) == 1
+
+
+@pytest.mark.parametrize(
+    "entrada",
+    [
+        # Escrita por una versión anterior del esquema: le falta un campo obligatorio.
+        {"answer": ANSWER, "citations": [], "chunks": [], "model": "m"},
+        # Dañada: JSON válido pero con otro tipo.
+        {"answer": None, "grounded": "quizá", "citations": "x", "chunks": [], "model": "m"},
+    ],
+    ids=["esquema-anterior", "danada"],
+)
+def test_entrada_de_cache_no_valida_se_regenera_y_no_es_500(
+    settings: Settings, monkeypatch, entrada
+) -> None:
+    """La caché nunca es motivo para no responder: tampoco una entrada que ya no
+    valida contra AskResponse, que antes era un 500 en cada /ask de esa pregunta
+    hasta que caducara (24 h por defecto)."""
+    from normarag.generation.cache import AnswerCache
+
+    guardadas: list[dict] = []
+    monkeypatch.setattr(AnswerCache, "get", lambda self, q, extras="": dict(entrada))
+    monkeypatch.setattr(AnswerCache, "set", lambda self, q, r, extras="": guardadas.append(r))
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: FakeGenerator()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/ask", json={"question": "¿Plazo para resolver?"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == ANSWER
+    assert response.json()["grounded"] is True
+    # La respuesta nueva sustituye a la entrada inválida.
     assert len(guardadas) == 1
 
 
@@ -823,6 +886,28 @@ def test_ui_helpers_filtros_y_documento_por_id(respx_mock):
     out = ui_app.get_document_api("BOE-A-2015-10565", limit=50, offset=0)
     assert '"total_chunks": 2' in out
     assert doc_route.calls.last.request.url.params["limit"] == "50"
+
+    local = respx_mock.get(f"{ui_app.API_URL}/documents/local%3Aconvenio-1a2b3c4d").mock(
+        return_value=httpx.Response(200, json={"doc_id": "local:convenio-1a2b3c4d"})
+    )
+    assert "local:convenio-1a2b3c4d" in ui_app.get_document_api("local:convenio-1a2b3c4d")
+    assert local.called
+    # El doc_id que escribe el usuario es un único segmento de la ruta: antes
+    # "../ready" (httpx resuelve los "..") pedía GET /ready a la API, y "?"/"#"
+    # cambiaban la consulta.
+    escapado = respx_mock.get(url__regex=r"/documents/[^/?#]+\?").mock(
+        return_value=httpx.Response(404, json={"detail": "Documento no encontrado en el índice"})
+    )
+    for doc_id in ("../ready", "BOE-A-2015-1/../../metrics", "x?limit=9#y"):
+        ui_app.get_document_api(doc_id)
+        enviada = escapado.calls.last.request.url
+        ruta = enviada.raw_path.split(b"?")[0]
+        assert ruta.startswith(b"/documents/") and ruta.count(b"/") == 2, ruta
+        assert enviada.params["limit"] == "100"
+    # "." y ".." no se escapan y httpx los resuelve (".." pedía GET / a la API): no
+    # son ids y no llegan a la API (respx falla si se pide una ruta sin simular).
+    for doc_id in (".", " .. "):
+        assert ui_app.get_document_api(doc_id).startswith("Indica un doc_id")
 
 
 def test_cita_a_un_fragmento_que_no_cabia_en_el_contexto_no_esta_verificada() -> None:

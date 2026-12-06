@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+from urllib.parse import quote
 
 import httpx
 
@@ -101,11 +102,16 @@ def search_api(
 def get_document_api(doc_id: str, limit: int = 100, offset: int = 0) -> str:
     """Llama a GET /documents/{doc_id} y devuelve metadatos y articulado en JSON."""
     clean_id = (doc_id or "").strip()
-    if not clean_id:
+    # "." y ".." no son ids y quote() no los escapa (son caracteres no reservados):
+    # httpx los resolvería como segmentos de ruta y ".." pediría la raíz de la API.
+    if clean_id in {"", ".", ".."}:
         return "Indica un doc_id (por ejemplo, BOE-A-2015-10565)."
     try:
+        # El id va escapado como un único segmento: tal cual, "../ready" o "x/../.."
+        # (httpx resuelve los "..") hacían que la UI pidiera otra ruta de la API, y
+        # "?" o "#" cambiaban la consulta. La API decodifica el segmento ("local:..." vale).
         response = httpx.get(
-            f"{API_URL}/documents/{clean_id}",
+            f"{API_URL}/documents/{quote(clean_id, safe='')}",
             params={"limit": int(limit), "offset": int(offset)},
             timeout=TIMEOUT,
         )
