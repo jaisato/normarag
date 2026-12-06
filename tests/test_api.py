@@ -480,6 +480,35 @@ def test_generacion_vacia_es_502_y_no_se_cachea(settings: Settings) -> None:
     assert response.status_code == 502
 
 
+@pytest.mark.parametrize(
+    "tokens", [[""], ["  ", "\n"], []], ids=["vacio", "espacios", "sin-tokens"]
+)
+def test_generacion_vacia_en_streaming_termina_en_error(settings: Settings, tokens) -> None:
+    """Lo mismo que el 502 de /ask en /ask/stream: ya no se puede cambiar el código
+    de estado, pero el evento terminal es ``error`` y no un ``done`` que presentaba
+    la respuesta en blanco como completa."""
+
+    class GeneradorVacio:
+        def answer(self, question, chunks) -> str:
+            return ""
+
+        async def stream_answer(self, question, chunks) -> AsyncIterator[str]:
+            for token in tokens:
+                yield token
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: GeneradorVacio()
+    with TestClient(app) as client:
+        response = client.post("/ask/stream", json={"question": "¿Plazo para resolver?"})
+    eventos = [json.loads(ln[6:]) for ln in response.text.splitlines() if ln.startswith("data: ")]
+    assert response.status_code == 200
+    assert eventos[-1]["event"] == "error"
+    assert "reintenta" in eventos[-1]["detail"]
+    assert not any(e.get("event") == "done" for e in eventos)
+
+
 def test_solo_se_cachean_respuestas_fundamentadas(settings: Settings, monkeypatch) -> None:
     """Una abstención del modelo puede ser transitoria: no se congela 24 h."""
     guardadas: list[dict] = []

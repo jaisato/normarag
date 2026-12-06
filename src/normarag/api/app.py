@@ -654,6 +654,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     answer=Content("".join(collected), limit=privacy.ANSWER_PREVIEW_CHARS),
                     empty=not "".join(collected).strip(),
                 )
+            if not "".join(collected).strip():
+                # Como en /ask (502): una generación vacía es un fallo transitorio,
+                # no una respuesta. Cerrarla con "done" la presentaba como completa
+                # (una respuesta en blanco, grounded false) en vez de pedir reintento.
+                trace_event("ask_empty_generation", {})
+                yield _sse(
+                    {
+                        "event": "error",
+                        "detail": "El modelo no devolvió contenido; reintenta la consulta.",
+                    }
+                )
+                return
             citations = [
                 {
                     "doc_id": c.doc_id,
