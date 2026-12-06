@@ -544,6 +544,40 @@ def test_solo_se_cachean_respuestas_fundamentadas(settings: Settings, monkeypatc
     assert len(guardadas) == 1
 
 
+@pytest.mark.parametrize(
+    "entrada",
+    [
+        # Escrita por una versión anterior del esquema: le falta un campo obligatorio.
+        {"answer": ANSWER, "citations": [], "chunks": [], "model": "m"},
+        # Dañada: JSON válido pero con otro tipo.
+        {"answer": None, "grounded": "quizá", "citations": "x", "chunks": [], "model": "m"},
+    ],
+    ids=["esquema-anterior", "danada"],
+)
+def test_entrada_de_cache_no_valida_se_regenera_y_no_es_500(
+    settings: Settings, monkeypatch, entrada
+) -> None:
+    """La caché nunca es motivo para no responder: tampoco una entrada que ya no
+    valida contra AskResponse, que antes era un 500 en cada /ask de esa pregunta
+    hasta que caducara (24 h por defecto)."""
+    from normarag.generation.cache import AnswerCache
+
+    guardadas: list[dict] = []
+    monkeypatch.setattr(AnswerCache, "get", lambda self, q, extras="": dict(entrada))
+    monkeypatch.setattr(AnswerCache, "set", lambda self, q, r, extras="": guardadas.append(r))
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_retriever] = lambda: FakeRetriever()
+    app.dependency_overrides[get_generator] = lambda: FakeGenerator()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/ask", json={"question": "¿Plazo para resolver?"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == ANSWER
+    assert response.json()["grounded"] is True
+    # La respuesta nueva sustituye a la entrada inválida.
+    assert len(guardadas) == 1
+
+
 def test_admin_ingest_sin_clave(api) -> None:
     client, _, _ = api
     response = client.post("/admin/ingest", json={"source": "boe"})

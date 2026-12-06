@@ -27,6 +27,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from fastapi.telemetry import TelemetryConfig
 from opentelemetry import propagate, trace
+from pydantic import ValidationError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from normarag import __version__, observability, privacy
@@ -487,8 +488,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         cacheada = answer_cache.get(body.question, cache_extras)
         if cacheada is not None:
-            trace_event("ask_cache_hit", {})
-            return AskResponse(**cacheada)
+            try:
+                respuesta_cacheada = AskResponse.model_validate(cacheada)
+            except ValidationError:
+                # Una entrada que ya no encaja en AskResponse (la escribió otra
+                # versión del esquema, que no forma parte de la clave, o está
+                # dañada) es un fallo de caché, no un 500 durante todo su TTL: se
+                # genera de nuevo y, si se cachea, la nueva respuesta la sustituye.
+                logger.warning("Entrada de la caché de /ask con formato no válido; se regenera")
+            else:
+                trace_event("ask_cache_hit", {})
+                return respuesta_cacheada
         with observe_span(
             "retrieval",
             query=Content(body.question),
